@@ -9,6 +9,7 @@ import { CapabilityBroker } from "./execution/broker.js";
 import { resolveHarness, type HarnessSession } from "./execution/harness.js";
 import type { ModelCatalog } from "./execution/model-catalog.js";
 import { BUILTIN_SKILLS, skillsOnDisk } from "./skills.js";
+import { neutralizeControlTags } from "./untrusted-content.js";
 /**
  * Agent SDK 封装。目标:尽量还原 Claude Code 的行为("脾气"),
  * 关键是三项非默认配置 —— 系统提示词 preset、加载 setting sources、启用 skills。
@@ -208,7 +209,8 @@ export function buildUserMessage(
     source: { type: "base64" as const, media_type: a.mediaType, data: a.data },
   }));
   // 空 text block 会被模型侧拒绝,所以只在真有文字时才加。
-  if (prompt.trim()) content.push({ type: "text", text: prompt });
+  // 中和用户输入中可能夹带的伪造 <system-reminder> 等控制标签,确保该标签只代表控制面可信注入。
+  if (prompt.trim()) content.push({ type: "text", text: neutralizeControlTags(prompt) });
   // 环境信息(如版本变了)挂在**最后一个独立 block**,不拼进用户那句话里。
   //
   // 两个理由,都吃过亏才知道:

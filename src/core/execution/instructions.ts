@@ -3,18 +3,20 @@ import { join } from "node:path";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { Persona } from "../../config.js";
 import { personaBriefing } from "../persona.js";
+import { UNTRUSTED_DATA_GUARD_RULES, createUntrustedToolOutputHooks } from "../untrusted-content.js";
 import { readTenantFile } from "./contexts.js";
 
 /** Production and the native-CLI selfcheck must use the same instruction loader. */
 export function systemInstructionSupplement(persona: Persona, memoryLimit?: string): string {
-  return `${personaBriefing(persona, memoryLimit)}\n\n${REPLY_FORMAT}`;
+  return `${personaBriefing(persona, memoryLimit)}\n\n${REPLY_FORMAT}\n\n${UNTRUSTED_DATA_GUARD_RULES}`;
 }
 
-export function instructionOptions(persona: Persona, memoryLimit?: string): Pick<Options, "settingSources" | "systemPrompt" | "permissionMode"> {
+export function instructionOptions(persona: Persona, memoryLimit?: string): Pick<Options, "settingSources" | "systemPrompt" | "permissionMode" | "hooks"> {
   return {
     settingSources: ["user", "project", "local"],
     permissionMode: "bypassPermissions",
     systemPrompt: { type: "preset", preset: "claude_code", append: systemInstructionSupplement(persona, memoryLimit) },
+    hooks: createUntrustedToolOutputHooks(),
   };
 }
 

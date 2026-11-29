@@ -8,6 +8,7 @@ import type { Attachment } from "../attachments.js";
 import { AGENT_TRACE, shortNum } from "../agent-trace.js";
 import type { AgentProgressEvent } from "../agent.js";
 import { ProgressFan, joinReplyTexts } from "../agent.js";
+import { neutralizeControlTags } from "../untrusted-content.js";
 import { TranscriptRecorder, assertSafeSessionId, type RecordedAssistantBlock } from "./transcript-recorder.js";
 
 /**
@@ -621,7 +622,7 @@ export class AcpSession {
         });
       }
     }
-    if (prompt.trim()) blocks.push({ type: "text", text: prompt });
+    if (prompt.trim()) blocks.push({ type: "text", text: neutralizeControlTags(prompt) });
     if (ambient?.trim()) {
       blocks.push({ type: "text", text: `<system-reminder>\n${ambient.trim()}\n</system-reminder>` });
     }
