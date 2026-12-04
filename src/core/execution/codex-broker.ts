@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { readFile } from "node:fs/promises";
 import { EnvHttpProxyAgent, request, upgrade } from "undici";
+import type { QuotaWindow } from "../quota.js";
 
 const CODEX_PAT_PREFIX = "/api/runtime/codex-pat";
 export const CODEX_AUTH_PATH = `${CODEX_PAT_PREFIX}/auth`;
@@ -14,7 +15,8 @@ const endpoints = {
   account: "https://chatgpt.com/backend-api",
   model: "https://chatgpt.com/backend-api/codex",
 };
-const accountReads = new Set(["/wham/config/bundle", "/wham/accounts/check", "/wham/settings/user", "/wham/usage"]);
+const usagePath = "/wham/usage";
+const accountReads = new Set(["/wham/config/bundle", "/wham/accounts/check", "/wham/settings/user", usagePath]);
 const hopByHop = new Set([
   "connection", "transfer-encoding", "keep-alive", "proxy-authenticate", "proxy-authorization",
   "proxy-connection", "te", "trailer", "upgrade",
@@ -78,6 +80,28 @@ export interface CodexBrokerOptions {
   modelCatalogPath?: string;
 }
 
+interface CodexRateLimitWindow {
+  used_percent?: unknown;
+  limit_window_seconds?: unknown;
+  reset_at?: unknown;
+}
+
+interface CodexRateLimit {
+  primary_window?: CodexRateLimitWindow | null;
+  secondary_window?: CodexRateLimitWindow | null;
+}
+
+function appendQuotaWindows(windows: QuotaWindow[], rateLimit?: CodexRateLimit | null, name?: string): void {
+  for (const window of [rateLimit?.primary_window, rateLimit?.secondary_window]) {
+    if (!window) continue;
+    const { used_percent: percent, limit_window_seconds: seconds, reset_at: reset } = window;
+    if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 ||
+        typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds <= 0 ||
+        typeof reset !== "number" || !Number.isSafeInteger(reset) || reset <= 0 || reset > 8.64e12 || seconds > reset) continue;
+    windows.push({ ...(name ? { name } : {}), startAt: (reset - seconds) * 1000, endAt: reset * 1000, usedRatio: percent / 100 });
+  }
+}
+
 /** Only the control plane accepts a Codex PAT. The client authenticates with its runtime capability. */
 export class CodexBroker {
   private readonly dispatcher = new EnvHttpProxyAgent({
@@ -100,9 +124,46 @@ export class CodexBroker {
     if (!token || !this.opts.authorize(token)) {
       throw new CodexBrokerError(401, "需要有效的 Codex 执行身份");
     }
+    return this.readPat();
+  }
+
+  private readPat(): string {
     const pat = (this.opts.pat ? this.opts.pat() : process.env.CATMAN_CODEX_PAT)?.trim();
     if (!isCodexPat(pat)) throw new CodexBrokerError(503, "控制面未配置有效的 CATMAN_CODEX_PAT");
     return pat;
+  }
+
+  /** 控制面查询使用同一个 PAT 及其工作区。查询与 worker 生命周期无关。 */
+  async getQuotaWindows(signal: AbortSignal): Promise<QuotaWindow[]> {
+    signal.throwIfAborted();
+    const pat = this.readPat();
+    const accountId = await this.accountIdentity(pat);
+    signal.throwIfAborted();
+    const response = await request(this.upstream.account + usagePath, {
+      dispatcher: this.dispatcher, signal,
+      headers: {
+        authorization: `Bearer ${pat}`, "chatgpt-account-id": accountId,
+        accept: "application/json", "accept-encoding": "identity",
+      },
+    });
+    if (response.statusCode !== 200) {
+      await response.body.dump();
+      throw new CodexBrokerError(502, "无法读取 Codex 订阅额度");
+    }
+    const usage = await response.body.json() as {
+      rate_limit?: CodexRateLimit | null;
+      additional_rate_limits?: Array<{ rate_limit?: CodexRateLimit | null; limit_name?: unknown; metered_feature?: unknown } | null>;
+    } | null;
+    const windows: QuotaWindow[] = [];
+    appendQuotaWindows(windows, usage?.rate_limit);
+    if (Array.isArray(usage?.additional_rate_limits)) {
+      for (const limit of usage.additional_rate_limits) {
+        const name = typeof limit?.limit_name === "string" && limit.limit_name.trim()
+          ? limit.limit_name : typeof limit?.metered_feature === "string" ? limit.metered_feature : undefined;
+        appendQuotaWindows(windows, limit?.rate_limit, name);
+      }
+    }
+    return windows;
   }
 
   private accountIdentity(pat: string): Promise<string> {

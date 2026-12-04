@@ -60,6 +60,7 @@ import { formatDeployProgress } from "./deploy-progress.js";
 import type { SendKind } from "../ipc/protocol.js";
 import type { Persona } from "../config.js";
 import { codeBlock, inlineCode, splitMarkdown } from "./markdown.js";
+import { formatQuotaWindows, type QuotaWindow } from "./quota.js";
 
 /** 会话 id 的展示形式:开头 8 位足够在 HISTORY_LIMIT 条内无歧义,也好在手机上打。 */
 export function shortSessionId(sessionId: string): string {
@@ -150,6 +151,7 @@ export const DEPLOY_NEWS_INTERVAL_MS = 15_000;
  */
 const NEWS_MAX_ATTEMPTS = 3;
 const NEWS_RETRY_MS = 60_000;
+const REMINDER_QUOTA_TIMEOUT_MS = 2_000;
 
 export interface GatewayOptions {
   execution?: { contexts: ContextStore; runtimes: RuntimeManager; ops?: OpsManager };
@@ -177,6 +179,10 @@ export interface GatewayOptions {
   binDir?: string;
   /** 提醒轮询间隔(ms)。 */
   reminderIntervalMs: number;
+  quota?: {
+    timeZone: string;
+    windowsFor(userKey: string, sessionId: string, signal: AbortSignal): Promise<readonly QuotaWindow[]> | undefined;
+  };
   /** 谁能使用本助手。默认全放行(仅适合 stdin 这类本地通道)。 */
   admission?: AdmissionPolicy;
   /**
@@ -710,6 +716,7 @@ export class Gateway {
   private readonly binDir: string | undefined;
 
   private readonly execution: GatewayOptions["execution"];
+  private readonly quota: GatewayOptions["quota"];
   private readonly modelCatalog: ModelCatalog | undefined;
   private readonly continuations?: BackgroundContinuations;
   private readonly continuationIntervalMs: number;
@@ -718,6 +725,7 @@ export class Gateway {
 
   constructor(opts: GatewayOptions) {
     this.execution = opts.execution;
+    this.quota = opts.quota;
     this.modelCatalog = opts.modelCatalog;
     this.channel = opts.channel;
     this.agent = opts.agent;
@@ -2358,7 +2366,14 @@ export class Gateway {
       const attempt = { cancelled: false };
       this.reminding.set(userKey, attempt);
       try {
-        const text = reminderText(shortSessionId(current.sessionId));
+        let text = reminderText(shortSessionId(current.sessionId));
+        if (this.quota) {
+          const quotaText = await this.reminderQuotaText(userKey, current.sessionId, this.quota);
+          const latest = this.sessions.dueReminderFor(userKey);
+          if (attempt.cancelled || latest?.sessionId !== current.sessionId || latest.lastActive !== current.lastActive ||
+              this.pending.has(userKey) || this.queues.has(userKey) || this.turns.foregroundFor(userKey)) return;
+          text += "\n\n" + quotaText;
+        }
         let sent: boolean;
         if (this.channel.sendReminder) sent = await this.channel.sendReminder(userKey, text);
         else { await this.channel.send(userKey, text, "reminder"); sent = true; }
@@ -2367,6 +2382,24 @@ export class Gateway {
       } catch (error) { console.warn(`[gateway] ${userKey} 超时提醒失败，保留原会话：${String(error)}`); }
       finally { this.reminding.delete(userKey); }
     }));
+  }
+
+  private async reminderQuotaText(userKey: string, sessionId: string, quota: NonNullable<GatewayOptions["quota"]>): Promise<string> {
+    const unavailable = "订阅额度暂未查到。";
+    const abort = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const request = quota.windowsFor(userKey, sessionId, abort.signal);
+      if (!request) return "当前引擎不提供额度查询。";
+      const windows = await Promise.race([request, new Promise<undefined>(resolve => {
+        timer = setTimeout(() => { abort.abort(); resolve(undefined); }, REMINDER_QUOTA_TIMEOUT_MS);
+      })]);
+      return windows?.length ? formatQuotaWindows(windows, quota.timeZone) : unavailable;
+    } catch {
+      return unavailable;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

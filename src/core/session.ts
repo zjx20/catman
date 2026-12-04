@@ -386,15 +386,20 @@ export class SessionManager {
    * 只返回待提醒用户。尝试或排队均不改变会话状态,必须收到实际发送确认。
    */
   dueReminders(): string[] {
-    const due: string[] = [];
-    const t = this.now();
-    for (const [userKey, st] of this.states) {
-      if (!st.current) continue; // 只有历史、没有进行中会话的用户没什么可提醒的
-      if (!this.reminderDelivered(st) && t - st.current.lastActive >= this.timeoutFor(userKey)) {
-        due.push(userKey);
-      }
-    }
-    return due;
+    const now = this.now();
+    return [...this.states.keys()].filter(userKey => this.pendingReminder(userKey, now));
+  }
+
+  dueReminderFor(userKey: string): SessionRef | undefined {
+    const current = this.pendingReminder(userKey, this.now());
+    return current && cloneRef(current);
+  }
+
+  private pendingReminder(userKey: string, now: number): SessionRef | undefined {
+    const st = this.states.get(userKey);
+    if (st?.current && !this.reminderDelivered(st) &&
+        now - st.current.lastActive >= this.timeoutFor(userKey)) return st.current;
+    return undefined;
   }
 
   /**

@@ -33,6 +33,50 @@ async function close(server: Server): Promise<void> {
   });
 }
 
+test("Codex 额度查询使用控制面的 PAT 和对应工作区，保留每个有效窗口", async () => {
+  const seen: string[] = [];
+  const reset = 1_800_000_000;
+  const upstream = createServer((req, res) => {
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers.authorization, "Bearer at-quota-test");
+    seen.push(req.url ?? "");
+    if (req.url === "/auth" + CODEX_WHOAMI) {
+      res.end(JSON.stringify({ chatgpt_account_id: "workspace-quota" }));
+      return;
+    }
+    assert.equal(req.url, "/account/wham/usage");
+    assert.equal(req.headers["chatgpt-account-id"], "workspace-quota");
+    res.end(JSON.stringify({
+      rate_limit: {
+        primary_window: { used_percent: 0, limit_window_seconds: 18_000, reset_at: reset },
+        secondary_window: { used_percent: 84, limit_window_seconds: 604_800, reset_at: reset },
+      },
+      additional_rate_limits: [
+        { limit_name: "附加额度", rate_limit: { primary_window: { used_percent: 40, limit_window_seconds: 2_592_000, reset_at: reset } } },
+        { limit_name: "坏窗口", rate_limit: { primary_window: { used_percent: 40, limit_window_seconds: -1, reset_at: reset } } },
+        null,
+      ],
+    }));
+  });
+  const origin = await listen(upstream);
+  const broker = new CodexBroker({
+    authorize: () => false,
+    pat: () => "at-quota-test",
+    upstream: { auth: origin + "/auth", account: origin + "/account", model: origin + "/model" },
+  });
+  try {
+    assert.deepEqual(await broker.getQuotaWindows(AbortSignal.timeout(2_000)), [
+      { startAt: (reset - 18_000) * 1000, endAt: reset * 1000, usedRatio: 0 },
+      { startAt: (reset - 604_800) * 1000, endAt: reset * 1000, usedRatio: 0.84 },
+      { name: "附加额度", startAt: (reset - 2_592_000) * 1000, endAt: reset * 1000, usedRatio: 0.4 },
+    ]);
+    assert.deepEqual(seen, ["/auth" + CODEX_WHOAMI, "/account/wham/usage"]);
+  } finally {
+    await broker.close();
+    await close(upstream);
+  }
+});
+
 test("Codex brokers the identity, account and model requests with distinct tokens", { timeout: 10_000 }, async () => {
   const worker = "at-runtime-only";
   const real = "at-upstream-only";

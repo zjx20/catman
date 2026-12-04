@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   Gateway,
   type CronView,
+  type GatewayOptions,
   reminderText,
   shortSessionId,
   ACK_TEXT,
@@ -38,6 +39,7 @@ import type { Agent, AgentProgressEvent, AgentReply, AgentRunOptions } from "../
 import type { DeployControl, PublishCandidate, VerifiedRelease } from "../src/core/deploy.js";
 import type { DeployReport } from "../src/core/deploy-report.js";
 import type { DeployProgress } from "../src/core/deploy-progress.js";
+import { formatQuotaWindows } from "../src/core/quota.js";
 
 const TIMEOUT = 60 * 60 * 1000;
 
@@ -210,6 +212,7 @@ class FakeAgent {
 }
 
 interface BuildOpts {
+  quota?: GatewayOptions["quota"];
   execution?: import("../src/core/gateway.js").GatewayOptions["execution"];
   failSend?: boolean;
   supportsRecall?: boolean;
@@ -323,6 +326,7 @@ function build(now: () => number, opts: BuildOpts = {}) {
     turns,
     apiBase: "http://127.0.0.1:8787",
     reminderIntervalMs: 999_999, // 测试里手动触发,不依赖定时器
+    ...(opts.quota ? { quota: opts.quota } : {}),
     now,
     ...(opts.admission ? { admission: opts.admission } : {}),
     ...(opts.sessionExists ? { sessionExists: opts.sessionExists } : {}),
@@ -1048,6 +1052,87 @@ test("超时提醒:渠道不支持推送时静默降级,不抛错", async () => 
   await channel.receive(U1, "hi");
   t += TIMEOUT;
   await assert.doesNotReject(gw["flushReminders"]());
+});
+
+test("订阅额度在一条空闲提醒内按窗口长度和结束时间稳定排序", async () => {
+  let now = Date.UTC(2026, 11, 4, 12);
+  const end = now + 5 * TIMEOUT;
+  const windows = [
+    { startAt: end - 7 * 24 * TIMEOUT, endAt: end, usedRatio: 0.325 },
+    { startAt: now, endAt: end, usedRatio: 0.25, used: 0, limit: 80, unit: "次" },
+    { name: "附加_额度", startAt: now - TIMEOUT, endAt: end - TIMEOUT, usedRatio: 0 },
+  ];
+  const formatted = formatQuotaWindows(windows, "Asia/Shanghai");
+  assert.equal(formatted, formatQuotaWindows([...windows].reverse(), "Asia/Shanghai"));
+  assert.match(formatted, /附加_额度.*已用 0%.*\n- 5 小时 · 已用 25%（0 \/ 80 `次`） · 12-04 20:00.*12-05 01:00.*\n- 1 周 · 已用 32\.5%/);
+  const { channel, gw, sessions } = build(() => now, {
+    quota: {
+      timeZone: "Asia/Shanghai",
+      windowsFor(userKey, sessionId) {
+        assert.equal(userKey, U1);
+        assert.equal(sessionId, "sess-1");
+        return Promise.resolve(windows);
+      },
+    },
+  });
+  sessions.record(U1, "sess-1");
+  now += TIMEOUT;
+  await gw["flushReminders"]();
+  assert.deepEqual(channel.sent.filter(msg => msg.kind === "reminder").map(msg => msg.text), [
+    reminderText("sess-1") + "\n\n" + formatted,
+  ]);
+  assert.equal(sessions.snapshot()[U1]?.reminded, true);
+});
+
+test("额度查询不支持、失败或挂起时仍按时发送空闲提醒", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const scenario of ["unsupported", "error", "timeout"]) {
+    let now = 1_000_000;
+    let signal: AbortSignal | undefined;
+    const { channel, gw, sessions } = build(() => now, {
+      quota: {
+        timeZone: "UTC",
+        windowsFor(_userKey, _sessionId, querySignal) {
+          signal = querySignal;
+          if (scenario === "error") return Promise.reject(new Error("上游失败"));
+          if (scenario === "timeout") return new Promise(() => {});
+          return undefined;
+        },
+      },
+    });
+    sessions.record(U1, "sess-1");
+    now += TIMEOUT;
+    const pending = gw["flushReminders"]();
+    if (scenario === "timeout") {
+      assert.equal(channel.sent.length, 0);
+      t.mock.timers.tick(2_000);
+    }
+    await pending;
+    const hint = scenario === "unsupported" ? "当前引擎不提供额度查询。" : "订阅额度暂未查到。";
+    assert.equal(channel.sent.find(msg => msg.kind === "reminder")?.text, reminderText("sess-1") + "\n\n" + hint);
+    assert.equal(sessions.snapshot()[U1]?.reminded, true);
+    assert.equal(signal?.aborted, scenario === "timeout");
+  }
+});
+
+test("查询额度期间收到消息时丢弃已经过时的空闲提醒", async () => {
+  let now = 1_000_000;
+  let finish!: () => void;
+  const { channel, agent, gw, sessions } = build(() => now, {
+    quota: {
+      timeZone: "UTC",
+      windowsFor: () => new Promise(resolve => { finish = () => resolve([]); }),
+    },
+  });
+  sessions.record(U1, "sess-1");
+  now += TIMEOUT;
+  const pending = gw["flushReminders"]();
+  await channel.receive(U1, "继续问");
+  finish();
+  await pending;
+  assert.equal(agent.calls.at(-1)?.resume, "sess-1");
+  assert.ok(!channel.sent.some(msg => msg.kind === "reminder"));
+  assert.equal(sessions.snapshot()[U1]?.reminded, false);
 });
 
 for (const priorReminder of ["not-polled", "failed", "delivered"] as const) {

@@ -6,6 +6,7 @@ import { query, type McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Config, HarnessId, ModelUpstreamKind, Persona } from "../../config.js";
 import { DEFAULT_MODELS_BY_HARNESS } from "../../config.js";
 import type { Attachment } from "../attachments.js";
+import type { QuotaWindow } from "../quota.js";
 import { AGENT_TRACE, describeSdkMessage } from "../agent-trace.js";
 import { ProgressFan, buildUserMessage, type AgentProgressEvent } from "../agent.js";
 import { readTokenExpiry } from "../token-alert.js";
@@ -24,6 +25,7 @@ import { BUILTIN_SKILLS } from "../skills.js";
 import { neutralizeControlTags } from "../untrusted-content.js";
 import { codexCommand, codexConfig, codexEnvironment, codexInstall, codexInstalled, codexWorkerInstall, withLocalCodex } from "./codex.js";
 import { isCodexPat } from "./codex-broker.js";
+import type { CapabilityBroker } from "./broker.js";
 import { codexCaCertificate, codexWorkerCa } from "./codex-tls.js";
 
 /**
@@ -139,6 +141,8 @@ export interface AgentHarness {
 
   /** 可选：读取本地 OAuth 凭据过期时间戳（API Key 模式无过期概念，返回 undefined）。 */
   credentialExpiry?(configDir: string): number | undefined;
+  /** 可选：通过控制面查询引擎订阅额度。 */
+  getQuotaWindows?(services: { broker: CapabilityBroker }, signal: AbortSignal): Promise<readonly QuotaWindow[]>;
 }
 
 function isInsideDir(baseDir: string, candidate: string): boolean {
@@ -724,6 +728,10 @@ export const codexHarness: AgentHarness = {
   ...genericAcpHarness,
   id: "codex",
   defaultModelAllowlist: DEFAULT_MODELS_BY_HARNESS.codex,
+
+  getQuotaWindows({ broker }, signal) {
+    return broker.codex.getQuotaWindows(signal);
+  },
 
   verifyRelease(_releaseDir, config) {
     if (!codexInstalled(codexInstall(config.mainDataDir))) throw new Error("缺少 Codex CLI 或 ACP 桥接器，请安装到 harness/codex");

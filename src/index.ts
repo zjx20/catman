@@ -273,6 +273,15 @@ async function main(): Promise<void> {
     // /切换会话 切换前确认目标的 JSONL 还在(兼容 Claude SDK 目录与控制面 transcripts 目录) ——
     // 记录没了 resume 必然失败,提前给句人话并出清死引用,比让回合炸出原始报错友好得多。
     sessionExists: (userKey, sessionId) => contexts.sessionExists(userKey, sessionId),
+    quota: {
+      timeZone: config.tz,
+      windowsFor(userKey, sessionId, signal) {
+        const context = contexts.bySession(userKey, sessionId);
+        if (!context?.harness || context.sdkSessionId !== sessionId) return undefined;
+        const harness = resolveHarness({ harness: context.harness, acpUpstream: config.acpUpstream });
+        return harness.getQuotaWindows?.({ broker }, signal);
+      },
+    },
     // 提醒轮询:取超时时长的 1/10,但不短于 1 分钟。
     reminderIntervalMs: Math.max(60_000, Math.floor(config.sessionTimeoutMs / 10)),
     // `/任务` 的数据源。任务表在 gateway 之后才建,用一个后填的引用打破这个环 ——
