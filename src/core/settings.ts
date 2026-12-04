@@ -1,4 +1,4 @@
-import type { Config, HarnessId } from "../config.js";
+import { HARNESS_IDS, type Config, type HarnessId } from "../config.js";
 import { BUILTIN_ADMIN_USER_KEY, parseUserKey } from "./identity.js";
 import { readJsonFile, writeJsonFileAtomic } from "./file-store.js";
 
@@ -63,15 +63,13 @@ export function parseEffort(raw: unknown): EffortLevel | undefined {
   return EFFORT_ALIASES[t];
 }
 
-export const HARNESS_LEVELS = ["claude", "agy", "acp"] as const;
+export const HARNESS_LEVELS = HARNESS_IDS;
 
 export function parseHarnessSetting(raw: unknown): HarnessId | undefined {
   if (typeof raw !== "string") return undefined;
   const t = raw.trim().toLowerCase();
-  if (t === "claude") return "claude";
-  if (t === "agy" || t === "antigravity") return "agy";
-  if (t === "acp") return "acp";
-  return undefined;
+  if (t === "antigravity") return "agy";
+  return HARNESS_LEVELS.find(id => id === t);
 }
 
 export interface Settings {
@@ -273,13 +271,13 @@ export const SETTING_SCHEMA: Schema = {
   harness: {
     scope: "user",
     label: "引擎",
-    desc: "驱动助手的底层引擎(claude / agy / acp)。改完下一轮生效。",
+    desc: "驱动助手的底层引擎。改完下一轮生效。",
     floor: "claude",
-    hint: () => "claude / agy / acp",
+    hint: () => HARNESS_LEVELS.join(" / "),
     validate(raw) {
       const v = parseHarnessSetting(raw);
       if (!v) {
-        throw new Error(`不支持的引擎 ${JSON.stringify(raw)},可选:claude / agy / acp`);
+        throw new Error(`不支持的引擎 ${JSON.stringify(raw)},可选:${HARNESS_LEVELS.join(" / ")}`);
       }
       return v;
     },

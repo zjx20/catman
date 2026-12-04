@@ -248,6 +248,7 @@ test("Gateway /引擎、/模型 跨引擎自动切换、多用户异构并发、
     const availability: Record<HarnessId, HarnessAvailability> = {
       claude: { available: true },
       agy: { available: true },
+      codex: { available: false, reason: "未配置 CATMAN_CODEX_PAT" },
       acp: { available: false, reason: "未配置 CATMAN_ACP_COMMAND" },
     };
     let refreshHits = 0;
@@ -350,6 +351,7 @@ test("回合事前拦截与事中故障逃生引导：不静默代切计费通�
     const availability: Record<HarnessId, HarnessAvailability> = {
       claude: { available: true },
       agy: { available: true },
+      codex: { available: false, reason: "未配置 CATMAN_CODEX_PAT" },
       acp: { available: false, reason: "未配置 CATMAN_ACP_COMMAND" },
     };
     const catalog = new ModelCatalog({

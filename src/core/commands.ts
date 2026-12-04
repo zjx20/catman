@@ -151,7 +151,7 @@ export const COMMAND_TABLE: readonly CommandDef[] = [
     name: "harness",
     canonical: "/引擎",
     aliases: ["/harness", "/大脑"],
-    desc: "看或切底层引擎(claude / agy / acp):不带参数查看各引擎就绪状态与模型目录,带上引擎名就切换(下一轮生效),「默认」清掉你的设置",
+    desc: "看或切底层引擎(claude / agy / codex / acp):不带参数查看各引擎就绪状态与模型目录,带上引擎名就切换(下一轮生效),「默认」清掉你的设置",
     immediate: true,
     takesArg: true,
     argHint: "引擎名",

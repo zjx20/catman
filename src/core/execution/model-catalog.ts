@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { EnvHttpProxyAgent, request } from "undici";
-import { DEFAULT_MODELS_BY_HARNESS, type Config, type HarnessId } from "../../config.js";
+import { DEFAULT_MODELS_BY_HARNESS, HARNESS_IDS, type Config, type HarnessId } from "../../config.js";
 import { InputChannel } from "../agent.js";
 import { readJsonFile, writeJsonFileAtomic } from "../file-store.js";
 import { codeBlock, inlineCode } from "../markdown.js";
@@ -12,6 +12,8 @@ import { readTokenExpiry } from "../token-alert.js";
 import { findAppRoot } from "../version.js";
 import { discoverAcpModels, spawnAcpSubprocess } from "./acp-session.js";
 import { extractSdkSupportedModels, sdkNativePackage } from "./harness.js";
+import { codexInstall, codexInstalled, withLocalCodex } from "./codex.js";
+import { isCodexPat } from "./codex-broker.js";
 
 /**
  * 多 Harness 动态模型目录与引擎就绪度中心（零 Token 发现 + 持久化缓存 + 故障切换引导）。
@@ -19,7 +21,7 @@ import { extractSdkSupportedModels, sdkNativePackage } from "./harness.js";
  * 设计约束：
  * 1. **零 Token 发现**：
  *    - `claude` 走 SDK `Query.supportedModels()` 握手（不发送任何用户消息，不扣费）并合并自定义网关 `GET /v1/models`；
- *    - `agy` 与 `acp` 走 ACP `initialize` -> `session/new` 读取 `configOptions`（不调用 `session/prompt`，不扣费），
+ *    - `agy`、`codex` 与 `acp` 走 ACP `initialize` -> `session/new` 读取 `configOptions`（不调用 `session/prompt`，不扣费），
  *      若服务端未返回 `configOptions` 再回退读取上游 `/v1beta/models` 或 `/v1/models`。
  * 2. **双层引导**：
  *    - 事前（`/引擎`、`/模型`）：拦截不可用的引擎或拼错的模型，解释具体原因并给出可复制切换代码块；
@@ -150,7 +152,7 @@ export class ModelCatalog {
     if (opts.cachePath) {
       const raw = readJsonFile<PersistedCatalogFile | undefined>(opts.cachePath, undefined);
       if (raw?.schema === 1 && raw.entries && typeof raw.entries === "object") {
-        for (const h of ["claude", "agy", "acp"] as const) {
+        for (const h of HARNESS_IDS) {
           const item = raw.entries[h];
           if (item && Array.isArray(item.models) && item.models.length > 0 && typeof item.updatedAt === "number") {
             const valid = item.models.filter((m) => m && typeof m.id === "string" && m.id.trim());
@@ -215,6 +217,9 @@ export class ModelCatalog {
 
   private candidateHarnesses(): HarnessId[] {
     const list: HarnessId[] = ["claude", "agy"];
+    if (this.opts.config.harness === "codex" || this.opts.config.codexModelApiBase || codexInstalled(codexInstall(this.opts.config.mainDataDir))) {
+      list.push("codex");
+    }
     if (this.opts.config.harness === "acp" || this.opts.config.acpCommand?.length) {
       list.push("acp");
     }
@@ -298,6 +303,13 @@ export class ModelCatalog {
       if (!env["GEMINI_API_KEY"]?.trim()) {
         return { available: false, reason: "未配置 GEMINI_API_KEY" };
       }
+      return { available: true };
+    }
+
+    if (harness === "codex") {
+      if (!codexInstalled(codexInstall(cfg.mainDataDir))) return { available: false, reason: "缺少 Codex CLI 或 ACP 桥接器" };
+      if (!isCodexPat(env["CATMAN_CODEX_PAT"]?.trim())) return { available: false, reason: "未配置有效的 CATMAN_CODEX_PAT" };
+      if (!cfg.codexModelApiBase) return { available: false, reason: "未配置 Codex 模型 broker" };
       return { available: true };
     }
 
@@ -393,10 +405,10 @@ export class ModelCatalog {
     if (!model) return undefined;
     if (this.ownsModel(harness, model)) return model;
     // 若该模型明确属于其他已知引擎，不把它硬塞给当前引擎导致模型不存在报错
-    for (const other of ["claude", "agy", "acp"] as const) {
+    for (const other of HARNESS_IDS) {
       if (other !== harness && this.ownsModel(other, model)) return undefined;
     }
-    return harness === "acp" ? model : undefined;
+    return harness === "acp" || harness === "codex" && this.entryOf(harness).source === "fallback" ? model : undefined;
   }
 
   private bestFallbackCommand(preferHarness?: HarnessId, explicitAllowlist?: readonly string[]): { harness: HarnessId; model: string } | undefined {
@@ -436,21 +448,14 @@ export class ModelCatalog {
 
   resolveHarnessChoice(rawArg: string, explicitAllowlist?: readonly string[]): HarnessChoiceResolution {
     const normalized = rawArg.trim().toLowerCase();
-    const target: HarnessId | undefined =
-      normalized === "claude"
-        ? "claude"
-        : normalized === "agy" || normalized === "antigravity"
-          ? "agy"
-          : normalized === "acp"
-            ? "acp"
-            : undefined;
+    const target: HarnessId | undefined = normalized === "antigravity" ? "agy" : HARNESS_IDS.find(id => id === normalized);
 
     if (!target) {
       const fb = this.bestFallbackCommand(undefined, explicitAllowlist);
       return {
         ok: false,
         message: [
-          `引擎没改:不认识的引擎 ${JSON.stringify(rawArg)},可选:claude / agy / acp`,
+          `引擎没改:不认识的引擎 ${JSON.stringify(rawArg)},可选:${HARNESS_IDS.join(" / ")}`,
           "当前引擎状态：",
           this.formatCatalogSummary(this.opts.config.harness, explicitAllowlist),
           ...(fb ? ["可复制切换：", codeBlock(`/引擎 ${fb.harness}`)] : []),
@@ -492,8 +497,8 @@ export class ModelCatalog {
     const colonIdx = trimmed.indexOf(":");
     if (colonIdx > 0) {
       const prefix = trimmed.slice(0, colonIdx).trim().toLowerCase();
-      if (prefix === "claude" || prefix === "agy" || prefix === "antigravity" || prefix === "acp") {
-        explicitHarness = prefix === "antigravity" ? "agy" : (prefix as HarnessId);
+      explicitHarness = prefix === "antigravity" ? "agy" : HARNESS_IDS.find(h => h === prefix);
+      if (explicitHarness) {
         modelQuery = trimmed.slice(colonIdx + 1).trim();
       }
     }
@@ -518,7 +523,7 @@ export class ModelCatalog {
       matchedEntry = entry;
       const hit = matchInEntry(entry);
       if (hit) matchedModel = hit.id;
-      else if (explicitHarness === "acp" && entry.source === "fallback" && modelQuery.length <= 64) {
+      else if ((explicitHarness === "acp" || explicitHarness === "codex") && entry.source === "fallback" && modelQuery.length <= 64) {
         matchedModel = modelQuery;
       }
     } else {
@@ -771,6 +776,13 @@ export class ModelCatalog {
       }
       if (harness === "agy") {
         return await this.discoverAgyModels(sandbox);
+      }
+      if (harness === "codex") {
+        const { mainDataDir, dataDir } = this.opts.config;
+        const installation = codexInstall(mainDataDir);
+        return await withLocalCodex(installation, join(sandbox, ".codex"), {
+          pat: () => this.env()["CATMAN_CODEX_PAT"], modelCatalogPath: join(dataDir, "execution", "codex-models.json"),
+        }, spawn => discoverAcpModels(() => spawn(sandbox), { cwd: sandbox, timeoutMs: 20_000 }));
       }
       return await this.discoverGenericAcpModels(sandbox);
     } finally {

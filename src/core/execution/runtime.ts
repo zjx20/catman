@@ -36,7 +36,7 @@ export async function dockerCommand(args: string[], env?: NodeJS.ProcessEnv): Pr
   });
 }
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-export function networkEnvironment(apiBase: string): Record<string, string> {
+export function networkEnvironment(apiBase: string, extraApiBase?: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]) {
     const value = process.env[key]; if (!value) continue;
@@ -44,7 +44,7 @@ export function networkEnvironment(apiBase: string): Record<string, string> {
     if (url.username || url.password) throw new Error("worker 不能接收带凭据的公共代理 URL，请配置不含凭据的内部代理网关");
     env[key] = value;
   }
-  env.NO_PROXY = [process.env.NO_PROXY ?? process.env.no_proxy ?? "", new URL(apiBase).hostname, "localhost", "127.0.0.1"].filter(Boolean).join(",");
+  env.NO_PROXY = [process.env.NO_PROXY ?? process.env.no_proxy ?? "", new URL(apiBase).hostname, extraApiBase && new URL(extraApiBase).hostname, "localhost", "127.0.0.1"].filter(Boolean).join(",");
   env.no_proxy = env.NO_PROXY;
   return env;
 }
@@ -180,7 +180,7 @@ export class RuntimeManager {
         if (!existsSync(this.config.srcDir)) throw new Error("管理员源码目录不存在");
         mount(this.config.srcDir, "/catman-src");
       }
-      const env: NodeJS.ProcessEnv = { ...networkEnvironment(this.config.apiBase), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
+      const env: NodeJS.ProcessEnv = { ...networkEnvironment(this.config.apiBase, harness.id === "codex" ? this.config.codexModelApiBase : undefined), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
         ...harness.containerEnv(p), CATMAN_CONTEXT_DIR: p.work, CATMAN_USER_PRIVATE_DIR: "/user", TINI_SUBREAPER: "1", CATMAN_TASKS_DIR: p.tasks,
         CATMAN_API_BASE: this.config.apiBase, CATMAN_RUNTIME_TOKEN: r.token, TZ: this.config.tz };
       for (const key of Object.keys(env)) args.push("-e", key);

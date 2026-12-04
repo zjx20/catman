@@ -126,15 +126,39 @@ GEMINI_API_KEY=<你的 Gemini API Key>
 
 控制面会自动为每个上下文生成只读 `~/.gemini/GEMINI.md`（不可变人格身份与执行边界）、`~/.gemini/AGENTS.md`（共享与个人指令）及 `settings.json`（`modelProvider: "gemini"`），并把 `/模型` 与 `/思考`（含 `xhigh` → `Extra`）通过 ACP `session/set_config_option` 同步给 `agy acp`。
 
-#### 方式 C：通用 ACP v1 智能体（`CATMAN_HARNESS=acp`）
+#### 方式 C：Codex 原生 PAT 登录（`CATMAN_HARNESS=codex`）
+
+在部署主机上把两个固定版本安装进数据卷，然后在控制面的 `.env` 中配置 Catman 专用的 `at-` PAT。
+
+```bash
+mkdir -p "$CATMAN_HOST_DATA_DIR/harness/codex"
+npm install --prefix "$CATMAN_HOST_DATA_DIR/harness/codex" --save-exact \
+  @agentclientprotocol/codex-acp@2.12.1 @openai/codex@0.172.0
+```
+
+```env
+CATMAN_CODEX_PAT=<Catman 专用的 Codex PAT>
+# 可选，设为全局默认，否则保留现有默认引擎并在微信发 /引擎 codex
+# CATMAN_HARNESS=codex
+```
+
+控制面将安装目录只读挂给 worker。Codex 继续使用内置 `openai` provider，并在独立的 `work/` 中运行，原生会话保存在同一 context 的 `sdk/.codex/`。`CODEX_ACCESS_TOKEN` 在 worker 内只包含当前 runtime 的能力令牌。broker 对身份、账号和模型请求替换 bearer 凭据，对模型请求保留工作区头、压缩请求体和流式传输。
+
+Codex PAT 使用独立的 `/api/runtime/codex-pat/` 路由。模型入口 `/api/runtime/codex-pat/model/backend-api/codex` 默认使用 dashboard 端口加 `1000`（主人格默认 `9787`），与账号入口分开监听，供 `mynet` 上的 worker 访问。请求和响应的端到端头默认透传，broker 管理账号与认证字段，并按 HTTP 协议处理逐跳头。部署有自定义端口或内部反代时，可设置 `CATMAN_CODEX_MODEL_PORT` 与 `CATMAN_CODEX_MODEL_API_BASE`。对守护人格分别使用 `CATMAN_RESCUE_CODEX_MODEL_PORT` 与 `CATMAN_RESCUE_CODEX_MODEL_API_BASE`。对外部上游重定向，broker 返回错误。
+
+模型目录默认来自 Codex 后端。需要设置每个模型的窗口或推理档位时，可在该人格的 `execution/codex-models.json` 放置完整的 [Codex 原生模型目录](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#implement-the-catalog-endpoint)（顶层 `models` 数组）。例如可在对应模型条目中设置 `context_window` 和 `max_context_window`。Catman 的模型探测与 worker 使用同一目录。
+
+需要让部署自检使用 Codex 时，固化新版部署脚本以传递 `CATMAN_CODEX_PAT`。本地可用 `CATMAN_CODEX_TEST_INSTALL=<固定版本安装目录> npm test` 运行真实 CLI 与模拟上游的回归。同样的变量可为 `npm run test:docker` 启用 Codex worker 用例。
+
+#### 方式 D：通用 ACP v1 智能体（`CATMAN_HARNESS=acp`）
 
 任意支持 Agent Client Protocol v1（`stdio` JSON-RPC 2.0）的 CLI（如 `gemini --acp`、`codex-acp`）均可接入：
 
 ```env
 CATMAN_HARNESS=acp
-CATMAN_ACP_COMMAND='["codex-acp"]'
-CATMAN_ACP_UPSTREAM=openai
-OPENAI_API_KEY=<你的 OpenAI API Key>
+CATMAN_ACP_COMMAND='["gemini","--acp"]'
+CATMAN_ACP_UPSTREAM=gemini
+GEMINI_API_KEY=<你的 Gemini API Key>
 ```
 
 ### 2. dashboard 访问令牌

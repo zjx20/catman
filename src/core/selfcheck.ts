@@ -122,7 +122,10 @@ export async function runSelfCheck(opts: SelfCheckOptions = {}): Promise<SelfChe
 
   try {
     // ── 第一段:装配。这里抛错就说明这份代码根本起不来,是最该被 smoke 挡住的那类。
-    const config = loadConfig();
+    const loaded = loadConfig();
+    const config = loaded.harness === "codex"
+      ? { ...loaded, mainDataDir: process.env["CATMAN_MAIN_DATA_DIR"] || savedDataDir || "/data" }
+      : loaded;
     const configDir = process.env["CLAUDE_CONFIG_DIR"]!;
     const settings = new GlobalSettings({ path: config.settingsPath, env: config });
     const prefs = new PrefsStore({ path: config.prefsPath, defaults: () => settings.effective() });

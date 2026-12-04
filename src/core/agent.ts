@@ -358,7 +358,7 @@ export class Agent {
     if (!entry) {
       const agentId = randomUUID();
       const env: Record<string, string | undefined> = {
-        ...networkEnvironment(this.config.apiBase),
+        ...networkEnvironment(this.config.apiBase, harness.id === "codex" ? this.config.codexModelApiBase : undefined),
         PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: paths.sdk, TZ: this.config.tz,
         ...harness.sessionEnv(this.config.apiBase, runtime.token, paths),
         CATMAN_API_BASE: this.config.apiBase,

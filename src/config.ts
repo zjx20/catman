@@ -13,7 +13,8 @@
 import { parseOpsMounts, type OpsConfig } from "./core/execution/ops-config.js";
 
 export type Persona = "primary" | "rescue";
-export type HarnessId = "claude" | "agy" | "acp";
+export const HARNESS_IDS = ["claude", "agy", "codex", "acp"] as const;
+export type HarnessId = typeof HARNESS_IDS[number];
 export type ModelUpstreamKind = "anthropic" | "gemini" | "openai" | "none";
 
 export const DEFAULT_MODELS_BY_HARNESS: Readonly<Record<HarnessId, readonly string[]>> = {
@@ -25,6 +26,7 @@ export const DEFAULT_MODELS_BY_HARNESS: Readonly<Record<HarnessId, readonly stri
     "gemini-3.8-flash-medium",
     "gemini-3.1-pro-high",
   ],
+  codex: [],
   acp: ["default"],
 };
 
@@ -32,8 +34,9 @@ export function parseHarnessId(raw: string | undefined): HarnessId {
   const v = raw?.trim().toLowerCase();
   if (!v || v === "claude") return "claude";
   if (v === "agy" || v === "antigravity") return "agy";
+  if (v === "codex") return "codex";
   if (v === "acp") return "acp";
-  throw new Error(`不支持的 CATMAN_HARNESS=${JSON.stringify(raw)}，可选: claude / agy / acp`);
+  throw new Error(`不支持的 CATMAN_HARNESS=${JSON.stringify(raw)}，可选: ${HARNESS_IDS.join(" / ")}`);
 }
 
 export function parseModelUpstream(raw: string | undefined, harness: HarnessId): ModelUpstreamKind {
@@ -140,7 +143,7 @@ export interface Config {
   retentionMs: number;
   cleanupIntervalMs: number;
   dashboardPort: number;
-  /** Agent 大脑底层执行引擎：claude（默认）/ agy（Antigravity CLI ACP）/ acp（通用 ACP 子进程）。 */
+  /** Agent 大脑底层执行引擎，默认使用 Claude。 */
   harness: HarnessId;
   /** 可选：显式指定引擎二进制路径（如 `/data/harness/agy`）。 */
   harnessBin: string | undefined;
@@ -156,6 +159,9 @@ export interface Config {
   progressEnabled: boolean;
   /** worker 访问控制服务的地址，必须可从 mynet 网络访问。 */
   apiBase: string;
+  /** Codex 模型入口与账号入口使用不同的 origin，避免工作区路由重写模型入口。 */
+  codexModelPort?: number;
+  codexModelApiBase?: string;
   containerName: string;
   maxImageBytes: number;
   maxImagesPerTurn: number;
@@ -195,6 +201,12 @@ export function loadConfig(): Config {
     throw new Error("CATMAN_HARNESS=acp 需要配置 CATMAN_ACP_COMMAND（例如 '[\"codex-acp\"]' 或 'gemini --acp'）");
   }
   const acpUpstream = parseModelUpstream(process.env.CATMAN_ACP_UPSTREAM, harness);
+  const apiBase = str("CATMAN_API_BASE", `http://${containerName}:${dashboardPort}`);
+  const codexModelPort = num("CATMAN_CODEX_MODEL_PORT", dashboardPort + 1000);
+  const codexEnabled = harness === "codex" || Boolean(process.env.CATMAN_CODEX_PAT?.trim());
+  if (codexEnabled && (!Number.isInteger(codexModelPort) || codexModelPort < 1 || codexModelPort > 65535 || codexModelPort === dashboardPort)) {
+    throw new Error("CATMAN_CODEX_MODEL_PORT 必须是与 dashboard 不同的有效端口");
+  }
   return {
     dataDir,
     workspaceDir: `${dataDir}/tenants`,
@@ -221,7 +233,8 @@ export function loadConfig(): Config {
     ackEnabled: bool("CATMAN_ACK", true),
     progressEnabled: bool("CATMAN_PROGRESS", true),
     // 默认按容器名寻址,不再用 127.0.0.1 —— 见 Config.apiBase 上面那段。
-    apiBase: str("CATMAN_API_BASE", `http://${containerName}:${dashboardPort}`),
+    apiBase,
+    ...(codexEnabled ? { codexModelPort, codexModelApiBase: str("CATMAN_CODEX_MODEL_API_BASE", `http://${containerName}:${codexModelPort}`) } : {}),
     containerName,
     maxImageBytes: num("CATMAN_MAX_IMAGE_BYTES", 3_500_000),
     maxImagesPerTurn: num("CATMAN_MAX_IMAGES_PER_TURN", 4),

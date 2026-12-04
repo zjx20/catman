@@ -8,6 +8,8 @@ import { personaBriefing } from "../persona.js";
 import { AcpSession, spawnAcpSubprocess } from "./acp-session.js";
 import { ContextStore, type ContextKind } from "./contexts.js";
 import { startLocalGeminiProbeServer, writeAgyProjection } from "./harness.js";
+import { codexInstall, withLocalCodex } from "./codex.js";
+import { CODEX_PROBE_MODEL, CODEX_PROBE_PAT, startCodexProbeUpstream } from "./codex-probe.js";
 import {
   executionRulesBlock,
   instructionOptions,
@@ -77,10 +79,11 @@ export async function checkInstructions(
   root: string,
   persona: Persona,
   timeoutMs = 45_000,
-  config?: Pick<Config, "harness" | "harnessBin" | "acpCommand">,
+  config?: Pick<Config, "harness" | "harnessBin" | "acpCommand"> & Partial<Pick<Config, "mainDataDir">>,
 ): Promise<void> {
   if (config?.harness === "agy") return checkAgyInstructions(root, persona, timeoutMs, config);
   if (config?.harness === "acp") return checkGenericAcpInstructions(root, persona, timeoutMs, config);
+  if (config?.harness === "codex") return checkCodexInstructions(root, persona, timeoutMs, codexInstall(config.mainDataDir ?? "/data"));
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeoutMs);
   let firstRequest: unknown;
@@ -142,6 +145,63 @@ export async function checkInstructions(
     clearTimeout(timer);
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}
+
+/** Run both production instruction layers and the native PAT flow against synthetic upstreams. */
+export async function checkCodexInstructions(root: string, persona: Persona, timeoutMs: number, installation: string): Promise<void> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let captured: { developer: string; context: string } | undefined;
+  const upstream = startCodexProbeUpstream(request => {
+    const body = request as { instructions?: string; input?: Array<{ role?: string; content?: Array<{ text?: string }> }> };
+    const input = body?.input;
+    if (input?.some(item => item.role === "user" && item.content?.some(part => part.text === INSTRUCTION_PROBE_PROMPT))) {
+      const text = (developer: boolean) => input
+        .filter(item => (item.role === "developer" || item.role === "system") === developer)
+        .flatMap(item => item.content?.map(part => part.text) ?? []).join("\n");
+      captured ??= { developer: [body.instructions, text(true)].join("\n"), context: text(false) };
+    }
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      upstream.once("error", reject);
+      upstream.listen(0, "127.0.0.1", resolve);
+    });
+    const bound = upstream.address();
+    if (!bound || typeof bound === "string") throw new Error("Codex 指令自检端点未启动");
+    const origin = `http://127.0.0.1:${bound.port}`;
+    for (const kind of ["chat", "cron"] as const) {
+      captured = undefined;
+      const fixture = instructionFixture(join(root, kind), kind);
+      const { paths } = fixture;
+      const home = join(paths.sdk, ".codex");
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      const { shared, personal } = readUserAndSharedInstructions(fixture.contexts.root, paths.home);
+      writeFileSync(join(home, "AGENTS.md"), [shared, personal, executionRulesBlock(false)].join("\n\n"));
+      await withLocalCodex(installation, home, {
+        pat: () => CODEX_PROBE_PAT,
+        upstream: { auth: origin + "/auth", account: origin + "/account", model: origin + "/model" },
+      }, async spawn => {
+        const session = new AcpSession(() => spawn(paths.work), {
+          cwd: paths.work, model: CODEX_PROBE_MODEL, maxTurns: 1,
+          systemPromptAppend: systemInstructionSupplement(persona), idleMs: 50,
+          onClose: () => {}, stopAgent: async () => {},
+        });
+        try {
+          const reply = await session.run({ prompt: INSTRUCTION_PROBE_PROMPT, attachments: [], signal });
+          if (reply.isError || reply.text.trim() !== "ok") throw new Error(`Codex 指令自检失败：${reply.text}`);
+        } finally { session.close(); }
+      });
+      if (!captured) throw new Error("未捕获 Codex 正式回合模型请求");
+      // Codex places developer instructions and workspace context in Responses input items.
+      const observed = captured as { developer: string; context: string };
+      verifyProjectedLayers(observed.developer, observed.context, fixture, persona);
+    }
+  } finally {
+    await new Promise<void>(resolve => {
+      upstream.close(() => resolve());
+      upstream.closeAllConnections();
+    });
   }
 }
 

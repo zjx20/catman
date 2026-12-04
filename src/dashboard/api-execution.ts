@@ -7,6 +7,7 @@ import type { Config } from "../config.js";
 import type { ContextStore } from "../core/execution/contexts.js";
 import type { RuntimeManager } from "../core/execution/runtime.js";
 import { BrokerUpstreamError, type CapabilityBroker, type SharedTools } from "../core/execution/broker.js";
+import { isCodexBrokerPath } from "../core/execution/codex-broker.js";
 import type { TurnTokens } from "../core/turn-tokens.js";
 import type { OpsManager } from "../core/execution/ops.js";
 import { BUILTIN_ADMIN_USER_KEY } from "../core/identity.js";
@@ -26,6 +27,10 @@ export class ExecutionApi {
   async handle(req: IncomingMessage, res: ServerResponse, url: URL, staticAdmin: boolean): Promise<boolean> {
     const path = url.pathname;
     if (!path.startsWith("/api/runtime/") && path !== "/api/execution" && !path.startsWith("/api/execution/")) return false;
+    if (isCodexBrokerPath(path)) {
+      await this.opts.broker.codex.handle(req, res, url, false);
+      return true;
+    }
     const { runtimes, contexts } = this.opts;
     const modelQueryKey = path.startsWith("/api/runtime/model/") ? (url.searchParams.get("key") ?? undefined) : undefined;
     const token =

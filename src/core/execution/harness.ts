@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { query, type McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Config, HarnessId, ModelUpstreamKind, Persona } from "../../config.js";
 import { DEFAULT_MODELS_BY_HARNESS } from "../../config.js";
@@ -21,6 +22,8 @@ import { AcpSession, spawnAcpSubprocess, type AcpMcpServerSpec } from "./acp-ses
 import { TranscriptRecorder } from "./transcript-recorder.js";
 import { BUILTIN_SKILLS } from "../skills.js";
 import { neutralizeControlTags } from "../untrusted-content.js";
+import { codexCommand, codexConfig, codexEnvironment, codexInstall, codexInstalled, codexWorkerInstall, withLocalCodex } from "./codex.js";
+import { isCodexPat } from "./codex-broker.js";
 
 /**
  * Agent Harness 统一契约与内置实现（Claude SDK / Antigravity `agy acp` / 通用 ACP）。
@@ -716,9 +719,69 @@ export const genericAcpHarness: AgentHarness = {
   },
 };
 
+export const codexHarness: AgentHarness = {
+  ...genericAcpHarness,
+  id: "codex",
+  defaultModelAllowlist: DEFAULT_MODELS_BY_HARNESS.codex,
+
+  verifyRelease(_releaseDir, config) {
+    if (!codexInstalled(codexInstall(config.mainDataDir))) throw new Error("缺少 Codex CLI 或 ACP 桥接器，请安装到 harness/codex");
+    if (!isCodexPat(process.env.CATMAN_CODEX_PAT?.trim())) throw new Error("未配置有效的 CATMAN_CODEX_PAT");
+    if (!config.codexModelApiBase) throw new Error("未配置 Codex 模型 broker");
+    codexConfig(config.apiBase, config.codexModelApiBase);
+  },
+
+  writeProjectionFiles(input) {
+    const { config, projectionDir } = input;
+    const { shared, personal } = readUserAndSharedInstructions(config.dataDir, input.home);
+    const rules = executionRulesBlock(Boolean(config.ops) && input.isAdmin);
+    writeFileSync(join(projectionDir, "AGENTS.md"), [shared, personal, rules].join("\n\n"), { mode: 0o600 });
+    writeFileSync(join(projectionDir, "codex-config.toml"), codexConfig(config.apiBase, config.codexModelApiBase!), { mode: 0o600 });
+  },
+
+  containerMounts({ config, paths, projectionDir }) {
+    const home = join(paths.sdk, ".codex");
+    return [
+      { source: codexInstall(config.mainDataDir), target: codexWorkerInstall, readonly: true },
+      { source: join(projectionDir, "AGENTS.md"), target: join(home, "AGENTS.md"), readonly: true },
+      { source: join(projectionDir, "codex-config.toml"), target: join(home, "config.toml"), readonly: true },
+      { source: join(projectionDir, "cli-skills"), target: join(paths.sdk, ".agents", "skills"), readonly: true },
+    ];
+  },
+
+  containerCommand() { return codexCommand(codexWorkerInstall); },
+
+  sessionEnv(apiBase, runtimeToken, paths) {
+    return {
+      ...codexEnvironment(apiBase, runtimeToken, join(paths.sdk, ".codex"), codexWorkerInstall),
+      // The runtime already supplies the filesystem/process sandbox. Docker hosts
+      // need not support nesting Codex's Linux sandbox inside a worker.
+      INITIAL_AGENT_MODE: "agent-full-access",
+    };
+  },
+
+  async runProbe(prompt, opts, config) {
+    const home = mkdtempSync(join(tmpdir(), "catman-codex-probe-"));
+    const installation = codexInstall(config.mainDataDir);
+    try {
+      return await withLocalCodex(installation, home, { modelCatalogPath: join(config.dataDir, "execution", "codex-models.json") }, async spawn => {
+        const cwd = opts.cwd ?? home;
+        const session = new AcpSession(() => spawn(cwd), {
+          cwd, model: opts.model ?? config.model, maxTurns: 1,
+          systemPromptAppend: systemInstructionSupplement(config.persona),
+          logLabel: "selfcheck", idleMs: 50, onClose: () => {}, stopAgent: async () => {},
+        });
+        try { return await session.run({ prompt, attachments: [], signal: opts.abortController?.signal }); }
+        finally { session.close(); }
+      });
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  },
+};
+
 export function resolveHarness(config: Pick<Config, "harness" | "acpUpstream">): AgentHarness {
   if (config.harness === "claude") return claudeHarness;
   if (config.harness === "agy") return agyHarness;
+  if (config.harness === "codex") return codexHarness;
   const upstream = config.acpUpstream ?? "none";
   return {
     ...genericAcpHarness,

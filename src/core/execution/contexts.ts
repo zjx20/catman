@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { HARNESS_IDS, type HarnessId } from "../../config.js";
 import { writeJsonFileAtomic } from "../file-store.js";
 import {
   encodeProjectDir,
@@ -19,8 +20,8 @@ import { readScopedFile } from "../scoped-files.js";
 import { assertSafeSessionId } from "./transcript-recorder.js";
 
 export type ContextKind = "chat" | "cron";
-export type HarnessKind = "claude" | "agy" | "acp";
-export const HARNESS_KINDS: readonly HarnessKind[] = ["claude", "agy", "acp"];
+export type HarnessKind = HarnessId;
+export const HARNESS_KINDS = HARNESS_IDS;
 
 export interface ExecutionContext {
   id: string;
@@ -36,6 +37,7 @@ export interface ExecutionContext {
   createdAt: number;
   lastActivityAt: number;
 }
+type StoredContext = ExecutionContext & { codexSessionId?: string };
 export interface ContextPaths {
   root: string;
   work: string;
@@ -72,10 +74,14 @@ export class ContextStore {
   private readonly contexts: ExecutionContext[];
   constructor(readonly root: string, private readonly now: () => number = Date.now) {
     this.path = join(root, "execution", "contexts.json");
-    const raw = readExecutionState<{ schema?: number; contexts?: ExecutionContext[] }>(this.path, {});
+    const raw = readExecutionState<{ schema?: number; contexts?: StoredContext[] }>(this.path, {});
     if (raw.schema !== undefined && raw.schema !== 2) throw new Error("执行上下文格式不受支持，请先完成数据迁移");
-    this.contexts = raw.contexts ?? [];
-    if (!Array.isArray(this.contexts)) throw new Error("执行上下文注册表损坏");
+    const stored = raw.contexts ?? [];
+    if (!Array.isArray(stored)) throw new Error("执行上下文注册表损坏");
+    this.contexts = stored.map(({ codexSessionId, ...c }) => {
+      if (c.harness === "acp" && codexSessionId !== undefined && codexSessionId === c.sdkSessionId) c.harness = "codex";
+      return c;
+    });
     for (const c of this.contexts) {
       if (!/^c_[a-f0-9]{24}$/.test(c.id) || typeof c.userKey !== "string" || !["chat", "cron"].includes(c.kind)) {
         throw new Error("执行上下文注册表损坏，拒绝启动");
@@ -246,7 +252,14 @@ export class ContextStore {
       return out;
     });
   }
-  private save(): void { writeJsonFileAtomic(this.path, { schema: 2, contexts: this.contexts }, 0o600); }
+  private save(): void {
+    // Old releases recognize ACP and preserve the optional field. Bind it to the
+    // session ID so an old release can rebind the context without reviving Codex.
+    const contexts: StoredContext[] = this.contexts.map(c => c.harness === "codex"
+      ? { ...c, harness: "acp", codexSessionId: c.sdkSessionId }
+      : c);
+    writeJsonFileAtomic(this.path, { schema: 2, contexts }, 0o600);
+  }
 }
 
 /** Only trusted control-plane code translates local paths to daemon-host paths. */

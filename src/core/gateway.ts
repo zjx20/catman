@@ -1637,7 +1637,7 @@ export class Gateway {
         `引擎:${cur.harness}${own ? "(你设的)" : "(默认)"} · 当前模型:${cur.model ?? "由引擎默认决定"}`,
         "各引擎就绪状态与可用模型：",
         this.modelCatalog.formatCatalogSummary(cur.harness, allowlist),
-        "切换指令（替换参数值）：", codeBlock(`${cmd.canonical} <claude|agy|acp>`),
+        "切换指令（替换参数值）：", codeBlock(`${cmd.canonical} <claude|agy|codex|acp>`),
         "回到默认设置：", codeBlock(`${cmd.canonical} 默认`),
       ].join("\n\n");
     }

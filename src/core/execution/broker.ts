@@ -1,14 +1,17 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { EnvHttpProxyAgent, request } from "undici";
+import { dirname, join } from "node:path";
 import { writeJsonFileAtomic } from "../file-store.js";
 import type { RuntimeManager, RuntimeRecord } from "./runtime.js";
 import { readExecutionState } from "./contexts.js";
+import { CodexBroker, type CodexBrokerOptions } from "./codex-broker.js";
 
 export interface SharedEndpoint { url: string; headers?: Record<string, string>; adminOnly?: boolean; methods?: string[] }
 export interface SharedTools { mcp: Record<string, SharedEndpoint>; services: Record<string, SharedEndpoint> }
 export interface CapabilityBrokerOptions {
   headersTimeoutMs?: number;
   bodyTimeoutMs?: number;
+  codexUpstream?: CodexBrokerOptions["upstream"];
 }
 
 export const DEFAULT_BROKER_HEADERS_TIMEOUT_MS = 45_000;
@@ -43,6 +46,7 @@ const NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 
 /** Secrets stay in the control plane. A worker gets permission to invoke a named service. */
 export class CapabilityBroker {
+  readonly codex: CodexBroker;
   private tools: SharedTools;
   private readonly sessions = new Map<string, string>();
   private readonly dispatcher = new EnvHttpProxyAgent({ noProxy: ["localhost", "127.0.0.1", process.env.NO_PROXY ?? process.env.no_proxy ?? ""].join(",") });
@@ -58,9 +62,14 @@ export class CapabilityBroker {
     this.validate(this.tools);
     this.headersTimeoutMs = opts?.headersTimeoutMs ?? DEFAULT_BROKER_HEADERS_TIMEOUT_MS;
     this.bodyTimeoutMs = opts?.bodyTimeoutMs ?? DEFAULT_BROKER_BODY_TIMEOUT_MS;
+    this.codex = new CodexBroker({
+      authorize: token => /^at-[a-f0-9]{64}$/.test(token) && this.runtimes.resolve(token.slice(3))?.harness === "codex",
+      modelCatalogPath: join(dirname(path), "codex-models.json"),
+      ...(opts?.codexUpstream ? { upstream: opts.codexUpstream } : {}),
+    });
   }
   configure(value: SharedTools): void { this.validate(value); writeJsonFileAtomic(this.path, value, 0o600); this.tools = structuredClone(value); }
-  async close(): Promise<void> { await this.dispatcher.close(); }
+  async close(): Promise<void> { await Promise.all([this.dispatcher.close(), this.codex.close()]); }
   describe() {
     const redact = (map: Record<string, SharedEndpoint>) => Object.fromEntries(Object.entries(map).map(([name, endpoint]) => [name, {
       url: endpoint.url, adminOnly: endpoint.adminOnly ?? false, methods: endpoint.methods,

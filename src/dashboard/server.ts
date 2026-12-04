@@ -119,6 +119,7 @@ export interface DashboardOptions {
 
 export class Dashboard {
   private server?: Server;
+  private codexModelServer?: Server;
   private readonly auth: DashboardAuth;
   /** 打开着的 SSE 响应。关闭时要先把它们收掉,见 stop()。 */
   private readonly streams = new Set<ServerResponse>();
@@ -134,6 +135,19 @@ export class Dashboard {
     this.server.listen(this.opts.port, () => {
       console.info(`dashboard 监听 http://0.0.0.0:${this.opts.port}`);
     });
+    const execution = this.opts.executionApi;
+    const port = execution?.opts.config.codexModelPort;
+    if (execution && port !== undefined) {
+      const broker = execution.opts.broker.codex;
+      const urlFor = (req: IncomingMessage) => new URL("http://localhost" + (req.url?.startsWith("/") ? req.url : "/"));
+      this.codexModelServer = createServer((req, res) => {
+        void broker.handle(req, res, urlFor(req), true);
+      });
+      this.codexModelServer.on("upgrade", (req, socket, head) => {
+        void broker.handleUpgrade(req, socket, head, urlFor(req));
+      });
+      this.codexModelServer.listen(port);
+    }
   }
 
   async stop(): Promise<void> {
@@ -141,10 +155,10 @@ export class Dashboard {
     // 进程卡在优雅关闭里出不去。
     for (const res of this.streams) res.end();
     this.streams.clear();
-    await new Promise<void>((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-    });
+    await Promise.all([this.server, this.codexModelServer].map(server => new Promise<void>(resolve => {
+      if (!server) return resolve();
+      server.close(() => resolve());
+    })));
   }
 
   private allowsAdmin(req: IncomingMessage): boolean {

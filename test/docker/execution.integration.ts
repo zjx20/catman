@@ -8,6 +8,8 @@ import { loadConfig } from "../../src/config.js";
 import { Agent } from "../../src/core/agent.js";
 import { CronStore } from "../../src/core/cron/store.js";
 import { CapabilityBroker } from "../../src/core/execution/broker.js";
+import { codexInstall } from "../../src/core/execution/codex.js";
+import { CODEX_PROBE_MODEL, CODEX_PROBE_PAT, startCodexProbeUpstream } from "../../src/core/execution/codex-probe.js";
 import { ContextStore, type ExecutionContext } from "../../src/core/execution/contexts.js";
 import { ContextScriptRunner } from "../../src/core/execution/cron-runner.js";
 import { RuntimeManager, dockerCommand, type RuntimeRecord } from "../../src/core/execution/runtime.js";
@@ -172,6 +174,58 @@ test("Docker 执行上下文端到端", { timeout: 240_000 }, async t => {
   const a = await runtimes.ensure(alice), b = await runtimes.ensure(bob), adm = await runtimes.ensure(admin);
   const aPaths = contexts.paths(alice), bPaths = contexts.paths(bob);
   let sdkSessionId = "", sdkAgentIds: string[] = [];
+
+  const codexTestInstall = process.env.CATMAN_CODEX_TEST_INSTALL;
+  await t.test("真实 Codex worker：原生 PAT broker、压缩请求和回收后续聊", { skip: !codexTestInstall }, async () => {
+    cpSync(codexTestInstall!, codexInstall(root), { recursive: true, verbatimSymlinks: true });
+    process.env.CATMAN_CODEX_PAT = CODEX_PROBE_PAT;
+    let codexAgent: Agent | undefined;
+    let codexManager: RuntimeManager | undefined;
+    let controlBroker: CapabilityBroker | undefined;
+    const listeners: Server[] = [];
+    const requests: string[] = [];
+    try {
+      const model = startCodexProbeUpstream(body => requests.push(JSON.stringify(body)));
+      listeners.push(model);
+      const origin = `http://127.0.0.1:${await listen(model)}`;
+      const codexConfig = { ...config, harness: "codex" as const };
+      const manager = new RuntimeManager(codexConfig, contexts, options);
+      codexManager = manager;
+      const broker = new CapabilityBroker(join(root, "execution/codex-test-tools.json"), manager, options.isAdmin, {
+        codexUpstream: { auth: origin + "/auth", model: origin + "/model", account: origin + "/account" },
+      });
+      controlBroker = broker;
+      const codexApi = new ExecutionApi({ config: codexConfig, contexts, runtimes: manager, broker, turns: new TurnTokens(), isAdmin: options.isAdmin });
+      const accounts = createServer((req, res) => void codexApi.handle(req, res, new URL(req.url!, "http://localhost"), false));
+      const models = createServer((req, res) => void broker.codex.handle(req, res, new URL(req.url!, "http://localhost"), true));
+      models.on("upgrade", (req, socket, head) => void broker.codex.handleUpgrade(req, socket, head, new URL(req.url!, "http://localhost")));
+      listeners.push(accounts, models);
+      codexConfig.apiBase = `http://${controlHost}:${await listen(accounts)}`;
+      codexConfig.codexModelApiBase = `http://${controlHost}:${await listen(models)}`;
+      codexAgent = new Agent(codexConfig, { contexts, runtimes: manager, broker });
+      const context = contexts.chat("codex-docker-probe");
+      const first = await codexAgent.run("first codex docker marker", { context, model: CODEX_PROBE_MODEL });
+      assert.equal(first.text, "ok");
+      const runtime = manager.all(context.userKey)[0]!;
+      const inspect = JSON.parse(await docker(["inspect", runtime.container]))[0];
+      assert.ok(inspect.Config.Env.every((entry: string) => !entry.includes(CODEX_PROBE_PAT)));
+      await manager.stop(context.id, "test cleanup", true);
+      const second = await codexAgent.run("second codex docker marker", {
+        context: contexts.get(context.id)!, model: CODEX_PROBE_MODEL, resumeSessionId: first.sessionId,
+      });
+      assert.equal(second.text, "ok");
+      assert.equal(second.sessionId, first.sessionId);
+      assert.ok(requests.some(request => request.includes("first codex docker marker") && request.includes("second codex docker marker")));
+      await manager.stop(context.id, "test cleanup", true);
+    } finally {
+      codexAgent?.close();
+      codexManager?.close();
+      await controlBroker?.close();
+      await Promise.all(listeners.map(close));
+      if (savedEnv.CATMAN_CODEX_PAT === undefined) delete process.env.CATMAN_CODEX_PAT;
+      else process.env.CATMAN_CODEX_PAT = savedEnv.CATMAN_CODEX_PAT;
+    }
+  });
 
   await t.test("真实挂载：跨租户和跨会话隔离、共享只读、管理员源码、资源限制", async () => {
     writeFileSync(join(aPaths.home, "private"), "alice-only"); writeFileSync(join(bPaths.home, "private"), "bob-only");
