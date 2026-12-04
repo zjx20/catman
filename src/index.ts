@@ -276,10 +276,15 @@ async function main(): Promise<void> {
     quota: {
       timeZone: config.tz,
       windowsFor(userKey, sessionId, signal) {
-        const context = contexts.bySession(userKey, sessionId);
-        if (!context?.harness || context.sdkSessionId !== sessionId) return undefined;
-        const harness = resolveHarness({ harness: context.harness, acpUpstream: config.acpUpstream });
-        return harness.getQuotaWindows?.({ broker }, signal);
+        let harness: Config["harness"];
+        if (sessionId === undefined) {
+          harness = prefs.effective(userKey).harness;
+        } else {
+          const context = contexts.bySession(userKey, sessionId);
+          if (!context?.harness || context.sdkSessionId !== sessionId) return undefined;
+          harness = context.harness;
+        }
+        return resolveHarness({ harness, acpUpstream: config.acpUpstream }).getQuotaWindows?.({ broker }, signal);
       },
     },
     // 提醒轮询:取超时时长的 1/10,但不短于 1 分钟。

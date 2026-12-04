@@ -151,7 +151,7 @@ export const DEPLOY_NEWS_INTERVAL_MS = 15_000;
  */
 const NEWS_MAX_ATTEMPTS = 3;
 const NEWS_RETRY_MS = 60_000;
-const REMINDER_QUOTA_TIMEOUT_MS = 2_000;
+const QUOTA_TIMEOUT_MS = 2_000;
 
 export interface GatewayOptions {
   execution?: { contexts: ContextStore; runtimes: RuntimeManager; ops?: OpsManager };
@@ -181,7 +181,8 @@ export interface GatewayOptions {
   reminderIntervalMs: number;
   quota?: {
     timeZone: string;
-    windowsFor(userKey: string, sessionId: string, signal: AbortSignal): Promise<readonly QuotaWindow[]> | undefined;
+    /** 有会话 ID 时查询该会话的引擎，否则查询用户当前所选引擎。 */
+    windowsFor(userKey: string, sessionId: string | undefined, signal: AbortSignal): Promise<readonly QuotaWindow[]> | undefined;
   };
   /** 谁能使用本助手。默认全放行(仅适合 stdin 这类本地通道)。 */
   admission?: AdmissionPolicy;
@@ -1167,6 +1168,10 @@ export class Gateway {
 
       case "status":
         await this.trySend(userKey, this.statusText(userKey), "状态");
+        return;
+
+      case "quota":
+        await this.trySend(userKey, await this.quotaText(userKey), "订阅额度");
         return;
 
       case "upgradeStatus":
@@ -2368,7 +2373,7 @@ export class Gateway {
       try {
         let text = reminderText(shortSessionId(current.sessionId));
         if (this.quota) {
-          const quotaText = await this.reminderQuotaText(userKey, current.sessionId, this.quota);
+          const quotaText = await this.quotaText(userKey, current.sessionId);
           const latest = this.sessions.dueReminderFor(userKey);
           if (attempt.cancelled || latest?.sessionId !== current.sessionId || latest.lastActive !== current.lastActive ||
               this.pending.has(userKey) || this.queues.has(userKey) || this.turns.foregroundFor(userKey)) return;
@@ -2384,15 +2389,18 @@ export class Gateway {
     }));
   }
 
-  private async reminderQuotaText(userKey: string, sessionId: string, quota: NonNullable<GatewayOptions["quota"]>): Promise<string> {
+  private async quotaText(userKey: string, sessionId?: string): Promise<string> {
+    const quota = this.quota;
+    const unsupported = "当前引擎不提供额度查询。";
+    if (!quota) return unsupported;
     const unavailable = "订阅额度暂未查到。";
     const abort = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     try {
       const request = quota.windowsFor(userKey, sessionId, abort.signal);
-      if (!request) return "当前引擎不提供额度查询。";
+      if (!request) return unsupported;
       const windows = await Promise.race([request, new Promise<undefined>(resolve => {
-        timer = setTimeout(() => { abort.abort(); resolve(undefined); }, REMINDER_QUOTA_TIMEOUT_MS);
+        timer = setTimeout(() => { abort.abort(); resolve(undefined); }, QUOTA_TIMEOUT_MS);
       })]);
       return windows?.length ? formatQuotaWindows(windows, quota.timeZone) : unavailable;
     } catch {

@@ -1532,6 +1532,40 @@ test("硬指令绕过串行队列:回合卡住时 /状态 仍然立即响应", a
   await stuck;
 });
 
+test("/额度 查询所选引擎，首次来信和回合运行中都能直接返回", async () => {
+  const now = Date.UTC(2026, 11, 5, 8);
+  const windows = [{ startAt: now, endAt: now + 5 * TIMEOUT, usedRatio: 0.35 }];
+  const queries: Array<[string, string | undefined]> = [];
+  const { channel, agent, sessions } = build(() => now, {
+    quota: {
+      timeZone: "UTC",
+      windowsFor(userKey, sessionId) {
+        queries.push([userKey, sessionId]);
+        return Promise.resolve(windows);
+      },
+    },
+  });
+  const expected = formatQuotaWindows(windows, "UTC");
+  await channel.receive(U1, "/额度");
+  assert.equal(channel.sent.at(-1)?.text, expected);
+  assert.equal(sessions.currentOf(U1), undefined);
+  assert.equal(agent.calls.length, 0);
+
+  let finish!: () => void;
+  agent.gate = new Promise(resolve => { finish = resolve; });
+  const turn = channel.receive(U1, "继续工作");
+  try {
+    await waitUntil(() => agent.inFlight === 1, "前台回合");
+    await channel.receive(U1, "/quota");
+    assert.equal(channel.sent.at(-1)?.text, expected);
+    assert.equal(agent.calls.length, 1);
+    assert.deepEqual(queries, [[U1, undefined], [U1, undefined]]);
+  } finally {
+    finish();
+    await turn;
+  }
+});
+
 test("/取消 中断在飞回合,用户收到交代", async () => {
   const t = 1_000_000;
   const { channel, agent } = build(() => t);

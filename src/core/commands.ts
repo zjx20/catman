@@ -35,6 +35,7 @@ export type CommandName =
   | "reclaimRuntime"
   | "help"
   | "status"
+  | "quota"
   | "jobs"
   | "nop"
   | "harness"
@@ -118,6 +119,13 @@ export const COMMAND_TABLE: readonly CommandDef[] = [
     canonical: "/状态",
     aliases: ["/status", "/狀態"],
     desc: "看当前模型、会话空闲时长、各项生效配置(不花额度)",
+    immediate: true,
+  },
+  {
+    name: "quota",
+    canonical: "/额度",
+    aliases: ["/quota", "/額度"],
+    desc: "查询当前所选引擎的订阅额度",
     immediate: true,
   },
   {

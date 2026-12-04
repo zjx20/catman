@@ -12,6 +12,9 @@ test("规范形式与别名都能识别", () => {
   assert.equal(parseCommand("/help")?.cmd.name, "help");
   assert.equal(parseCommand("/HELP")?.cmd.name, "help", "大小写不敏感");
   assert.equal(parseCommand("  /状态  ")?.cmd.name, "status", "前后空白无所谓");
+  for (const command of ["/额度", "/quota", "/額度"]) {
+    assert.equal(parseCommand(command)?.cmd.name, "quota");
+  }
   assert.equal(parseCommand("/new")?.cmd.name, "newSession");
   assert.equal(parseCommand("/cancel")?.cmd.name, "cancel");
   assert.equal(parseCommand("/继续")?.cmd.name, "continue");
@@ -91,7 +94,7 @@ test("/发布 必须带得了参数 —— 那个 sha 就是确认口令本身",
 });
 
 test("日常指令一个都不能是 adminOnly —— 那会让普通用户连 /取消 都用不了", () => {
-  for (const name of ["help", "status", "nop", "cancel", "continue", "newSession", "switchSession"]) {
+  for (const name of ["help", "status", "quota", "nop", "cancel", "continue", "newSession", "switchSession"]) {
     const cmd = COMMAND_TABLE.find((c) => c.name === name);
     assert.notEqual(cmd?.adminOnly, true, `${name} 不该是 adminOnly`);
   }
