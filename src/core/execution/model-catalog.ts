@@ -309,7 +309,7 @@ export class ModelCatalog {
     if (harness === "codex") {
       if (!codexInstalled(codexInstall(cfg.mainDataDir))) return { available: false, reason: "缺少 Codex CLI 或 ACP 桥接器" };
       if (!isCodexPat(env["CATMAN_CODEX_PAT"]?.trim())) return { available: false, reason: "未配置有效的 CATMAN_CODEX_PAT" };
-      if (!cfg.codexModelApiBase) return { available: false, reason: "未配置 Codex 模型 broker" };
+      if (!cfg.codexModelApiBase || !cfg.codexAccountApiBase) return { available: false, reason: "未配置 Codex broker" };
       return { available: true };
     }
 

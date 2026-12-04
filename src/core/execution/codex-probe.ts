@@ -39,7 +39,7 @@ export function startCodexProbeUpstream(onPrompt: (request: unknown) => void) {
       if (path === "/model/models") return json({ models: [model] });
       if (path === "/account/wham/accounts/check") return json({
         accounts: [{
-          id: accountId, plan_type: "enterprise", workspace_backend_origin: "https://workspace.example.invalid",
+          id: accountId, plan_type: "enterprise", workspace_backend_origin: "NO_CONSTRAINT",
           account_routing_override: "NO_CONSTRAINT",
         }],
       });

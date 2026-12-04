@@ -144,7 +144,7 @@ CATMAN_CODEX_PAT=<Catman 专用的 Codex PAT>
 
 控制面将安装目录只读挂给 worker。Codex 继续使用内置 `openai` provider，并在独立的 `work/` 中运行，原生会话保存在同一 context 的 `sdk/.codex/`。`CODEX_ACCESS_TOKEN` 在 worker 内只包含当前 runtime 的能力令牌。broker 对身份、账号和模型请求替换 bearer 凭据，对模型请求保留工作区头、压缩请求体和流式传输。
 
-Codex PAT 使用独立的 `/api/runtime/codex-pat/` 路由。模型入口 `/api/runtime/codex-pat/model/backend-api/codex` 默认使用 dashboard 端口加 `1000`（主人格默认 `9787`），与账号入口分开监听，供 `mynet` 上的 worker 访问。请求和响应的端到端头默认透传，broker 管理账号与认证字段，并按 HTTP 协议处理逐跳头。部署有自定义端口或内部反代时，可设置 `CATMAN_CODEX_MODEL_PORT` 与 `CATMAN_CODEX_MODEL_API_BASE`。对守护人格分别使用 `CATMAN_RESCUE_CODEX_MODEL_PORT` 与 `CATMAN_RESCUE_CODEX_MODEL_API_BASE`。对外部上游重定向，broker 返回错误。
+Codex PAT 使用独立的 `/api/runtime/codex-pat/` 路由。模型入口 `/api/runtime/codex-pat/model/backend-api/codex` 默认使用 dashboard 端口加 `1000`（主人格默认 `9787`）。账号入口使用 HTTPS，默认端口为 dashboard 端口加 `1001`（主人格默认 `9788`）。这两个端口供 `mynet` 上的 worker 访问。控制面生成并保管账号入口的 CA 私钥，worker 通过只读挂载的公开证书信任该入口。请求和响应的端到端头默认透传，broker 管理账号与认证字段，并按 HTTP 协议处理逐跳头。部署有自定义端口或内部反代时，可设置 `CATMAN_CODEX_MODEL_PORT`、`CATMAN_CODEX_MODEL_API_BASE` 和 `CATMAN_CODEX_ACCOUNT_PORT`。对守护人格分别使用 `CATMAN_RESCUE_CODEX_MODEL_PORT`、`CATMAN_RESCUE_CODEX_MODEL_API_BASE` 和 `CATMAN_RESCUE_CODEX_ACCOUNT_PORT`。对外部上游重定向，broker 返回错误。
 
 模型目录默认来自 Codex 后端。需要设置每个模型的窗口或推理档位时，可在该人格的 `execution/codex-models.json` 放置完整的 [Codex 原生模型目录](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#implement-the-catalog-endpoint)（顶层 `models` 数组）。例如可在对应模型条目中设置 `context_window` 和 `max_context_window`。Catman 的模型探测与 worker 使用同一目录。
 

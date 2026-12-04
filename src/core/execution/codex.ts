@@ -1,12 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, mkdirSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CODEX_ACCOUNT_PATH, CODEX_AUTH_PATH, CODEX_MODEL_PATH,
   CodexBroker, codexCapability, type CodexBrokerOptions,
 } from "./codex-broker.js";
 import { spawnAcpSubprocess, type AcpDuplexStreams } from "./acp-session.js";
+import { createCodexAccountTls } from "./codex-tls.js";
 
 export const codexWorkerInstall = "/runtime/harness/codex";
 export const codexInstall = (mainDataDir: string): string => join(mainDataDir, "harness", "codex");
@@ -32,6 +35,7 @@ function base(value: string): URL {
 export function codexConfig(apiBase: string, modelApiBase: string): string {
   const account = base(apiBase);
   const model = base(modelApiBase);
+  if (account.protocol !== "https:") throw new Error("Codex 账号 broker 必须使用 HTTPS");
   if (account.origin === model.origin) throw new Error("Codex 模型与账号入口必须使用不同的 origin");
   return [
     'model_provider = "openai"',
@@ -63,9 +67,11 @@ export async function withLocalCodex<T>(
   const broker = new CodexBroker({ ...options, authorize: value => value === codexCapability(runtimeToken) });
   const listeners: Server[] = [];
   const cleanups: Array<() => Promise<void>> = [];
-  const listen = async (model: boolean) => {
+  const tlsDir = mkdtempSync(join(tmpdir(), "catman-codex-trust-"));
+  const listen = async (model: boolean, tls: ReturnType<typeof createCodexAccountTls>) => {
     const address = (raw: string | undefined) => new URL("http://127.0.0.1" + (raw?.startsWith("/") ? raw : "/"));
-    const server = createServer((req, res) => void broker.handle(req, res, address(req.url), model));
+    const server = model ? createServer() : createHttpsServer(tls);
+    server.on("request", (req, res) => void broker.handle(req, res, address(req.url), model));
     if (model) server.on("upgrade", (req, socket, head) => void broker.handleUpgrade(req, socket, head, address(req.url)));
     listeners.push(server);
     await new Promise<void>((resolve, reject) => {
@@ -74,14 +80,16 @@ export async function withLocalCodex<T>(
     });
     const bound = server.address();
     if (!bound || typeof bound === "string") throw new Error("Codex 自检 broker 未启动");
-    return `http://127.0.0.1:${bound.port}`;
+    return `${model ? "http" : "https"}://127.0.0.1:${bound.port}`;
   };
   try {
-    const [apiBase, modelApiBase] = await Promise.all([listen(false), listen(true)]);
+    const tls = createCodexAccountTls(tlsDir, "https://127.0.0.1");
+    const [apiBase, modelApiBase] = await Promise.all([listen(false, tls), listen(true, tls)]);
     mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     writeFileSync(join(codexHome, "config.toml"), codexConfig(apiBase, modelApiBase), { mode: 0o600 });
     const env = {
       PATH: process.env.PATH, HOME: codexHome, NO_PROXY: "127.0.0.1,localhost", INITIAL_AGENT_MODE: "read-only",
+      CODEX_CA_CERTIFICATE: tls.caPath,
       ...codexEnvironment(apiBase, runtimeToken, codexHome, installation),
     };
     return await run(cwd => {
@@ -109,5 +117,6 @@ export async function withLocalCodex<T>(
       server.close(() => resolve());
       server.closeAllConnections();
     })));
+    rmSync(tlsDir, { recursive: true, force: true });
   }
 }

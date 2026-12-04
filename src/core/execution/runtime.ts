@@ -16,6 +16,7 @@ export interface RuntimeRecord {
   contextId: string; userKey: string; container: string; token: string; admin: boolean;
   /** 创建该容器时绑定的引擎标识；引擎切换后旧容器会在下次访问或巡检时重建。 */
   harness?: Config["harness"];
+  codexAccountApiBase?: string;
   createdAt: number; lastInteractionAt: number; extensionUntil: number; warnedDeadline?: number;
   tasks: TaskRecord[]; sdkTasks: Array<{ task_id: string; description: string; ambient?: boolean }>;
   /** Control-plane ownership; worker events cannot opt themselves out of notification. */
@@ -36,7 +37,7 @@ export async function dockerCommand(args: string[], env?: NodeJS.ProcessEnv): Pr
   });
 }
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-export function networkEnvironment(apiBase: string, extraApiBase?: string): Record<string, string> {
+export function networkEnvironment(apiBase: string, ...extraApiBases: Array<string | undefined>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]) {
     const value = process.env[key]; if (!value) continue;
@@ -44,7 +45,8 @@ export function networkEnvironment(apiBase: string, extraApiBase?: string): Reco
     if (url.username || url.password) throw new Error("worker 不能接收带凭据的公共代理 URL，请配置不含凭据的内部代理网关");
     env[key] = value;
   }
-  env.NO_PROXY = [process.env.NO_PROXY ?? process.env.no_proxy ?? "", new URL(apiBase).hostname, extraApiBase && new URL(extraApiBase).hostname, "localhost", "127.0.0.1"].filter(Boolean).join(",");
+  const hosts = [apiBase, ...extraApiBases].flatMap(base => base ? [new URL(base).hostname] : []);
+  env.NO_PROXY = [process.env.NO_PROXY ?? process.env.no_proxy ?? "", ...hosts, "localhost", "127.0.0.1"].filter(Boolean).join(",");
   env.no_proxy = env.NO_PROXY;
   return env;
 }
@@ -129,6 +131,12 @@ export class RuntimeManager {
     let old = this.records.find(r => r.contextId === context.id);
     if (old && old.admin !== this.opts.isAdmin(context.userKey)) { await this.remove(context.id, "用户权限已改变"); old = undefined; }
     if (old && (old.harness ?? "claude") !== harness.id) { await this.remove(context.id, "执行引擎已切换"); old = undefined; }
+    const codex = harness.id === "codex" ? this.config : undefined;
+    if (old && codex && old.codexAccountApiBase !== codex.codexAccountApiBase) {
+      if (old.tasks.some(task => task.endedAt === undefined) || old.sdkTasks.length) throw new Error("请等待后台任务结束后升级 Codex 账号连接");
+      await this.remove(context.id, "Codex 账号连接配置已改变");
+      old = undefined;
+    }
     if (old) {
       // A daemon outage must not be confused with a missing container.
       let state: string;
@@ -151,6 +159,7 @@ export class RuntimeManager {
     const inheritedTaskIds = history.filter(t => t && /^t_[a-f0-9-]{36}$/.test(t.id) && t.status !== "running" && Number.isFinite(t.endedAt)).map(t => t.id);
     const r: RuntimeRecord = { contextId: context.id, userKey: context.userKey, container: `catman-ctx-${context.id}-${generation}`,
       token: randomBytes(32).toString("hex"), admin: this.opts.isAdmin(context.userKey), harness: harness.id,
+      ...(codex?.codexAccountApiBase ? { codexAccountApiBase: codex.codexAccountApiBase } : {}),
       createdAt: this.now(), lastInteractionAt: this.now(), extensionUntil: 0, tasks: [], sdkTasks: [], inheritedTaskIds };
     let launchAttempted = false;
     try {
@@ -180,7 +189,7 @@ export class RuntimeManager {
         if (!existsSync(this.config.srcDir)) throw new Error("管理员源码目录不存在");
         mount(this.config.srcDir, "/catman-src");
       }
-      const env: NodeJS.ProcessEnv = { ...networkEnvironment(this.config.apiBase, harness.id === "codex" ? this.config.codexModelApiBase : undefined), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
+      const env: NodeJS.ProcessEnv = { ...networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
         ...harness.containerEnv(p), CATMAN_CONTEXT_DIR: p.work, CATMAN_USER_PRIVATE_DIR: "/user", TINI_SUBREAPER: "1", CATMAN_TASKS_DIR: p.tasks,
         CATMAN_API_BASE: this.config.apiBase, CATMAN_RUNTIME_TOKEN: r.token, TZ: this.config.tz };
       for (const key of Object.keys(env)) args.push("-e", key);

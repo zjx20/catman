@@ -171,7 +171,7 @@ test("Codex WebSocket upgrade retains the handshake and replaces the capability"
 test("Codex worker mounts only the pinned installation and receives a scoped PAT-shaped token", async t => {
   const f = executionFixture();
   t.after(f.cleanup);
-  const config = { ...f.config, harness: "codex" as const, codexModelApiBase: "http://catman:9787" };
+  const config = { ...f.config, harness: "codex" as const, codexModelApiBase: "http://catman:9787", codexAccountApiBase: "https://catman:9788" };
   const previous = process.env.CATMAN_CODEX_PAT;
   process.env.CATMAN_CODEX_PAT = "at-control-plane-only";
   t.after(() => {
@@ -189,14 +189,16 @@ test("Codex worker mounts only the pinned installation and receives a scoped PAT
   assert.ok(instance);
   assert.equal(runtime.harness, "codex");
   assert.ok(instance.args.some(arg => arg.endsWith("dst=/runtime/harness/codex,readonly")));
+  assert.ok(instance.args.some(arg => arg.endsWith("dst=/runtime/harness/codex-ca.pem,readonly")));
+  assert.ok(instance.args.every(arg => !arg.includes("ca.key")));
   assert.equal(instance.env?.CATMAN_CODEX_PAT, undefined);
   const codexHome = join(f.contexts.paths(context).sdk, ".codex");
   assert.ok(instance.args.some(arg => arg.endsWith(`dst=${codexHome}/config.toml,readonly`)));
   const projection = new ExecutionArtifacts(config.dataDir).projection(context.id, runtime.container.slice(-16));
-  assert.equal(readFileSync(join(projection, "codex-config.toml"), "utf8"), codexConfig(config.apiBase, config.codexModelApiBase));
+  assert.equal(readFileSync(join(projection, "codex-config.toml"), "utf8"), codexConfig(config.codexAccountApiBase, config.codexModelApiBase));
   assert.match(readFileSync(join(projection, "codex-config.toml"), "utf8"), /\/api\/runtime\/codex-pat\/model\/backend-api\/codex/);
   assert.match(readFileSync(runtimes.wrapper(context, runtime), "utf8"), /codex-acp/);
-  const env = codexEnvironment(config.apiBase, runtime.token, codexHome, "/runtime/harness/codex");
+  const env = codexEnvironment(config.codexAccountApiBase, runtime.token, codexHome, "/runtime/harness/codex");
   assert.equal(env.CODEX_ACCESS_TOKEN, `at-${runtime.token}`);
   assert.equal(env.CODEX_HOME, codexHome);
   assert.ok(!JSON.stringify(env).includes(process.env.CATMAN_CODEX_PAT));

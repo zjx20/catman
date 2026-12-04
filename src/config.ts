@@ -162,6 +162,8 @@ export interface Config {
   /** Codex 模型入口与账号入口使用不同的 origin，避免工作区路由重写模型入口。 */
   codexModelPort?: number;
   codexModelApiBase?: string;
+  codexAccountPort?: number;
+  codexAccountApiBase?: string;
   containerName: string;
   maxImageBytes: number;
   maxImagesPerTurn: number;
@@ -203,9 +205,14 @@ export function loadConfig(): Config {
   const acpUpstream = parseModelUpstream(process.env.CATMAN_ACP_UPSTREAM, harness);
   const apiBase = str("CATMAN_API_BASE", `http://${containerName}:${dashboardPort}`);
   const codexModelPort = num("CATMAN_CODEX_MODEL_PORT", dashboardPort + 1000);
+  const codexAccountPort = num("CATMAN_CODEX_ACCOUNT_PORT", dashboardPort + 1001);
   const codexEnabled = harness === "codex" || Boolean(process.env.CATMAN_CODEX_PAT?.trim());
   if (codexEnabled && (!Number.isInteger(codexModelPort) || codexModelPort < 1 || codexModelPort > 65535 || codexModelPort === dashboardPort)) {
     throw new Error("CATMAN_CODEX_MODEL_PORT 必须是与 dashboard 不同的有效端口");
+  }
+  if (codexEnabled && (!Number.isInteger(codexAccountPort) || codexAccountPort < 1 || codexAccountPort > 65535 ||
+    codexAccountPort === dashboardPort || codexAccountPort === codexModelPort)) {
+    throw new Error("CATMAN_CODEX_ACCOUNT_PORT 必须是独立于 dashboard 和模型入口的有效端口");
   }
   return {
     dataDir,
@@ -234,7 +241,10 @@ export function loadConfig(): Config {
     progressEnabled: bool("CATMAN_PROGRESS", true),
     // 默认按容器名寻址,不再用 127.0.0.1 —— 见 Config.apiBase 上面那段。
     apiBase,
-    ...(codexEnabled ? { codexModelPort, codexModelApiBase: str("CATMAN_CODEX_MODEL_API_BASE", `http://${containerName}:${codexModelPort}`) } : {}),
+    ...(codexEnabled ? {
+      codexModelPort, codexModelApiBase: str("CATMAN_CODEX_MODEL_API_BASE", `http://${containerName}:${codexModelPort}`),
+      codexAccountPort, codexAccountApiBase: `https://${containerName}:${codexAccountPort}`,
+    } : {}),
     containerName,
     maxImageBytes: num("CATMAN_MAX_IMAGE_BYTES", 3_500_000),
     maxImagesPerTurn: num("CATMAN_MAX_IMAGES_PER_TURN", 4),

@@ -24,6 +24,7 @@ import { BUILTIN_SKILLS } from "../skills.js";
 import { neutralizeControlTags } from "../untrusted-content.js";
 import { codexCommand, codexConfig, codexEnvironment, codexInstall, codexInstalled, codexWorkerInstall, withLocalCodex } from "./codex.js";
 import { isCodexPat } from "./codex-broker.js";
+import { codexCaCertificate, codexWorkerCa } from "./codex-tls.js";
 
 /**
  * Agent Harness 统一契约与内置实现（Claude SDK / Antigravity `agy acp` / 通用 ACP）。
@@ -727,8 +728,8 @@ export const codexHarness: AgentHarness = {
   verifyRelease(_releaseDir, config) {
     if (!codexInstalled(codexInstall(config.mainDataDir))) throw new Error("缺少 Codex CLI 或 ACP 桥接器，请安装到 harness/codex");
     if (!isCodexPat(process.env.CATMAN_CODEX_PAT?.trim())) throw new Error("未配置有效的 CATMAN_CODEX_PAT");
-    if (!config.codexModelApiBase) throw new Error("未配置 Codex 模型 broker");
-    codexConfig(config.apiBase, config.codexModelApiBase);
+    if (!config.codexModelApiBase || !config.codexAccountApiBase) throw new Error("未配置 Codex broker");
+    codexConfig(config.codexAccountApiBase, config.codexModelApiBase);
   },
 
   writeProjectionFiles(input) {
@@ -736,13 +737,14 @@ export const codexHarness: AgentHarness = {
     const { shared, personal } = readUserAndSharedInstructions(config.dataDir, input.home);
     const rules = executionRulesBlock(Boolean(config.ops) && input.isAdmin);
     writeFileSync(join(projectionDir, "AGENTS.md"), [shared, personal, rules].join("\n\n"), { mode: 0o600 });
-    writeFileSync(join(projectionDir, "codex-config.toml"), codexConfig(config.apiBase, config.codexModelApiBase!), { mode: 0o600 });
+    writeFileSync(join(projectionDir, "codex-config.toml"), codexConfig(config.codexAccountApiBase!, config.codexModelApiBase!), { mode: 0o600 });
   },
 
   containerMounts({ config, paths, projectionDir }) {
     const home = join(paths.sdk, ".codex");
     return [
       { source: codexInstall(config.mainDataDir), target: codexWorkerInstall, readonly: true },
+      { source: codexCaCertificate(config.dataDir), target: codexWorkerCa, readonly: true },
       { source: join(projectionDir, "AGENTS.md"), target: join(home, "AGENTS.md"), readonly: true },
       { source: join(projectionDir, "codex-config.toml"), target: join(home, "config.toml"), readonly: true },
       { source: join(projectionDir, "cli-skills"), target: join(paths.sdk, ".agents", "skills"), readonly: true },
@@ -754,6 +756,7 @@ export const codexHarness: AgentHarness = {
   sessionEnv(apiBase, runtimeToken, paths) {
     return {
       ...codexEnvironment(apiBase, runtimeToken, join(paths.sdk, ".codex"), codexWorkerInstall),
+      CODEX_CA_CERTIFICATE: codexWorkerCa,
       // The runtime already supplies the filesystem/process sandbox. Docker hosts
       // need not support nesting Codex's Linux sandbox inside a worker.
       INITIAL_AGENT_MODE: "agent-full-access",

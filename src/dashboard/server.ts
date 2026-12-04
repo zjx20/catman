@@ -1,6 +1,8 @@
 import type { ExecutionApi } from "./api-execution.js";
 import type { ContextStore } from "../core/execution/contexts.js";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { createCodexAccountTls } from "../core/execution/codex-tls.js";
 import {
   listSessionsAcross,
   readSession,
@@ -120,6 +122,7 @@ export interface DashboardOptions {
 export class Dashboard {
   private server?: Server;
   private codexModelServer?: Server;
+  private codexAccountServer?: Server;
   private readonly auth: DashboardAuth;
   /** 打开着的 SSE 响应。关闭时要先把它们收掉,见 stop()。 */
   private readonly streams = new Set<ServerResponse>();
@@ -136,10 +139,18 @@ export class Dashboard {
       console.info(`dashboard 监听 http://0.0.0.0:${this.opts.port}`);
     });
     const execution = this.opts.executionApi;
+    const config = execution?.opts.config;
+    const urlFor = (req: IncomingMessage) => new URL("http://localhost" + (req.url?.startsWith("/") ? req.url : "/"));
+    if (execution && config?.codexAccountPort !== undefined && config.codexAccountApiBase) {
+      const tls = createCodexAccountTls(config.dataDir, config.codexAccountApiBase);
+      this.codexAccountServer = createHttpsServer(tls, (req, res) => {
+        void execution.opts.broker.codex.handle(req, res, urlFor(req), false);
+      });
+      this.codexAccountServer.listen(config.codexAccountPort);
+    }
     const port = execution?.opts.config.codexModelPort;
     if (execution && port !== undefined) {
       const broker = execution.opts.broker.codex;
-      const urlFor = (req: IncomingMessage) => new URL("http://localhost" + (req.url?.startsWith("/") ? req.url : "/"));
       this.codexModelServer = createServer((req, res) => {
         void broker.handle(req, res, urlFor(req), true);
       });
@@ -155,7 +166,7 @@ export class Dashboard {
     // 进程卡在优雅关闭里出不去。
     for (const res of this.streams) res.end();
     this.streams.clear();
-    await Promise.all([this.server, this.codexModelServer].map(server => new Promise<void>(resolve => {
+    await Promise.all([this.server, this.codexModelServer, this.codexAccountServer].map(server => new Promise<void>(resolve => {
       if (!server) return resolve();
       server.close(() => resolve());
     })));
