@@ -212,7 +212,7 @@ export class ScriptDeployControl implements DeployControl {
   async requestDeploy(request: string, requestedBy: string): Promise<string> {
     const parsed = parseDeployRequest(request);
     if ("error" in parsed) return parsed.error;
-    const { shaPrefix, bakeSeconds, legacy } = parsed;
+    const { shaPrefix, bakeSeconds } = parsed;
     const candidates = this.publishable();
     const found = resolveShaPrefix(
       candidates.map((c) => c.sha),
@@ -242,7 +242,7 @@ export class ScriptDeployControl implements DeployControl {
     // **值总是显式传过去**,哪怕就是默认值 —— 这样下面那句"要等多久"说的
     // 必定是 deployer 实际会等的时间,不依赖脚本里那个默认值跟这里保持一致。
     const bake = bakeSeconds ?? DEFAULT_BAKE_SECONDS;
-    const push = this.opts.releasePush?.plan(target.sha, requestedBy, bake, legacy);
+    const push = this.opts.releasePush?.plan(target.sha, requestedBy, bake);
     const args = ["deploy", target.sha, "--requested-by", requestedBy];
     if (push?.argument) args.push("--vault-push", push.argument);
     try {
@@ -256,7 +256,7 @@ export class ScriptDeployControl implements DeployControl {
       `接下来是自检 → 切换 → ${humanSeconds(bake)}观察期 → 转稳定,` +
       "期间我会被停掉换版本、失联几分钟。\n" +
       "任何一步没过都会自动退回原来的版本。**每过一关我都主动发消息告诉你**,不用一直等着问。" +
-      (push ? `\n\n${push.description}` : "\n\n转稳定后由旧 deployer 路径推远端。") +
+      (push ? `\n\n${push.description}` : "") +
       (bakeSeconds !== undefined && bakeSeconds < DEFAULT_BAKE_SECONDS
         ? `\n(观察期缩短到 ${humanSeconds(bake)}:过了这段时间之后再崩就不会自动退回了,得你自己发 ${canonicalOf("rollback")}。)`
         : "")
@@ -322,14 +322,12 @@ export class ScriptDeployControl implements DeployControl {
  */
 function parseDeployRequest(
   raw: string,
-): { shaPrefix: string; bakeSeconds?: number; legacy: boolean } | { error: string } {
+): { shaPrefix: string; bakeSeconds?: number } | { error: string } {
   const parts = raw.trim().split(/\s+/).filter(Boolean);
-  const legacy = parts.length > 1 && parts.at(-1) === "--legacy-push";
-  if (legacy) parts.pop();
   const shaPrefix = parts[0] ?? "";
-  if (parts.length <= 1) return { shaPrefix, legacy };
+  if (parts.length <= 1) return { shaPrefix };
   if (parts.length > 2) {
-    return { error: `${canonicalOf("publish")} 版本号和观察期最多跟两段，最后可附加 --legacy-push。` };
+    return { error: `${canonicalOf("publish")} 最多跟两段，为版本号和可选的观察期秒数。` };
   }
   const raw2 = parts[1]!;
   const n = Number(raw2);
@@ -347,7 +345,7 @@ function parseDeployRequest(
         `太短等于把自动回滚那张网撤了(新版本当场崩掉就没人退回它),太长则是 stable 迟迟不动。`,
     };
   }
-  return { shaPrefix, bakeSeconds: n, legacy };
+  return { shaPrefix, bakeSeconds: n };
 }
 
 /** 把秒说成人话。观察期在文案里出现好几处,统一在这儿排版。 */

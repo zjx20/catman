@@ -305,11 +305,11 @@ export CATMAN_NPM_REGISTRY=https://registry.npmmirror.com
 # export CATMAN_PREPARE_MEMORY=2500m
 # export CATMAN_TEST_FLAGS="--test-concurrency=2"
 
-# ① 源码 clone 进数据卷。以 root 跑再 chown 给 10001 —— 部署密钥归 10002(见下一节),
-#    只有 root 读得到它。公开仓库用 https:// 就不需要密钥这一行。
+# ① 源码 clone 进数据卷。先准备本仓库的只读 SSH deploy key，再以 root clone 并将仓库交给 10001。
+#    公开仓库通过 HTTPS 拉取时可省去密钥配置。
 docker run --rm -u 0:0 -v "$DATA:/data" \
   -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY -e http_proxy -e https_proxy -e no_proxy \
-  -e GIT_SSH_COMMAND="ssh -i /data/ssh/id_ed25519 -o IdentitiesOnly=yes \
+  -e GIT_SSH_COMMAND="ssh -i /data/ssh/fetch/id_ed25519 -o IdentitiesOnly=yes \
       -o UserKnownHostsFile=/data/ssh/known_hosts -o StrictHostKeyChecking=accept-new" \
   catman-env:1 \
   sh -c 'mkdir -p /data/src && git clone -b <分支> git@github.com:<你>/catman.git /data/src/catman \
@@ -355,36 +355,17 @@ docker run --rm -e HTTP_PROXY -e HTTPS_PROXY -e http_proxy -e https_proxy catman
 密钥**就放在数据卷里**,于是任何挂了 `/data` 的容器天然看得到,不需要额外挂载 ——
 这也是唯一能同时喂给引导容器和将来 agent 的位置。
 
-**两把,不是一把。** ssh 对私钥有属主检查(必须归**当前用户**或 root 且 0600,否则一律
-拒用),所以一把钥匙只能服务一个 uid —— 这不是设计选择,是 ssh 的硬约束。而这里有两个
-用得上钥匙的角色:
+给控制服务配置只读 SSH deploy key。目录使用 `0700`，私钥使用 `0600`，归属 UID `10001`。公开仓库也可以通过 HTTPS 拉取。
 
 ```bash
 mkdir -p "$DATA/ssh/fetch"
 chmod 700 "$DATA/ssh" "$DATA/ssh/fetch"
-
-# ① 控制服务拉代码用的:GitHub 上建一个**只读** deploy key
-cp ~/catman_readonly     "$DATA/ssh/fetch/id_ed25519"
+cp ~/catman_readonly "$DATA/ssh/fetch/id_ed25519"
 chmod 600 "$DATA/ssh/fetch/id_ed25519"
 chown -R 10001:10001 "$DATA/ssh/fetch"
-
-# ② deployer 推远端用的:一个**可写** deploy key
-cp ~/catman_readwrite    "$DATA/ssh/id_ed25519"
-chmod 600 "$DATA/ssh/id_ed25519"
-chown 10002:10002 "$DATA/ssh/id_ed25519"
 ```
 
-**① 是主路径,别省。** 你在电脑上改完 push 到 GitHub,路由器上的 catman 得把它拉下来才
-谈得上制备 —— 这个仓库的提交就是这么到那台机器上的。软路由宿主上连 git 都没有,所以
-"你自己上机 pull"实际是"再起一个容器、以 root 跑、跑完还得把 `.git` 里新生成的 root
-属主对象 chown 回去",那不是一条能长期走的路。
-
-**② 只是让远端记录上线过的版本**,缺了不影响部署,只会在日志里留一行「跳过」。
-推的**永远是主线**(`main`,可用 `CATMAN_UPSTREAM_BRANCH` 改),不是制备时所在的分支 ——
-自我进化的常规流程会开一个 `evolve/xxx` 临时分支,推它等于让远端堆一排临时分支而
-主线长期停在很早以前(真机上攒出过 5 个提交的差距)。推成功之后那个本地临时分支
-也会被删掉,前提是它的内容确实都在这次上线的提交里。绝不 `--force`:快进不了
-(有人在 GitHub 上也提交了)就如实报失败,由人来合。
+自进化发布后的远端推送由发布保险箱管理。服务启动后，管理员用 `/保险箱发布设置` 查看绑定、录入专用凭据并确认状态。推送目标由发布绑定指定，观察期通过后只允许快进。 [发布保险箱配置](#自进化发布后的推送)
 
 **推远端不碰源码仓库,所以下次开分支的 base 天生陈旧。** 推的是
 `<sha>:refs/heads/main` 这个 refspec、从 release 目录推、目标写的是 URL ——
@@ -417,22 +398,9 @@ chown 10002:10002 "$DATA/ssh/id_ed25519"
 并逐条列出会被撤销的提交。确实想撤销就 `CATMAN_ALLOW_DIVERGE=1` 重跑一次。
 判不了的情况(首次制备、基线不在这个仓库里)一律放行 —— 信息不足时不制造假警报。
 
-这样分之后,「助手改不了远端历史」这道闸从**文件属主**上移到了 **GitHub 侧的只读
-deploy key** —— 而后者更强:属主挡不住一个挂了 docker.sock 的助手,只读密钥挡得住。
+拉取密钥的路径由 `init.sh` 写入仓库的 `core.sshCommand`，也可用 `CATMAN_GIT_FETCH_KEY` 指定。普通 worker 无法直接读取部署用的拉取密钥。拉取上游时走临时运维授权，保留仓库的 SSH `origin`，在源码工作区用 `git merge --ff-only '@{u}'` 快进合并。
 
-只做一把也能跑:放 `$DATA/ssh/id_ed25519` 并 `chown 10001`,`init.sh` 会认出它是给助手用的
-(pull 通、push 跳过)。`init.sh` 跑完会打一段诊断,把两个槽位各自的状态和属主说清楚。
-
-拉取密钥的路径写进**仓库配置**(`core.sshCommand`,由 `init.sh` 设)。
-密钥路径适用于控制服务，普通 worker 不挂载部署密钥。需要拉取时先获得含 Docker socket 的运维授权，
-运行 `catman-ops connect` 并执行系统清单中的“自进化源码拉取”命令；系统按当前部署生成控制服务容器名、
-源码路径和 owner UID，由控制服务使用只读 SSH 密钥 fetch。随后在 worker 的 `/catman-src` 检查并
-用 `git merge --ff-only '@{u}'` 快进合并。保留 SSH origin，发布后的 push 仍由 deployer 使用可写密钥。
-也可以用 `CATMAN_GIT_FETCH_KEY` / `CATMAN_GIT_SSH_KEY`
-把两个槽位分别指到别处。
-
-> SSH 端口 22 被挡时，可在控制服务的 SSH 配置中使用 `ssh.github.com:443`，保留主机公钥校验。
-> 含 Docker socket 的运维授权等同宿主 root，必须由用户硬指令授予；两把部署密钥用于区分拉取与发布职责。
+> SSH 端口 22 被挡时，可在控制服务的 SSH 配置中使用 `ssh.github.com:443`，并核对该端点的主机公钥。
 
 > **架构不必再操心**:依赖是在**目标机器上**用 `catman-env` 装的(见 `scripts/evolve/prepare.sh`),
 > 天然就是对的架构。以前那套 buildx + QEMU 多架构构建随源码直跑一起消失了 ——
@@ -1399,7 +1367,7 @@ worker 的挂载不能通过配置扩展到任意宿主路径。个人配置读�
 
 ### 自进化发布后的推送
 
-过渡版本默认沿用 deployer 的可写 SSH key，仍可用原流程发布或修复。准备切换时，先启用保险箱，保留旧可写 key 和只读 fetch key。为控制面配置 `CATMAN_RELEASE_VAULT_PUSH`，其内容为一个 JSON 对象：
+首次部署时，先配置保险箱 HTTPS 录入入口和独立私钥目录，再为控制面设置 `CATMAN_RELEASE_VAULT_PUSH`。它是一个 JSON 对象：
 
 ```json
 {
@@ -1411,8 +1379,8 @@ worker 的挂载不能通过配置扩展到任意宿主路径。个人配置读�
 }
 ```
 
-在录入页选择 **自进化发布专用**，将单仓库可写的 SSH deploy key 录入对应名称。凭据存在该用户保险箱的专用目录，普通 Agent 的 `ask` 和 `use` 只访问会话凭据。将新版 `deployer.sh` 经受控流程重新 bless，再把 Compose 的 `CATMAN_RELEASE_PUSH_MODE` 从 `legacy` 改为 `vault` 并重新创建主人格容器。先核对公网入口和专用凭据，再切换推送模式。
+初始化时固化支持保险箱推送的部署器。已有实例改动托管入口或绑定配置时，应用 Compose 配置并重新创建主人格容器；部署脚本更新时走受控的 bless 流程。
 
-绑定所有者的 `/发布` 一次批准部署和观察期之后的快进推送。审批绑定目标 SHA、远端、分支、凭据版本和可信主机公钥，跨发布重启保留。其他管理员在保险箱模式下默认只发布本机。部署失败、回滚、配置变更或超时使该次推送授权失效。推送失败独立报告，线上发布照常完成。
+管理员在 Git 托管平台把公钥登记为目标仓库的专用 deploy key，并为它开启写权限。然后在 Catman 使用 `/保险箱发布设置`，查看绑定的仓库、分支和凭据名，并打开一次性录入链接上传对应私钥。再次运行该指令，看到「发布推送已就绪」后再发布。专用凭据只能由发布任务领取。
 
-需要临时用旧密钥时，把 `--legacy-push` 放在 `/发布` 命令的最后一项（观察期秒数之后）。该次发布只走旧路径。固定部署器尚未更新时同样可以使用这个参数。保险箱模式失败时不会自动尝试旧密钥。完全退回旧机制时，将部署配置改回 `legacy`。
+绑定所有者的 `/发布` 一次批准部署和观察期之后的快进推送。审批绑定目标 SHA、远端、分支、凭据版本和可信主机公钥，跨发布重启保留。其他管理员发布到本机。部署失败、回滚、配置变更或超时使该次推送授权失效。推送失败独立报告，线上发布照常完成。

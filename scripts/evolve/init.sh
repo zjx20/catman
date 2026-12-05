@@ -59,18 +59,12 @@ mkdir -p "$RELEASES_HOST" "$DATA_DIR/src" "$DATA_DIR/npm-cache"
 # 两个仓库都放行:引导副本($REPO)与数据卷里那份可能分属不同用户。
 git_trust_repo "$SRC_DIR_HOST" "$REPO"
 
-# 部署密钥(可选)。它就放在数据卷里,所以任何挂了 /data 的容器天然看得到,
-# 不需要额外挂载。
-# ⚠️ ssh 对私钥有属主检查:文件必须归**当前用户**(或 root)且权限 0600,否则一律拒用。
-# 所以一把钥匙只能服务一个 uid,而我们有两个(见 lib.sh 的「两个槽位,一读一写」)。
-# 这个脚本以 root 跑,两把都读得到,用哪把都能完成首次 clone。
+# 首次引导只需要读取源码。发布专用凭据由上线后的保险箱管理。
 export CATMAN_SSH_DIR="$DATA_DIR/ssh"
-SSH_KEY="${CATMAN_GIT_SSH_KEY:-}"
-[ -n "$SSH_KEY" ] || SSH_KEY="$(push_key_path)"
-[ -n "$SSH_KEY" ] || SSH_KEY="$(fetch_key_path)"
+SSH_KEY="$(fetch_key_path)"
 if [ -n "$SSH_KEY" ] && [ -z "${GIT_SSH_COMMAND:-}" ]; then
   export GIT_SSH_COMMAND="$(ssh_command_for "$SSH_KEY")"
-  echo "首次 clone 使用密钥:$SSH_KEY"
+  echo "首次 clone 使用只读密钥:$SSH_KEY"
 fi
 
 # 源码仓库落到数据卷里:此后 agent 在它上面开分支干活,而它与 release 目录
@@ -128,7 +122,7 @@ else
   echo "    $DATA_DIR/src 可被 uid 10001 写"
 fi
 
-# 密钥现状诊断。两个槽位各自独立,缺哪个就少哪半边能力 —— 说清楚比默默少一半好。
+# 拉取密钥诊断。
 #
 # 判据是**属主**不是可读性:这个脚本以 root 跑,root 读得了所有东西,拿 `[ -r ]`
 # 报出来的"✓"对真正要用它的那个 uid 毫无意义 —— 那种诊断比不诊断更坏。
@@ -148,10 +142,9 @@ key_report() { # key_report <标签> <路径> <期望uid> <缺了会怎样>
 }
 
 echo
-echo "部署密钥(两个槽位,一读一写;ssh 的属主检查决定一把钥匙只能服务一个 uid):"
-key_report "agent 拉代码" "$FETCH_KEY" 10001 "私有仓库下拉不到远端改动(主路径,建议补上)"
-key_report "deployer 推远端" "${CATMAN_GIT_SSH_KEY:-$DATA_DIR/ssh/id_ed25519}" 10002 \
-  "上线后远端不会自动跟上(不影响部署本身)"
+echo "源码拉取凭据:"
+key_report "agent 拉代码" "$FETCH_KEY" 10001 "私有仓库下拉不到远端改动"
+echo "发布推送:服务启动后，管理员可用 /保险箱发布设置 配置部署专用凭据。"
 
 # ── 引导过没有 ─────────────────────────────────────────────────────
 # 判据是 `current` 指针在不在:它是"这台机器已经能跑 catman 了"的唯一充要标志。

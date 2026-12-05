@@ -108,7 +108,6 @@ export class VaultReleasePush {
   private timer?: ReturnType<typeof setInterval>;
   private polling = false;
   constructor(private readonly opts: {
-    mode: "legacy" | "vault";
     binding?: VaultReleaseBinding;
     store?: VaultStore;
     statePath: string;
@@ -135,18 +134,32 @@ export class VaultReleasePush {
   }
   private write(ticket: PushTicket): void { writeJsonFileAtomic(this.opts.statePath, ticket, 0o600); }
 
-  preview(userKey: string): string {
-    if (this.opts.mode === "legacy") return "";
+  setup(userKey: string): { text: string; enrollmentName?: string; ready: boolean } {
     const bound = this.opts.binding;
-    if (bound?.owner === userKey && this.opts.supportsVault() && this.opts.isAdmin(userKey)) {
-      try {
-        if (this.opts.store?.metadata(userKey, bound.credential, "release")?.delivery.kind !== "ssh" || !hostKeyHash(bound.knownHosts)) {
-          return "保险箱推送尚未就绪。请检查部署专用凭据和 SSH 主机公钥文件。";
-        }
-      } catch { return "保险箱推送尚未就绪。请检查部署专用凭据。"; }
-      return `本次发布也授权观察期通过后快进推送至 ${inlineCode(bound.remote)} 的 ${inlineCode(bound.branch)}。`;
+    if (!bound) return { ready: false, text: "请在主人格配置 CATMAN_RELEASE_VAULT_PUSH，指定管理员、凭据名、SSH 仓库、分支和已核验的主机公钥文件。" };
+    if (bound.owner !== userKey || !this.opts.isAdmin(userKey)) {
+      return { ready: false, text: "发布保险箱由绑定的管理员配置。当前账户可以发布到本机。" };
     }
-    return "保险箱推送尚未就绪。发布时会说明可用路径。";
+    const lines = [`目标仓库 ${inlineCode(bound.remote)}，分支 ${inlineCode(bound.branch)}。专用凭据为 ${inlineCode(bound.credential)}。`];
+    const supported = this.opts.supportsVault();
+    const trusted = !!hostKeyHash(bound.knownHosts);
+    let stored = false;
+    try { stored = this.opts.store?.metadata(userKey, bound.credential, "release")?.delivery.kind === "ssh"; }
+    catch { lines.push("专用凭据文件无法读取。"); }
+    if (!supported) lines.push("请先固化支持保险箱推送的部署器。");
+    if (!trusted) lines.push("请挂载并配置已核验的 SSH 主机公钥文件。");
+    if (!this.opts.store) lines.push("请先配置保险箱 HTTPS 入口和私钥目录。");
+    else if (!stored) lines.push("请在 Git 托管平台登记具备该仓库写权限的公钥，然后用录入链接上传对应的 SSH 私钥。");
+    const ready = supported && trusted && stored;
+    if (ready) lines.push("发布推送已就绪。发出发布指令后，观察期通过即快进推送。");
+    return { text: lines.join("\n\n"), ready, ...(!stored && this.opts.store ? { enrollmentName: bound.credential } : {}) };
+  }
+
+  preview(userKey: string): string {
+    const status = this.setup(userKey);
+    return status.ready
+      ? status.text
+      : `${status.text}\n\n管理员可用 ${inlineCode("/保险箱发布设置")} 查看引导。`;
   }
 
   cancel(id?: string): void {
@@ -159,12 +172,8 @@ export class VaultReleasePush {
     }
   }
 
-  plan(sha: string, userKey: string, bakeSeconds: number, legacy: boolean): VaultPublishPlan {
-    if (legacy || this.opts.mode === "legacy") {
-      this.cancel();
-      return { description: "远端推送使用旧 deployer SSH key 路径。" };
-    }
-    if (!this.opts.supportsVault()) throw new Error("固化部署器还未支持保险箱推送。可加 --legacy-push 走旧路径。");
+  plan(sha: string, userKey: string, bakeSeconds: number): VaultPublishPlan {
+    if (!this.opts.supportsVault()) throw new Error("请先固化支持保险箱推送的部署器，再发布。");
     this.cancel();
     const bound = this.opts.binding;
     if (!bound || bound.owner !== userKey || !this.opts.isAdmin(userKey) || !this.opts.store) {
@@ -195,7 +204,7 @@ export class VaultReleasePush {
 
   private validate(ticket: PushTicket): void {
     const bound = this.opts.binding;
-    if (this.opts.mode !== "vault" || !bound || JSON.stringify(bound) !== JSON.stringify(ticket.binding)
+    if (!bound || JSON.stringify(bound) !== JSON.stringify(ticket.binding)
       || !this.opts.isAdmin(bound.owner) || this.now() >= ticket.expiresAt
       || !shaPattern.test(ticket.sha) || this.opts.runningSha !== ticket.sha
       || hostKeyHash(bound.knownHosts) !== ticket.trustHash || !ticket.trustHash

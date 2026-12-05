@@ -38,7 +38,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 MODE="${1:-}"; shift || true
 REQUESTED_BY=""
-VAULT_PUSH=""
+VAULT_PUSH="skip"
 TARGET_SHA=""
 DEMOTE_STEP=1
 DEMOTE_WHY=""
@@ -301,7 +301,6 @@ do_deploy() {
   # 推远端**放在这里**:此刻这个提交才真的"上线过并且活下来了"。失败不阻塞。
   local note="已上线并通过 ${BAKE_SECONDS}s 观察期。"
   case "$VAULT_PUSH" in
-    "") push_upstream "$sha"; milestone pushed "$sha" "$PUSH_DETAIL" "$PUSH_OK" ;;
     skip) note="$note 本次仅发布到本机。" ;;
     *) note="$note 已交由控制面处理保险箱推送。" ;;
   esac

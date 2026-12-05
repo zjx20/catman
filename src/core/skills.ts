@@ -356,7 +356,7 @@ export function evolveSkillBody(_paths: SkillPaths): string {
 npm ci 不要用管道接 tail 判断成败：管道的退出码是 tail 的，装了一半也会显示成功；要取 npm 自己的退出码。
 仅拉取上游并制备时，快进合并后直接调用下方制备接口；固定执行器会在独立容器完成依赖、typecheck、全量测试和编译，不必先在 worker 重复跑一遍。
 修改代码需要提前验证时，先跑 typecheck 与受影响的测试；提交后仍须经过正式制备。
-Git 远端使用部署配置的 SSH 地址；发布后的推送由 deployer 使用可写密钥完成。普通 worker 看不到部署密钥，仓库里的 core.sshCommand 路径只在控制服务内有效。
+Git 远端使用部署配置的 SSH 地址；发布后的推送由 Catman 的发布保险箱处理，管理员可用 \`/保险箱发布设置\` 查看引导。普通 worker 看不到部署密钥，仓库里的 core.sshCommand 路径只在控制服务内有效。
 需要拉取上游时，先按 ${OPS_SKILL} skill 申请并等待用户硬指令授权，清单必须包含 Docker socket。
 获得授权后运行 catman-ops connect，执行系统清单中的“自进化源码拉取”命令：通过运维环境在控制服务内以源码 owner 身份 git fetch origin，使用既有只读 SSH 密钥。
 这一步只更新远端引用；随后在 worker 的 /catman-src 检查变更，并用 git merge --ff-only '@{u}' 快进当前分支。

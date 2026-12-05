@@ -55,7 +55,7 @@ SCRIPT
 
 ## 拉取 catman 源码
 
-自进化保留部署配置的 SSH origin，发布完成后仍由 deployer 用可写密钥推送。
+自进化保留部署配置的 SSH origin，发布后的远端推送由发布保险箱处理。
 普通 worker 不挂部署密钥；在运维容器直接按宿主路径运行 git，也可能找不到仓库配置中的控制服务密钥路径。
 已获含 Docker socket 的授权后，运行 `catman-ops connect`，执行系统清单里的“自进化源码拉取”命令。
 系统按当前部署生成控制服务容器名、源码路径和 owner UID，命令通过 `docker exec` 在控制服务内使用只读 SSH 密钥 fetch。

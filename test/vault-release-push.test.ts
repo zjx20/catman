@@ -29,7 +29,7 @@ function fixture() {
   let report: DeployReport | undefined, now = forever;
   const pushed: string[] = [], notices: string[] = [];
   const make = (overrides: Partial<ConstructorParameters<typeof VaultReleasePush>[0]> = {}) => new VaultReleasePush({
-    mode: "vault", statePath, releasesDir, runningSha: sha, binding, store, supportsVault: () => true,
+    statePath, releasesDir, runningSha: sha, binding, store, supportsVault: () => true,
     isAdmin: user => user === owner || user === "other-admin",
     now: () => now, latestReport: () => report,
     notify: async (to, message) => { assert.equal(to, owner); notices.push(message); },
@@ -51,19 +51,19 @@ function fixture() {
     advance: (ms: number) => { now += ms; }, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-test("旧部署器保持兼容，可逐次切回；未绑定的管理员仅发布本机", async () => {
+test("发布使用保险箱关联 ID，未绑定的管理员仅发布本机", async () => {
   const f = fixture();
   try {
-    const legacy = f.make({ mode: "legacy", supportsVault: () => false });
-    assert.equal(legacy.plan(sha, owner, 30, false).argument, undefined);
     const unsupported = f.make({ supportsVault: () => false });
-    assert.throws(() => unsupported.plan(sha, owner, 30, false), /--legacy-push/);
-    assert.deepEqual(unsupported.plan(sha, owner, 30, true), {
-      description: "远端推送使用旧 deployer SSH key 路径。",
-    });
-    await f.enrol();
+    assert.throws(() => unsupported.plan(sha, owner, 30), /固化支持保险箱/);
     const ctl = f.make();
-    assert.equal(ctl.plan(sha, "other-admin", 30, false).argument, "skip");
+    assert.equal(ctl.setup(owner).enrollmentName, credential);
+    assert.match(ctl.setup(owner).text, /group\/catman.git/);
+    await f.enrol();
+    assert.ok(ctl.setup(owner).ready);
+    assert.match(ctl.setup(owner).text, /发布推送已就绪/);
+    assert.equal(ctl.setup("other-admin").enrollmentName, undefined);
+    assert.equal(ctl.plan(sha, "other-admin", 30).argument, "skip");
     const spawned: string[][] = [];
     const release = new ScriptDeployControl({
       releasePush: ctl, releasesDir: f.releasesDir, runnerPath: join(f.root, "runner"),
@@ -74,8 +74,8 @@ test("旧部署器保持兼容，可逐次切回；未绑定的管理员仅发�
     const args = spawned[0]!;
     assert.deepEqual(args.slice(0, -1), ["deploy", sha, "--requested-by", owner, "--vault-push"]);
     assert.match(args.at(-1)!, /^vp_[a-f0-9]{32}$/);
-    await release.requestDeploy("aaaaaaa 60 --legacy-push", owner);
-    assert.deepEqual(spawned[1], ["deploy", sha, "--requested-by", owner]);
+    await release.requestDeploy("aaaaaaa 60", "other-admin");
+    assert.deepEqual(spawned[1], ["deploy", sha, "--requested-by", "other-admin", "--vault-push", "skip"]);
     f.setReport(args.at(-1)!);
     await ctl.poll();
     assert.deepEqual(f.pushed, []);
@@ -87,9 +87,13 @@ test("部署专用凭据独立录入，普通保险箱无法申请", async () =>
   try {
     const vault = new VaultService({ store: f.store, origin: "https://vault.example", notify: () => {},
       mayEnrollRelease: (user, name) => user === owner && name === credential });
-    const input = { token: new URL(vault.entryLink(owner)).hash.slice(1), name: credential, kind: "ssh",
+    const [token, preset] = new URL(vault.entryLink(owner, credential)).hash.slice(1).split("/");
+    assert.equal(preset, credential);
+    assert.throws(() => vault.entryLink("other-admin", credential), /尚未绑定/);
+    const input = { token, name: credential, kind: "ssh",
       value: syntheticKey, purpose: "release" };
-    await assert.rejects(vault.enroll({ ...input, name: "unbound" }), /未绑定/);
+    await assert.rejects(vault.enroll({ ...input, name: "unbound" }), /指定的发布专用凭据/);
+    await assert.rejects(vault.enroll({ ...input, purpose: undefined }), /指定的发布专用凭据/);
     await vault.enroll(input);
     assert.throws(() => vault.ask({ userKey: owner, contextId: "chat" }, { authId: "ask", credential }), /没有该凭据/);
     assert.ok(f.store.metadata(owner, credential, "release"));
@@ -101,7 +105,7 @@ test("一次 /发布 授权跨重启保留，只接受对应的成功部署报�
   const f = fixture();
   try {
     await f.enrol();
-    const id = f.make().plan(sha, owner, 30, false).argument!;
+    const id = f.make().plan(sha, owner, 30).argument!;
     assert.doesNotMatch(readFileSync(f.statePath, "utf8"), /BEGIN OPENSSH/);
     const restarted = f.make();
     f.setReport("vp_" + "a".repeat(32));
@@ -121,7 +125,7 @@ test("回滚、已切换的稳定版、轮换凭据或主机公钥会阻止推�
     try {
       await f.enrol();
       const ctl = f.make();
-      const id = ctl.plan(sha, owner, 30, false).argument!;
+      const id = ctl.plan(sha, owner, 30).argument!;
       f.setReport(id, fault === "rollback" ? { outcome: "rolled-back" } : {});
       if (fault === "stable") {
         rmSync(join(f.releasesDir, "stable"));
@@ -144,7 +148,7 @@ test("进程中断不自动重推，绑定只接受明确的 SSH 仓库和分支
     assert.throws(() => parseVaultReleaseBinding(JSON.stringify({ ...f.binding, remote: "ext::other" })));
     assert.throws(() => parseVaultReleaseBinding(JSON.stringify({ ...f.binding, branch: "-main" })));
     await f.enrol();
-    const id = f.make().plan(sha, owner, 30, false).argument!;
+    const id = f.make().plan(sha, owner, 30).argument!;
     f.setReport(id);
     const ticket = JSON.parse(readFileSync(f.statePath, "utf8"));
     mkdirSync(dirname(f.statePath), { recursive: true });

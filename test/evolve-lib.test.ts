@@ -1200,7 +1200,7 @@ function deployerFn(name: string): string {
   return next < 0 ? rest : rest.slice(0, next);
 }
 
-test("deployer 互斥选择旧推送、本机发布和保险箱后续推送", () => {
+test("deployer 只在转稳定后交接保险箱推送", () => {
   const harness = `
     do_deploy${deployerFn("do_deploy")}
     release_verify() { :; }; die() { exit 8; }; lock_acquire() { :; }; lock_release() { :; }
@@ -1209,32 +1209,28 @@ test("deployer 互斥选择旧推送、本机发布和保险箱后续推送", ()
     container_stop() { :; }; container_start() { :; }; await_health() { :; }; bake() { :; }
     history_push() { :; }; release_gc() { :; }
     milestone() { printf 'milestone %s\n' "$1"; }
-    push_upstream() { printf 'legacy push\n'; PUSH_DETAIL=done; PUSH_OK=1; }
     report() { printf '%s\n' "$3"; }
     BAKE_SECONDS=30
     VAULT_PUSH="$1"; do_deploy sha
   `;
   const run = (mode: string) => execFileSync("bash", ["-eu", "-c", harness, "test", mode], { encoding: "utf8" });
-  assert.match(run(""), /milestone stable\nlegacy push\nmilestone pushed/);
   assert.match(run("skip"), /milestone stable\n已上线.*仅发布到本机/);
   assert.match(run("vp_" + "a".repeat(32)), /milestone stable\n已上线.*交由控制面处理保险箱推送/);
-  assert.doesNotMatch(run("skip") + run("vp_" + "a".repeat(32)), /legacy push/);
+  assert.doesNotMatch(run("skip") + run("vp_" + "a".repeat(32)), /milestone pushed/);
 });
 
-test("三条里程碑各在它该在的位置上 —— 早一步就是在报一件还没发生的事", () => {
+test("部署里程碑各在它该在的位置上 —— 早一步就是在报一件还没发生的事", () => {
   const fn = deployerFn("do_deploy");
   const health = fn.indexOf("await_health");
   const switched = fn.indexOf("milestone switched");
   const bake = fn.indexOf("bake ");
   const stableSet = fn.indexOf("pointer_set stable");
   const stableMs = fn.indexOf("milestone stable");
-  const push = fn.indexOf("push_upstream");
-  const pushMs = fn.indexOf("milestone pushed");
+  const handoff = fn.indexOf("case \"$VAULT_PUSH\"");
 
   for (const [what, i] of [
     ["switched", switched],
     ["stable", stableMs],
-    ["pushed", pushMs],
   ] as const) {
     assert.ok(i > 0, `do_deploy 里没有 milestone ${what}`);
   }
@@ -1243,7 +1239,7 @@ test("三条里程碑各在它该在的位置上 —— 早一步就是在报一
   assert.ok(health < switched && switched < bake, "switched 要夹在健康门与观察期之间");
   // 转稳定那条必须在指针真的前移之后 —— 它说的就是"从现在起回滚回得去这个版本"。
   assert.ok(stableSet < stableMs, "stable 要在 pointer_set stable 之后");
-  assert.ok(push < pushMs, "pushed 要在 push_upstream 之后(它播的是那次推送的结果)");
+  assert.ok(stableMs < handoff, "观察期通过之后才交接保险箱推送");
 });
 
 test("失败的路径不写里程碑 —— 失败的结局归报告,里程碑只记站住了的事实", () => {

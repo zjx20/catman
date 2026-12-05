@@ -50,7 +50,7 @@ button { margin-top: 1.4rem; }
 
 const JS = `
 const get = id => document.getElementById(id);
-const token = location.hash.slice(1);
+const [token, releaseName] = location.hash.slice(1).split("/");
 history.replaceState(null, "", location.pathname);
 const form = get("enroll");
 const button = get("submit");
@@ -68,7 +68,16 @@ const update = () => {
   file.required = ssh;
   envName.required = value.required = !ssh;
 };
+if (releaseName) {
+  get("alias").value = releaseName;
+  get("alias").readOnly = true;
+  kind.value = "ssh";
+  kind.disabled = true;
+  get("release").checked = true;
+  document.querySelector("h1").textContent = "录入发布专用凭据";
+}
 update();
+if (releaseName) get("release").disabled = true;
 kind.addEventListener("change", update);
 if (/^[a-zA-Z0-9_-]{32}$/.test(token)) button.disabled = false;
 else result.textContent = "录入链接无效，请从 Catman 重新打开链接。";

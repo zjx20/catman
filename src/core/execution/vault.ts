@@ -14,7 +14,7 @@ interface Grant extends VaultMetadata {
   state: Decision;
 }
 interface Group extends VaultScope { authId: string; touchedAt: number; grants: Map<string, Grant> }
-interface Entry { userKey: string; expiresAt: number; saving: boolean }
+interface Entry { userKey: string; expiresAt: number; saving: boolean; releaseName?: string }
 
 function groupId(value: unknown): string {
   if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(value)) {
@@ -59,15 +59,18 @@ export class VaultService {
     return JSON.stringify([scope.userKey, scope.contextId, authId]);
   }
 
-  entryLink(userKey: string): string {
+  entryLink(userKey: string, releaseName?: string): string {
     if (this.opts.mayEnroll && !this.opts.mayEnroll()) throw new VaultError("保险箱录入页暂不可用，请联系部署管理员", 503);
+    if (releaseName && !this.opts.mayEnrollRelease?.(userKey, credentialName(releaseName))) {
+      throw new VaultError("该账户和凭据名称尚未绑定到自进化发布", 403);
+    }
     this.prune();
     if ([...this.entries.values()].filter(entry => entry.userKey === userKey).length >= 4) {
       throw new VaultError("已有多个待使用的录入链接，请使用已发送的链接或等待过期", 429);
     }
     const token = randomBytes(24).toString("base64url");
-    this.entries.set(token, { userKey, expiresAt: this.now() + ENTRY_MS, saving: false });
-    return `${this.origin}/vault/enroll#${token}`;
+    this.entries.set(token, { userKey, expiresAt: this.now() + ENTRY_MS, saving: false, ...(releaseName ? { releaseName } : {}) });
+    return `${this.origin}/vault/enroll#${token}${releaseName ? `/${releaseName}` : ""}`;
   }
 
   async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"]; purpose?: "release" }> {
@@ -79,6 +82,7 @@ export class VaultService {
     if (replace !== undefined && typeof replace !== "boolean") throw new VaultError("替换参数无效");
     const alias = credentialName(name);
     const delivery = vaultDelivery(kind, envName);
+    if (entry.releaseName && (purpose !== "release" || alias !== entry.releaseName)) throw new VaultError("这个链接只用于录入指定的发布专用凭据", 403);
     if (purpose !== undefined && purpose !== "release") throw new VaultError("凭据用途无效");
     if (purpose === "release" && (delivery.kind !== "ssh" || !this.opts.mayEnrollRelease?.(entry.userKey, alias))) {
       throw new VaultError("此账户或凭据名称未绑定到自进化发布，且发布专用凭据须使用 SSH", 403);

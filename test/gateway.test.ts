@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { VaultReleasePush } from "../src/core/execution/vault-release-push.js";
 import { VaultStore } from "../src/core/execution/vault-store.js";
 import { VaultService } from "../src/core/execution/vault.js";
 import type { CronJob } from "../src/core/cron/types.js";
@@ -229,6 +231,7 @@ interface BuildOpts {
   tokenAlert?: { pending(): string | undefined; markAnnounced(): void };
   /** 定时任务只读视图(/任务 用)。不传 = 这台机器没有定时任务。 */
   cron?: CronView;
+  releasePush?: VaultReleasePush;
 }
 
 /** 可编排的假部署控制面:记录发布与回滚请求,报告、清单、候选由用例摆好。 */
@@ -319,6 +322,7 @@ function build(now: () => number, opts: BuildOpts = {}) {
   const turns = new TurnTokens();
   const gw = new Gateway({
     ...(opts.execution ? { execution: opts.execution } : {}),
+    ...(opts.releasePush ? { releasePush: opts.releasePush } : {}),
     channel,
     agent: agent as unknown as Agent,
     sessions,
@@ -414,6 +418,34 @@ test("保险箱经渠道中立的网关为本人签发录入链接，审批后�
     assert.doesNotMatch(h.agent.calls[1]!.prompt, /synthetic/);
     await h.channel.receive(U1, `/保险箱授权 ${requestId}`);
     assert.equal(h.agent.calls.length, 2);
+  } finally { f.cleanup(); }
+});
+
+test("发布设置指令向绑定管理员提供专用录入链接，并在录入后报告就绪", async () => {
+  const f = executionFixture();
+  const store = new VaultStore(join(f.root, "vault"), join(f.root, "vault-keys"));
+  const knownHosts = join(f.root, "known_hosts");
+  writeFileSync(knownHosts, "synthetic-host-key");
+  const credential = "release-key";
+  const vault = new VaultService({ store, origin: "https://vault.example.invalid", notify: () => {},
+    mayEnrollRelease: (user, name) => user === U1 && name === credential });
+  const releasePush = new VaultReleasePush({
+    store, statePath: join(f.root, "push.json"), releasesDir: join(f.root, "releases"),
+    binding: { owner: U1, credential, remote: "git@example.invalid:org/catman.git", branch: "main", knownHosts },
+    supportsVault: () => true, latestReport: () => undefined, isAdmin: user => user === U1, notify: async () => {},
+  });
+  const h = build(Date.now, { settings: { adminUserKeys: [U1] }, releasePush,
+    execution: { contexts: f.contexts, runtimes: f.runtimes, vault } });
+  try {
+    await h.channel.receive(U1, "/保险箱发布设置");
+    const guide = afterGreeting(h.channel.sent).at(-1)!.text;
+    const token = guide.match(/#([\w-]{32})\/release-key/)?.[1];
+    assert.ok(token);
+    assert.match(guide, /org\/catman.git/);
+    await vault.enroll({ token, name: credential, kind: "ssh", value: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture", purpose: "release" });
+    await h.channel.receive(U1, "/保险箱发布设置");
+    assert.match(afterGreeting(h.channel.sent).at(-1)!.text, /发布推送已就绪/);
+    assert.equal(h.agent.calls.length, 0);
   } finally { f.cleanup(); }
 });
 

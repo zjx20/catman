@@ -1,5 +1,6 @@
 import type { ContextStore } from "./execution/contexts.js";
 import type { RuntimeManager } from "./execution/runtime.js";
+import type { VaultReleasePush } from "./execution/vault-release-push.js";
 import type { VaultService } from "./execution/vault.js";
 import { VaultError } from "./execution/vault-store.js";
 import type { OpsManager } from "./execution/ops.js";
@@ -159,6 +160,7 @@ export interface GatewayOptions {
   execution?: { contexts: ContextStore; runtimes: RuntimeManager; ops?: OpsManager; vault?: VaultService };
   /** 动态模型目录与各引擎就绪状态中心；用于 /引擎、/模型 跨引擎自动路由与故障切换引导。 */
   modelCatalog?: ModelCatalog;
+  releasePush?: VaultReleasePush;
   channel: Channel;
   agent: Agent;
   sessions: SessionManager;
@@ -721,6 +723,7 @@ export class Gateway {
   private readonly execution: GatewayOptions["execution"];
   private readonly quota: GatewayOptions["quota"];
   private readonly modelCatalog: ModelCatalog | undefined;
+  private readonly releasePush: VaultReleasePush | undefined;
   private readonly continuations?: BackgroundContinuations;
   private readonly continuationIntervalMs: number;
   private continuationTimer?: NodeJS.Timeout;
@@ -730,6 +733,7 @@ export class Gateway {
     this.execution = opts.execution;
     this.quota = opts.quota;
     this.modelCatalog = opts.modelCatalog;
+    this.releasePush = opts.releasePush;
     this.channel = opts.channel;
     this.agent = opts.agent;
     this.sessions = opts.sessions;
@@ -1273,6 +1277,25 @@ export class Gateway {
     moreInputAfter: boolean,
   ): Promise<boolean> {
     switch (cmd.name) {
+      case "setupReleaseVault": {
+        const setup = this.releasePush?.setup(userKey);
+        const vault = this.execution?.vault;
+        if (!setup) {
+          await this.trySend(userKey, "当前控制面未装配发布保险箱。", "发布保险箱");
+          return true;
+        }
+        let text = setup.text;
+        if (setup.enrollmentName && vault) {
+          try {
+            const url = vault.entryLink(userKey, setup.enrollmentName);
+            text += `\n\n[录入发布专用 SSH 私钥](${url})。链接 5 分钟内可提交一次。`;
+          } catch (error) {
+            text += `\n\n${error instanceof VaultError ? error.message : "暂时无法生成专用录入链接。"}`;
+          }
+        }
+        await this.trySend(userKey, text, "发布保险箱");
+        return true;
+      }
       case "openVault":
       case "approveVault":
       case "denyVault": {

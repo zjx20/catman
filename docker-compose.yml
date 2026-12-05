@@ -98,7 +98,6 @@ services:
       CATMAN_VAULT_ORIGIN: ${CATMAN_VAULT_ORIGIN:-}
       CATMAN_VAULT_KEY_DIR: ${CATMAN_VAULT_KEY_DIR:-}
       CATMAN_VAULT_PORT: ${CATMAN_VAULT_PORT:-8790}
-      CATMAN_RELEASE_PUSH_MODE: ${CATMAN_RELEASE_PUSH_MODE:-legacy}
       CATMAN_RELEASE_VAULT_PUSH: ${CATMAN_RELEASE_VAULT_PUSH:-}
       # 日志时间戳的时区。容器不会自动继承宿主时区,不设就是 UTC ——
       # 拿日志和微信里的消息时间对账时会差好几个小时。在 .env 里设 TZ=Asia/Shanghai。

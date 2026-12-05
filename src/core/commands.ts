@@ -28,6 +28,7 @@
  */
 
 export type CommandName =
+  | "setupReleaseVault"
   | "openVault"
   | "approveVault"
   | "denyVault"
@@ -105,6 +106,7 @@ export interface CommandDef {
 }
 
 export const COMMAND_TABLE: readonly CommandDef[] = [
+  { name: "setupReleaseVault", canonical: "/保险箱发布设置", aliases: ["/vault-release-setup"], desc: "查看发布推送绑定并领取专用凭据录入链接", immediate: false, adminOnly: true },
   { name: "openVault", canonical: "/保险箱录入", aliases: ["/vault-enroll"], desc: "获取录入个人保险箱凭据的短期链接", immediate: false },
   { name: "approveVault", canonical: "/保险箱授权", aliases: ["/vault-approve"], desc: "批准一次凭据使用申请", immediate: false, takesArg: true, argHint: "申请ID" },
   { name: "denyVault", canonical: "/保险箱拒绝", aliases: ["/vault-deny"], desc: "拒绝凭据使用申请", immediate: false, takesArg: true, argHint: "申请ID" },
@@ -248,7 +250,7 @@ export const COMMAND_TABLE: readonly CommandDef[] = [
     aliases: ["/publish", "/發布"],
     desc:
       "把制备好的版本部署上线,参数是版本号前 6 位(制备完我会报给你);" +
-      "后面可以再跟一个秒数缩短观察期,如 `/发布 abc1234 60`。末尾可加 `--legacy-push` 临时使用旧 SSH key 路径",
+      "后面可以再跟一个秒数缩短观察期,如 `/发布 abc1234 60`",
     // **确认口令必须是硬指令,不能交给 LLM 转述。**
     // 它是自进化流水线里那把"人批准了什么 = 机器部署了什么"的机械锁:sha 由人亲手打进来、
     // 由网关按字面解析。让 agent 代为识别「发布 abc123」再去起 deployer 的话,这把锁就

@@ -221,11 +221,8 @@ async function main(): Promise<void> {
   // 守护人格**不给**部署控制面:它跑 pinned release,不自进化;而 `/发布` `/回滚`
   // 是全局动作,让两个人格都能发等于多了一条谁也说不清是谁按的路径。
   // 它要动版本时走的是状态页上那个按钮(或看门狗自动),两者都经固化的 deployer。
-  const configuredMode = process.env.CATMAN_RELEASE_PUSH_MODE || "legacy";
-  if (configuredMode !== "legacy" && configuredMode !== "vault") console.error("[vault-release] 发布推送模式无效");
   const releasePush = config.persona === "primary" ? new VaultReleasePush({
-    mode: configuredMode === "legacy" ? "legacy" : "vault",
-    ...(releaseBinding && configuredMode === "vault" ? { binding: releaseBinding } : {}),
+    ...(releaseBinding ? { binding: releaseBinding } : {}),
     ...(vaultStore ? { store: vaultStore } : {}),
     statePath: `${config.dataDir}/vault-release-push.json`,
     releasesDir: config.releasesDir,
@@ -316,6 +313,7 @@ async function main(): Promise<void> {
       seenPath: `${config.dataDir}/token-alert-seen.json`,
     }),
     ...(deploy ? { deploy } : {}),
+    ...(releasePush ? { releasePush } : {}),
     // /切换会话 切换前确认目标的 JSONL 还在(兼容 Claude SDK 目录与控制面 transcripts 目录) ——
     // 记录没了 resume 必然失败,提前给句人话并出清死引用,比让回合炸出原始报错友好得多。
     sessionExists: (userKey, sessionId) => contexts.sessionExists(userKey, sessionId),
