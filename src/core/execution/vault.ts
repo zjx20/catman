@@ -40,6 +40,8 @@ export class VaultService {
   constructor(private readonly opts: {
     store: VaultStore; origin: string; notify: (scope: VaultScope, text: string) => void;
     notifyEnrollment?: (userKey: string, text: string) => Promise<void>;
+    mayEnroll?: () => boolean;
+    mayEnrollRelease?: (userKey: string, name: string) => boolean;
     now?: () => number;
   }) { this.now = opts.now ?? Date.now; }
 
@@ -58,6 +60,7 @@ export class VaultService {
   }
 
   entryLink(userKey: string): string {
+    if (this.opts.mayEnroll && !this.opts.mayEnroll()) throw new VaultError("保险箱录入页暂不可用，请联系部署管理员", 503);
     this.prune();
     if ([...this.entries.values()].filter(entry => entry.userKey === userKey).length >= 4) {
       throw new VaultError("已有多个待使用的录入链接，请使用已发送的链接或等待过期", 429);
@@ -67,8 +70,8 @@ export class VaultService {
     return `${this.origin}/vault/enroll#${token}`;
   }
 
-  async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"] }> {
-    const { token, name, kind, envName, value, replace } = object(input, ["token", "name", "kind", "envName", "value", "replace"]);
+  async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"]; purpose?: "release" }> {
+    const { token, name, kind, envName, value, replace, purpose } = object(input, ["token", "name", "kind", "envName", "value", "replace", "purpose"]);
     this.prune();
     const entry = typeof token === "string" ? this.entries.get(token) : undefined;
     if (typeof token !== "string" || !entry || entry.expiresAt <= this.now()) throw new VaultError("录入链接已失效，请在 Catman 重新申请", 404);
@@ -76,14 +79,18 @@ export class VaultService {
     if (replace !== undefined && typeof replace !== "boolean") throw new VaultError("替换参数无效");
     const alias = credentialName(name);
     const delivery = vaultDelivery(kind, envName);
+    if (purpose !== undefined && purpose !== "release") throw new VaultError("凭据用途无效");
+    if (purpose === "release" && (delivery.kind !== "ssh" || !this.opts.mayEnrollRelease?.(entry.userKey, alias))) {
+      throw new VaultError("此账户或凭据名称未绑定到自进化发布，且发布专用凭据须使用 SSH", 403);
+    }
     entry.saving = true;
     try {
-      await this.opts.store.save(entry.userKey, alias, delivery, value, replace === true);
+      await this.opts.store.save(entry.userKey, alias, delivery, value, replace === true, purpose);
       this.entries.delete(token);
-      const label = delivery.kind === "ssh" ? "SSH agent" : `环境变量 ${inlineCode(delivery.envName)}`;
+      const label = purpose === "release" ? "自进化发布专用" : delivery.kind === "ssh" ? "SSH agent" : `环境变量 ${inlineCode(delivery.envName)}`;
       void this.opts.notifyEnrollment?.(entry.userKey, `保险箱已保存凭据 ${inlineCode(alias)}，交付方式为 ${label}。`)
         .catch(() => console.error("[vault] 录入回执发送失败"));
-      return { name: alias, delivery };
+      return { name: alias, delivery, ...(purpose ? { purpose } : {}) };
     } finally { entry.saving = false; }
   }
 

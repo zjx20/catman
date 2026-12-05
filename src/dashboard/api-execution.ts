@@ -9,6 +9,7 @@ import type { RuntimeManager } from "../core/execution/runtime.js";
 import { BrokerUpstreamError, type CapabilityBroker, type SharedTools } from "../core/execution/broker.js";
 import { isCodexBrokerPath } from "../core/execution/codex-broker.js";
 import type { TurnTokens } from "../core/turn-tokens.js";
+import type { VaultReleasePush } from "../core/execution/vault-release-push.js";
 import type { VaultService } from "../core/execution/vault.js";
 import { VaultError } from "../core/execution/vault-store.js";
 import type { OpsManager } from "../core/execution/ops.js";
@@ -25,7 +26,7 @@ async function body(req: IncomingMessage): Promise<any> {
 export class ExecutionApi {
   private preparing = false;
   private readonly notifyHits = new Map<string, number[]>();
-  constructor(readonly opts: { config: Config; contexts: ContextStore; runtimes: RuntimeManager; broker: CapabilityBroker; turns: TurnTokens; ops?: OpsManager; vault?: VaultService; isAdmin: (userKey: string) => boolean }) {}
+  constructor(readonly opts: { config: Config; contexts: ContextStore; runtimes: RuntimeManager; broker: CapabilityBroker; turns: TurnTokens; ops?: OpsManager; vault?: VaultService; releasePush?: VaultReleasePush | undefined; isAdmin: (userKey: string) => boolean }) {}
   async handle(req: IncomingMessage, res: ServerResponse, url: URL, staticAdmin: boolean): Promise<boolean> {
     const path = url.pathname;
     if (!path.startsWith("/api/runtime/") && path !== "/api/execution" && !path.startsWith("/api/execution/")) return false;
@@ -179,7 +180,9 @@ export class ExecutionApi {
               try { copyFileSync(log, target, constants.COPYFILE_EXCL); readableLog = target; }
               catch (error) { logNote = "\n\n原上下文日志副本保存失败，完整日志暂需管理员从控制面读取。"; console.error("[prepare] 日志副本保存失败:", String(error)); }
             }
-            runtimes.notifyUser(principal, runtime?.contextId ?? "prepare", formatPrepareReport(status, tail, readableLog) + logNote, false, context ? "prepare" : undefined);
+            const pushPlan = status === "成功" ? this.opts.releasePush?.preview(principal) : undefined;
+            runtimes.notifyUser(principal, runtime?.contextId ?? "prepare", formatPrepareReport(status, tail, readableLog) + logNote
+              + (pushPlan ? `\n\n${pushPlan}` : ""), false, context ? "prepare" : undefined);
           } finally { releaseRuntime(); }
         };
         child.once("error", err => finish(`启动失败：${String(err)}`));

@@ -5,6 +5,7 @@ import { Decrypter, Encrypter, generateIdentity, identityToRecipient } from "age
 import { tenantId } from "./contexts.js";
 
 export type VaultDelivery = { kind: "ssh" } | { kind: "env"; envName: string };
+export type VaultPurpose = "session" | "release";
 export interface VaultMetadata { name: string; revision: string; delivery: VaultDelivery }
 interface StoredCredential extends VaultMetadata { ciphertext: string }
 export interface VaultSecret extends VaultMetadata { value: string }
@@ -65,12 +66,12 @@ export class VaultStore {
   private readonly saving = new Set<string>();
   constructor(private readonly dataDir: string, private readonly keyDir: string) {}
 
-  private location(userKey: string, name: string): string {
-    return join(this.dataDir, tenantId(userKey), `${credentialName(name)}.json`);
+  private location(userKey: string, name: string, purpose: VaultPurpose): string {
+    return join(this.dataDir, tenantId(userKey), purpose === "release" ? "release" : "", `${credentialName(name)}.json`);
   }
 
-  private read(userKey: string, name: string): StoredCredential | undefined {
-    const encoded = readPrivate(this.location(userKey, name), 272 * 1024);
+  private read(userKey: string, name: string, purpose: VaultPurpose): StoredCredential | undefined {
+    const encoded = readPrivate(this.location(userKey, name, purpose), 272 * 1024);
     if (encoded === undefined) return undefined;
     try {
       const value = JSON.parse(encoded) as StoredCredential;
@@ -82,12 +83,12 @@ export class VaultStore {
     }
   }
 
-  metadata(userKey: string, name: string): VaultMetadata | undefined {
-    const record = this.read(userKey, name);
+  metadata(userKey: string, name: string, purpose: VaultPurpose = "session"): VaultMetadata | undefined {
+    const record = this.read(userKey, name, purpose);
     if (record) return { name, revision: record.revision, delivery: record.delivery };
   }
 
-  async save(userKey: string, name: string, delivery: VaultDelivery, value: unknown, replace: boolean): Promise<void> {
+  async save(userKey: string, name: string, delivery: VaultDelivery, value: unknown, replace: boolean, purpose: VaultPurpose = "session"): Promise<void> {
     if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 32 * 1024 || value.includes("\0")) {
       throw new VaultError("凭据须为非空文本且不超过 32 KiB");
     }
@@ -98,7 +99,7 @@ export class VaultStore {
     if (this.saving.has(userKey)) throw new VaultError("此账户正在保存凭据，请稍后重试", 409);
     this.saving.add(userKey);
     try {
-      const current = this.read(userKey, name);
+      const current = this.read(userKey, name, purpose);
       if (current && !replace) throw new VaultError("该凭据名已存在，须明确选择替换", 409);
       const path = join(this.keyDir, `${tenantId(userKey)}.age-key`);
       let identity = readPrivate(path, 1024);
@@ -111,13 +112,13 @@ export class VaultStore {
       const metadata: VaultMetadata = { name, revision: randomUUID(), delivery };
       const encrypter = new Encrypter();
       encrypter.addRecipient(await identityToRecipient(identity.trim()));
-      const ciphertext = await encrypter.encrypt(JSON.stringify({ ...metadata, value }));
-      writePrivate(this.location(userKey, name), JSON.stringify({ ...metadata, ciphertext: Buffer.from(ciphertext).toString("base64") }));
+      const ciphertext = await encrypter.encrypt(JSON.stringify({ ...metadata, value, ...(purpose === "release" ? { purpose } : {}) }));
+      writePrivate(this.location(userKey, name, purpose), JSON.stringify({ ...metadata, ciphertext: Buffer.from(ciphertext).toString("base64") }));
     } finally { this.saving.delete(userKey); }
   }
 
-  async decrypt(userKey: string, record: VaultMetadata): Promise<VaultSecret> {
-    const stored = this.read(userKey, record.name);
+  async decrypt(userKey: string, record: VaultMetadata, purpose: VaultPurpose = "session"): Promise<VaultSecret> {
+    const stored = this.read(userKey, record.name, purpose);
     if (!stored || stored.revision !== record.revision) throw new VaultError("凭据已变更，请重新申请", 409);
     const identity = readPrivate(join(this.keyDir, `${tenantId(userKey)}.age-key`), 1024);
     if (!identity) throw new VaultError("保险箱私钥缺失，须重新初始化后录入", 503);
@@ -125,8 +126,8 @@ export class VaultStore {
       const decrypter = new Decrypter();
       decrypter.addIdentity(identity.trim());
       const clear = await decrypter.decrypt(Buffer.from(stored.ciphertext, "base64"), "text");
-      const secret = JSON.parse(clear) as VaultSecret;
-      if (secret.name !== record.name || secret.revision !== record.revision || typeof secret.value !== "string"
+      const { purpose: encryptedPurpose, ...secret } = JSON.parse(clear) as VaultSecret & { purpose?: VaultPurpose };
+      if ((encryptedPurpose ?? "session") !== purpose || secret.name !== record.name || secret.revision !== record.revision || typeof secret.value !== "string"
         || JSON.stringify(secret.delivery) !== JSON.stringify(stored.delivery)) throw new Error();
       return secret;
     } catch { throw new VaultError("凭据无法解密", 503); }
@@ -135,6 +136,6 @@ export class VaultStore {
 
 
 function existsVault(root: string, userKey: string): boolean {
-  try { return readdirSync(join(root, tenantId(userKey))).some(name => name.endsWith(".json")); }
+  try { return readdirSync(join(root, tenantId(userKey))).some(name => name === "release" || name.endsWith(".json")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }

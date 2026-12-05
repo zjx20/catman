@@ -1,6 +1,7 @@
 import { ContextStore, requireExecutionLayout } from "./core/execution/contexts.js";
 import { RuntimeManager } from "./core/execution/runtime.js";
 import { VaultService } from "./core/execution/vault.js";
+import { parseVaultReleaseBinding, VaultReleasePush, type VaultReleaseBinding } from "./core/execution/vault-release-push.js";
 import { VaultStore } from "./core/execution/vault-store.js";
 import { createVaultWeb, startVaultWeb, vaultWebConfig } from "./dashboard/vault-web.js";
 import { OpsManager } from "./core/execution/ops.js";
@@ -47,7 +48,7 @@ import { CronScheduler } from "./core/cron/scheduler.js";
 import { RealAgentTaskRunner } from "./core/cron/agent-runner.js";
 import { NoticeSpool } from "./core/cron/notices.js";
 import type { CronApiDeps } from "./dashboard/api-cron.js";
-import { formatDeployReport } from "./core/deploy-report.js";
+import { formatDeployReport, parseDeployReport } from "./core/deploy-report.js";
 import { RescueRunner } from "./rescue/runner.js";
 
 async function main(): Promise<void> {
@@ -139,9 +140,22 @@ async function main(): Promise<void> {
     isAdmin: userKey => settings.isAdmin(userKey),
     notify: (userKey, contextId, text) => runtimes.notifyUser(userKey, contextId, text),
   });
-  const vaultConfig = config.persona === "primary" ? vaultWebConfig(config.dataDir, process.env) : undefined;
-  const vault = vaultConfig && new VaultService({
-    store: new VaultStore(vaultConfig.dataDir, vaultConfig.keyDir),
+  let vaultConfig: ReturnType<typeof vaultWebConfig>;
+  let enrollmentReady = false;
+  if (config.persona === "primary") {
+    try { vaultConfig = vaultWebConfig(config.dataDir, process.env); }
+    catch (error) { console.error("[vault] 保险箱配置无效:", (error as Error).message); }
+  }
+  const vaultStore = vaultConfig && new VaultStore(vaultConfig.dataDir, vaultConfig.keyDir);
+  let releaseBinding: VaultReleaseBinding | undefined;
+  if (config.persona === "primary" && process.env.CATMAN_RELEASE_VAULT_PUSH) {
+    try { releaseBinding = parseVaultReleaseBinding(process.env.CATMAN_RELEASE_VAULT_PUSH); }
+    catch { console.error("[vault-release] 发布绑定无效"); }
+  }
+  const vault = vaultConfig && vaultStore && new VaultService({
+    store: vaultStore,
+    mayEnroll: () => enrollmentReady,
+    mayEnrollRelease: (user, name) => releaseBinding?.owner === user && releaseBinding.credential === name && settings.isAdmin(user),
     origin: vaultConfig.origin,
     notify: (scope, text) => runtimes.notifyUser(scope.userKey, scope.contextId, text),
     notifyEnrollment: async (userKey, text) => { await gatewayRef?.push(userKey, text, "announce"); },
@@ -207,7 +221,28 @@ async function main(): Promise<void> {
   // 守护人格**不给**部署控制面:它跑 pinned release,不自进化;而 `/发布` `/回滚`
   // 是全局动作,让两个人格都能发等于多了一条谁也说不清是谁按的路径。
   // 它要动版本时走的是状态页上那个按钮(或看门狗自动),两者都经固化的 deployer。
-  const deploy = config.persona === "rescue" ? undefined : resolveDeployControl(config, version);
+  const configuredMode = process.env.CATMAN_RELEASE_PUSH_MODE || "legacy";
+  if (configuredMode !== "legacy" && configuredMode !== "vault") console.error("[vault-release] 发布推送模式无效");
+  const releasePush = config.persona === "primary" ? new VaultReleasePush({
+    mode: configuredMode === "legacy" ? "legacy" : "vault",
+    ...(releaseBinding && configuredMode === "vault" ? { binding: releaseBinding } : {}),
+    ...(vaultStore ? { store: vaultStore } : {}),
+    statePath: `${config.dataDir}/vault-release-push.json`,
+    releasesDir: config.releasesDir,
+    ...(version?.sha ? { runningSha: version.sha } : {}),
+    supportsVault: () => {
+      try { return readFileSync(`${config.deployDir}/bin/deployer.sh`, "utf8").includes("--vault-push)"); }
+      catch { return false; }
+    },
+    latestReport: () => parseDeployReport(readJsonFile<unknown>(`${config.deployDir}/report.json`, undefined)),
+    isAdmin: userKey => settings.isAdmin(userKey),
+    notify: async (userKey, text) => {
+      console.info(`[vault-release] ${text}`);
+      if (!gatewayRef) throw new Error("渠道尚未启动");
+      await gatewayRef.push(userKey, text, "announce");
+    },
+  }) : undefined;
+  const deploy = config.persona === "rescue" ? undefined : resolveDeployControl(config, version, releasePush);
 
   // 有一条还没送出去的部署结果就在启动时打出来,**无条件**。
   // 网关起来之后会主动把它推给该收到的人(发起人;没有发起人时是管理员名单的第一位),
@@ -343,7 +378,7 @@ async function main(): Promise<void> {
     ...(bridgeClient ? { accounts: new IpcAccountsProxy(bridgeClient) } : {}),
     chat,
     contexts,
-    executionApi: new ExecutionApi({ config, contexts, runtimes, broker, turns, ops, vault, isAdmin: userKey => settings.isAdmin(userKey) }),
+    executionApi: new ExecutionApi({ config, contexts, runtimes, broker, turns, ops, vault, releasePush, isAdmin: userKey => settings.isAdmin(userKey) }),
     selfApi: { turns, prefs, users, sessions, settings, configDir, contexts, modelCatalog },
     notifyApi: {
       tokens: notifyTokens,
@@ -414,6 +449,7 @@ async function main(): Promise<void> {
     runtimes.close();
     ops.close();
     vault?.close();
+    releasePush?.close();
     vaultWeb?.closeAllConnections();
     vaultWeb?.close();
     agent.close();
@@ -429,7 +465,12 @@ async function main(): Promise<void> {
   // dashboard 先起:渠道连接可能要好几秒,这期间 /health 就该答得出
   // (bootOk=false),否则 deployer 的健康门只能干等到超时,分不清"还在起"
   // 与"起不来"。
-  if (vaultWeb && vaultConfig) await startVaultWeb(vaultWeb, vaultConfig.port);
+  if (vaultWeb && vaultConfig) {
+    try {
+      await startVaultWeb(vaultWeb, vaultConfig.port);
+      enrollmentReady = true;
+    } catch (error) { console.error("[vault] 录入页监听失败:", (error as Error).message); }
+  }
   dashboard.start();
   await gateway.start();
   // 调度器**排在渠道之后**起:它起来就会去收上一轮遗留的执行,而收完是要发通知的 ——
@@ -439,6 +480,7 @@ async function main(): Promise<void> {
   runtimes.start();
   ops.start();
   vault?.start();
+  releasePush?.start();
 
   bootOk = true;
   console.info(`catman 已启动,渠道=${channel.name},${versionLine(version)}`);
@@ -633,6 +675,7 @@ function createChannel(
 function resolveDeployControl(
   config: Config,
   version: VersionInfo | undefined,
+  releasePush?: VaultReleasePush,
 ): ScriptDeployControl | undefined {
   const runnerPath = `${config.deployDir}/bin/deployer-run.sh`;
   if (!existsSync(runnerPath)) return undefined;
@@ -648,6 +691,7 @@ function resolveDeployControl(
     releasesDir: config.releasesDir,
     historyPath: `${config.releasesDir}/verified-history.json`,
     runningSha: version?.sha,
+    releasePush,
   });
 }
 

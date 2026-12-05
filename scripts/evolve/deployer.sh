@@ -38,12 +38,16 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 MODE="${1:-}"; shift || true
 REQUESTED_BY=""
+VAULT_PUSH=""
 TARGET_SHA=""
 DEMOTE_STEP=1
 DEMOTE_WHY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --requested-by) REQUESTED_BY="${2:-}"; shift 2 ;;
+    --vault-push)
+      [[ "$MODE" == deploy && "${2:-}" =~ ^(skip|vp_[a-f0-9]{32})$ ]] || die "保险箱推送参数无效"
+      VAULT_PUSH="$2"; shift 2 ;;
     --step) DEMOTE_STEP="${2:-1}"; shift 2 ;;
     --why) DEMOTE_WHY="${2:-}"; shift 2 ;;
     -*) die "未知参数 $1" ;;
@@ -70,7 +74,7 @@ milestone() { # milestone <stage> <sha> <detail> [ok]
 report() { # report <outcome> <sha> <detail> [revertedTo] [interruptedBg]
   local outcome="$1" sha="$2" detail="$3" reverted="${4:-}" bg="${5:-0}"
   node -e '
-    const [file, outcome, sha, detail, reverted, bg, requestedBy] = process.argv.slice(1);
+    const [file, outcome, sha, detail, reverted, bg, requestedBy, vaultPush] = process.argv.slice(1);
     const fs = require("fs"), path = require("path");
     const r = {
       schema: 1,
@@ -80,13 +84,14 @@ report() { # report <outcome> <sha> <detail> [revertedTo] [interruptedBg]
       finishedAt: new Date().toISOString(),
       detail,
       ...(requestedBy ? { requestedBy } : {}),
+      ...(vaultPush.startsWith("vp_") ? { vaultPushId: vaultPush } : {}),
       ...(Number(bg) > 0 ? { interruptedBackgroundTurns: Number(bg) } : {}),
     };
     const tmp = file + ".tmp";
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(r, null, 2));
     fs.renameSync(tmp, file);
-  ' "$REPORT_FILE" "$outcome" "$sha" "$detail" "$reverted" "$bg" "$REQUESTED_BY"
+  ' "$REPORT_FILE" "$outcome" "$sha" "$detail" "$reverted" "$bg" "$REQUESTED_BY" "$VAULT_PUSH"
   log "报告已写入:$outcome $sha"
 }
 
@@ -294,9 +299,12 @@ do_deploy() {
   milestone stable "$sha" "从现在起它是回滚回得去的那个版本。"
   release_gc
   # 推远端**放在这里**:此刻这个提交才真的"上线过并且活下来了"。失败不阻塞。
-  push_upstream "$sha"
-  milestone pushed "$sha" "$PUSH_DETAIL" "$PUSH_OK"
   local note="已上线并通过 ${BAKE_SECONDS}s 观察期。"
+  case "$VAULT_PUSH" in
+    "") push_upstream "$sha"; milestone pushed "$sha" "$PUSH_DETAIL" "$PUSH_OK" ;;
+    skip) note="$note 本次仅发布到本机。" ;;
+    *) note="$note 已交由控制面处理保险箱推送。" ;;
+  esac
   [ "$drained_ok" = "1" ] || note="$note(切换时还有消息在处理,可能有丢失)"
   report deployed "$sha" "$note" "" "$bg"
   log "部署完成:$sha"

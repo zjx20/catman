@@ -49,6 +49,7 @@ export interface DeployReport {
   readonly detail: string;
   /** 谁发起的(userKey)。播报优先发给他 —— 他才是在等结果的那个人。 */
   readonly requestedBy?: string;
+  readonly vaultPushId?: string;
   /** 切换时有几段后台回合被中断。0 或缺失表示没有。 */
   readonly interruptedBackgroundTurns?: number;
 }
@@ -84,6 +85,7 @@ export function parseDeployReport(v: unknown): DeployReport | undefined {
     finishedAt: str("finishedAt") ?? "",
     detail: str("detail") ?? "",
     ...(str("requestedBy") ? { requestedBy: str("requestedBy")! } : {}),
+    ...(typeof r.vaultPushId === "string" && /^vp_[a-f0-9]{32}$/.test(r.vaultPushId) ? { vaultPushId: r.vaultPushId } : {}),
     ...(typeof n === "number" && Number.isFinite(n) && n > 0
       ? { interruptedBackgroundTurns: Math.floor(n) }
       : {}),

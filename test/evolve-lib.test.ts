@@ -1200,6 +1200,27 @@ function deployerFn(name: string): string {
   return next < 0 ? rest : rest.slice(0, next);
 }
 
+test("deployer 互斥选择旧推送、本机发布和保险箱后续推送", () => {
+  const harness = `
+    do_deploy${deployerFn("do_deploy")}
+    release_verify() { :; }; die() { exit 8; }; lock_acquire() { :; }; lock_release() { :; }
+    pointer_sha() { echo previous; }; pointer_set() { :; }; log() { :; }
+    smoke() { :; }; drain() { :; }; health_background() { echo 0; }
+    container_stop() { :; }; container_start() { :; }; await_health() { :; }; bake() { :; }
+    history_push() { :; }; release_gc() { :; }
+    milestone() { printf 'milestone %s\n' "$1"; }
+    push_upstream() { printf 'legacy push\n'; PUSH_DETAIL=done; PUSH_OK=1; }
+    report() { printf '%s\n' "$3"; }
+    BAKE_SECONDS=30
+    VAULT_PUSH="$1"; do_deploy sha
+  `;
+  const run = (mode: string) => execFileSync("bash", ["-eu", "-c", harness, "test", mode], { encoding: "utf8" });
+  assert.match(run(""), /milestone stable\nlegacy push\nmilestone pushed/);
+  assert.match(run("skip"), /milestone stable\n已上线.*仅发布到本机/);
+  assert.match(run("vp_" + "a".repeat(32)), /milestone stable\n已上线.*交由控制面处理保险箱推送/);
+  assert.doesNotMatch(run("skip") + run("vp_" + "a".repeat(32)), /legacy push/);
+});
+
 test("三条里程碑各在它该在的位置上 —— 早一步就是在报一件还没发生的事", () => {
   const fn = deployerFn("do_deploy");
   const health = fn.indexOf("await_health");

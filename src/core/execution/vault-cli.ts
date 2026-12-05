@@ -53,9 +53,11 @@ async function addIdentity(value: string, env: NodeJS.ProcessEnv): Promise<void>
   if (await result !== 0) throw new Error("无法加载 SSH 私钥，请核对私钥格式并使用无口令的专用密钥");
 }
 
-export async function runWithVaultCredentials(secrets: VaultSecret[], [program, ...args]: string[]): Promise<number> {
+export async function runWithVaultCredentials(secrets: VaultSecret[], [program, ...args]: string[], options?: {
+  env: NodeJS.ProcessEnv; beforeSpawn: () => void; timeout: number; onOutput?: (chunk: string) => void;
+}): Promise<number> {
   if (!program) throw new Error(USAGE);
-  const env: NodeJS.ProcessEnv = Object.assign(Object.create(null), process.env);
+  const env: NodeJS.ProcessEnv = Object.assign(Object.create(null), options?.env ?? process.env);
   delete env.CATMAN_RUNTIME_TOKEN;
   delete env.CATMAN_SESSION_TOKEN;
   const ssh = secrets.filter(secret => secret.delivery.kind === "ssh");
@@ -89,7 +91,15 @@ export async function runWithVaultCredentials(secrets: VaultSecret[], [program, 
     }
     for (const secret of secrets) if (secret.delivery.kind === "env") env[secret.delivery.envName] = secret.value;
     if (interruption) return 128 + constants.signals[interruption];
-    child = spawn(program, args, { env, stdio: "inherit", shell: false });
+    options?.beforeSpawn();
+    child = spawn(program, args, {
+      env, stdio: options?.onOutput ? ["ignore", "pipe", "pipe"] : options ? "ignore" : "inherit", shell: false,
+      ...(options ? { timeout: options.timeout, killSignal: "SIGKILL" as const } : {}),
+    });
+    if (options?.onOutput) {
+      child.stdout?.on("data", chunk => options.onOutput!(String(chunk)));
+      child.stderr?.on("data", chunk => options.onOutput!(String(chunk)));
+    }
     child.once("error", () => { console.error("无法启动目标命令"); });
     return await exited(child);
   } finally {

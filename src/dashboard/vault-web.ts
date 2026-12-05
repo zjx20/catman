@@ -26,6 +26,7 @@ const PAGE = `<!doctype html>
     <label for="value">凭据</label>
     <input id="value" type="password" maxlength="32768" autocomplete="new-password">
   </div>
+  <label class="replace"><input id="release" type="checkbox"> 自进化发布专用（须先配置绑定）</label>
   <label class="replace"><input id="replace" type="checkbox"> 替换同名凭据</label>
   <button id="submit" disabled>加密保存</button>
   <noscript>此表单需要 JavaScript。</noscript>
@@ -62,6 +63,8 @@ const update = () => {
   const ssh = kind.value === "ssh";
   get("ssh-fields").hidden = !ssh;
   get("env-fields").hidden = ssh;
+  get("release").disabled = !ssh;
+  if (!ssh) get("release").checked = false;
   file.required = ssh;
   envName.required = value.required = !ssh;
 };
@@ -83,6 +86,7 @@ form.addEventListener("submit", async event => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         token, name: get("alias").value, kind: mode, replace: get("replace").checked,
+        ...(get("release").checked ? { purpose: "release" } : {}),
         ...(mode === "env" ? { envName: envName.value, value: value.value } : { value: await file.files[0].text() }),
       }),
     });
@@ -91,7 +95,7 @@ form.addEventListener("submit", async event => {
     saved = true;
     form.reset();
     form.hidden = true;
-    const delivery = data.delivery.kind === "env" ? "环境变量 " + data.delivery.envName : "SSH agent";
+    const delivery = data.purpose === "release" ? "自进化发布专用" : data.delivery.kind === "env" ? "环境变量 " + data.delivery.envName : "SSH agent";
     result.textContent = "凭据「" + data.name + "」已加密保存，交付方式为 " + delivery + "。";
   } catch (error) {
     result.textContent = error.message || "保存失败，请重试。";
