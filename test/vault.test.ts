@@ -6,6 +6,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { Decrypter } from "age-encryption";
 import { CapabilityBroker } from "../src/core/execution/broker.js";
 import { tenantId } from "../src/core/execution/contexts.js";
@@ -170,6 +171,74 @@ test("录入页 GET 不核销，表单限制源，成功提交只可一次", asy
     assert.equal((await send({ ...form, token: expired })).status, 404);
     assert.equal((await fetch(`${url}/api/runtime/vault/use`)).status, 404);
     assert.ok(!f.store.metadata(bob.userKey, "first"));
+  } finally { await close(server); f.clean(); }
+});
+
+test("SSH 表单支持粘贴或上传，空值、双份输入和超长粘贴不会提交", async () => {
+  const f = fixture(), vault = f.service(), server = createVaultWeb(vault);
+  const url = await listen(server);
+  try {
+    const [page, script] = await Promise.all([
+      fetch(`${url}/vault/enroll`).then(response => response.text()),
+      fetch(`${url}/vault/enroll.js`).then(response => response.text()),
+    ]);
+    assert.match(page, /<textarea id="ssh-value".*spellcheck="false"/);
+    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n";
+    for (const usePaste of [true, false]) {
+      const name = usePaste ? "pasted" : "uploaded";
+      const token = new URL(vault.entryLink(alice.userKey)).hash;
+      let submit: (() => Promise<void>) | undefined;
+      const form = {
+        hidden: false,
+        addEventListener: (_: string, action: (event: { preventDefault(): void }) => Promise<void>) => {
+          submit = () => action({ preventDefault() {} });
+        },
+        reset: () => { pasted.value = ""; input.files = []; },
+      };
+      const pasted = { value: "" };
+      const input = { files: [] as { text(): Promise<string>; size: number }[] };
+      const result = { textContent: "" };
+      const file = { text: async () => key, size: Buffer.byteLength(key) };
+      const nodes: Record<string, object> = {
+        enroll: form, submit: {}, result, kind: { value: "ssh", addEventListener() {} },
+        "ssh-file": input, "ssh-value": pasted, alias: { value: name },
+      };
+      let requests = 0;
+      runInNewContext(script, {
+        document: { getElementById: (id: string) => (nodes[id] ??= {}) },
+        history: { replaceState() {} }, location: { hash: token, pathname: "/vault/enroll" },
+        TextEncoder,
+        fetch: (path: string, init: RequestInit) => {
+          requests++;
+          return fetch(url + path, { ...init, headers: { ...init.headers, origin } });
+        },
+      });
+      assert.ok(submit);
+      if (usePaste) {
+        await submit();
+        assert.match(result.textContent, /请粘贴/);
+        pasted.value = "钥".repeat(20_000);
+        await submit();
+        assert.match(result.textContent, /32 KiB/);
+        pasted.value = key;
+        input.files = [file];
+        await submit();
+        assert.match(result.textContent, /两者选一/);
+        assert.equal(requests, 0);
+        input.files = [];
+      } else input.files = [file];
+
+      await submit();
+      assert.equal(requests, 1);
+      assert.match(result.textContent, /已加密保存/);
+      assert.doesNotMatch(result.textContent, /fixture/);
+      assert.ok(form.hidden);
+      assert.equal(pasted.value, "");
+      assert.equal(input.files.length, 0);
+      const metadata = f.store.metadata(alice.userKey, name);
+      assert.ok(metadata);
+      assert.equal((await f.store.decrypt(alice.userKey, metadata)).value, key);
+    }
   } finally { await close(server); f.clean(); }
 });
 

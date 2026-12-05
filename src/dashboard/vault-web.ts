@@ -19,7 +19,12 @@ const PAGE = `<!doctype html>
   <input id="alias" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\\-]{0,63}" placeholder="github">
   <label for="kind">交付方式</label>
   <select id="kind"><option value="ssh">SSH agent</option><option value="env">环境变量</option></select>
-  <div id="ssh-fields"><label for="ssh-file">SSH 私钥文件（无口令）</label><input id="ssh-file" type="file"></div>
+  <div id="ssh-fields">
+    <label for="ssh-value">粘贴 SSH 私钥（无口令）</label>
+    <textarea id="ssh-value" rows="6" maxlength="32768" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+    <label for="ssh-file">或上传 SSH 私钥文件</label>
+    <input id="ssh-file" type="file">
+  </div>
   <div id="env-fields" hidden>
     <label for="env-name">环境变量名</label>
     <input id="env-name" placeholder="DEPLOY_API_TOKEN" maxlength="128">
@@ -40,9 +45,10 @@ const CSS = `
 body { margin: 0; }
 main { max-width: 28rem; margin: 2rem auto; padding: 0 1.25rem; }
 h1 { font-size: 1.6rem; }
-label, input:not([type=checkbox]), select, button { display: block; }
+label, input:not([type=checkbox]), textarea, select, button { display: block; }
 label { margin: 1rem 0 .4rem; font-weight: 600; }
-input:not([type=checkbox]), select, button { box-sizing: border-box; max-width: 100%; width: 100%; padding: .6rem; font: inherit; }
+input:not([type=checkbox]), textarea, select, button { box-sizing: border-box; max-width: 100%; width: 100%; padding: .6rem; font: inherit; }
+textarea { resize: vertical; font-family: monospace; }
 .replace { font-weight: 400; }
 button { margin-top: 1.4rem; }
 #result { overflow-wrap: anywhere; }
@@ -65,7 +71,6 @@ const update = () => {
   get("env-fields").hidden = ssh;
   get("release").disabled = !ssh;
   if (!ssh) get("release").checked = false;
-  file.required = ssh;
   envName.required = value.required = !ssh;
 };
 if (releaseName) {
@@ -82,6 +87,17 @@ kind.addEventListener("change", update);
 if (/^[a-zA-Z0-9_-]{32}$/.test(token)) button.disabled = false;
 else result.textContent = "录入链接无效，请从 Catman 重新打开链接。";
 
+async function readSshKey() {
+  const pasted = get("ssh-value").value.trim();
+  const selected = file.files[0];
+  if (pasted && selected) throw new Error("请只粘贴私钥或上传文件，两者选一。");
+  if (!pasted && !selected) throw new Error("请粘贴 SSH 私钥或选择私钥文件。");
+  if (selected && selected.size > 32768) throw new Error("SSH 私钥不能超过 32 KiB。");
+  const key = selected ? await selected.text() : pasted;
+  if (new TextEncoder().encode(key).length > 32768) throw new Error("SSH 私钥不能超过 32 KiB。");
+  return key;
+}
+
 form.addEventListener("submit", async event => {
   event.preventDefault();
   button.disabled = true;
@@ -89,14 +105,13 @@ form.addEventListener("submit", async event => {
   let saved = false;
   try {
     const mode = kind.value;
-    if (mode === "ssh" && file.files[0].size > 32768) throw new Error("SSH 私钥文件不能超过 32 KiB。");
     const response = await fetch(location.pathname, {
       method: "POST", cache: "no-store", credentials: "omit",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         token, name: get("alias").value, kind: mode, replace: get("replace").checked,
         ...(get("release").checked ? { purpose: "release" } : {}),
-        ...(mode === "env" ? { envName: envName.value, value: value.value } : { value: await file.files[0].text() }),
+        ...(mode === "env" ? { envName: envName.value, value: value.value } : { value: await readSshKey() }),
       }),
     });
     const data = await response.json();
