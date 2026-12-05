@@ -208,72 +208,6 @@ git_trust_repo() { # git_trust_repo <仓库目录>...
   export GIT_CONFIG_GLOBAL="$cfg"
 }
 
-# ── 部署密钥:两个槽位,一读一写 ───────────────────────────────────
-# 密钥放在数据卷里,所以任何挂了 `/data` 的容器天然看得到。**两把,不是一把**:
-#
-#   /data/ssh/fetch/id_ed25519   属主 10001(agent) —— **只读** deploy key,用来 pull
-#   /data/ssh/id_ed25519         属主 10002(deployer)—— 可写 deploy key,用来 push
-#
-# ssh 对私钥有属主检查(必须归当前用户或 root 且 0600),所以一把钥匙只能服务一个 uid ——
-# 这不是设计选择,是 ssh 的硬约束。分成两把之后:
-#
-# - **agent 拉得到代码**。这条路是主路径:人在开发机上改完 push 到 GitHub,
-#   路由器上的 catman 得把它拉下来才谈得上制备。曾经把密钥整个归 10002,
-#   结果 agent 一行 `git pull` 都跑不了,而软路由宿主上连 git 都没有,
-#   "人上机 pull"实际是"再起一个容器,以 root 跑,跑完还要把 .git 里新生成的
-#   root 属主对象 chown 回去"—— 那不是一条能长期走的路。
-# - **agent 依然改不了远端历史**。这道闸从"文件属主"上移到了 **GitHub 侧的只读
-#   deploy key**,而那比属主强:属主挡不住一个挂了 docker.sock 的助手,只读密钥挡得住。
-#
-# 只放一把也能跑,按属主决定谁能用(见 fetch_key_path):放给 10001 则 pull 通、push 跳过;
-# 放给 10002 则反过来。**pull 比 push 重要** —— 后者只是让远端记录上线过的版本。
-
-# 那把用来 push 的(deployer 侧)。找不到或读不到都返回空 —— 调用方据此跳过并说明。
-push_key_path() {
-  local key="${CATMAN_GIT_SSH_KEY:-${CATMAN_SSH_DIR:-/data/ssh}/id_ed25519}"
-  [ -r "$key" ] && echo "$key"
-  return 0
-}
-
-# 那把用来 fetch 的(agent 侧)。解析顺序:显式指定 → 专用的 fetch/ → 只放了一把
-# **且那把归 10001** 的兜底。最后这条是为"我只做了一个 deploy key 并给了助手"准备的,
-# 少了它,那种配置下 agent 会拿到一把自己读不了的钥匙,报错停在 ssh 的属主检查上。
-fetch_key_path() {
-  local ssh_dir="${CATMAN_SSH_DIR:-/data/ssh}"
-  local explicit="${CATMAN_GIT_FETCH_KEY:-}"
-  if [ -n "$explicit" ]; then
-    [ -f "$explicit" ] && echo "$explicit"
-    return 0
-  fi
-  local dedicated="$ssh_dir/fetch/id_ed25519"
-  if [ -f "$dedicated" ]; then
-    echo "$dedicated"
-    return 0
-  fi
-  local single="$ssh_dir/id_ed25519"
-  if [ -f "$single" ] && [ "$(stat -c '%u' "$single" 2>/dev/null || echo -1)" = "10001" ]; then
-    echo "$single"
-  fi
-  return 0
-}
-
-# 拼一条 ssh 命令。known_hosts 跟密钥放一起,免得每次都要交互确认。
-ssh_command_for() { # ssh_command_for <私钥路径>
-  echo "ssh -i $1 -o IdentitiesOnly=yes -o UserKnownHostsFile=$(dirname "$1")/known_hosts -o StrictHostKeyChecking=accept-new"
-}
-
-# 给**当前进程**设上 push 用的密钥。已经有 GIT_SSH_COMMAND 时不动它:
-# 调用方显式给的优先(与 load_blessed_env 同一取向)。
-git_ssh_env() {
-  if [ -n "${GIT_SSH_COMMAND:-}" ]; then return 0; fi
-  local key
-  key="$(push_key_path)"
-  if [ -z "$key" ]; then return 0; fi
-  GIT_SSH_COMMAND="$(ssh_command_for "$key")"
-  export GIT_SSH_COMMAND
-  return 0
-}
-
 # ── 部署锁 ─────────────────────────────────────────────────────────
 # 带心跳的锁,不是简单的 mkdir 互斥:deployer 可能在 bake 期间(半小时)被 OOM
 # 杀掉,一个没有心跳的锁会把部署能力永久锁死;而看门狗要靠心跳超时来判断
@@ -677,7 +611,7 @@ pick_demote_target() { # pick_demote_target <级数> → sha(找不到则空)
 # A —— release 是按 sha 完整签出的树,切到 C 就等于把 B 的改动**静默撤销**掉。
 #
 # 这件事从前只有一个报警器,而且响得太晚:部署的最后一步推远端时,非快进被拒
-# (push_upstream)。那时 C 已经上线并过完观察期了,撤销早就发生。
+# （保险箱推送）。那时 C 已经上线并过完观察期了,撤销早就发生。
 #
 # 为什么分叉不是小概率意外:deployer 推远端用的是 `<sha>:refs/heads/main` 这个
 # refspec,从 release 目录推、目标写的是 URL —— 源码仓库的本地 main 和 origin/main
@@ -804,100 +738,5 @@ tier_report() { # tier_report <base-ref> <head-ref>
       printf '%s' "$t1"
     fi
   } >&2
-  return 0
-}
-
-# ── 把已上线的提交推到远端 ─────────────────────────────────────────
-# 时机是**部署成功、stable 前移之后**:于是 GitHub 上出现的永远是真正上线过、
-# 过完观察期的提交。推得更早(比如制备完就推)会让远端记录一堆从未运行过的东西,
-# 而人恰恰是靠远端判断"线上现在是什么"。
-#
-# **失败只记日志,绝不反过来判部署失败** —— 版本已经在跑了,远端没跟上是另一件事,
-# 而且多半是"有人在 GitHub 上也提交了",要人来合。同理**绝不 --force**:
-# 这把密钥能改写远端历史是最不该发生的事,而快进失败正是它该失败的样子。
-#
-# 结果**也要说给人听**:调用方读 `PUSH_OK` / `PUSH_DETAIL` 写一条里程碑。
-# "本地上线了但远端没有"是个下次开工才会踩到的事实(再从远端拉一次就把它拉丢了),
-# 只躺在 deployer 的容器日志里等于没人知道。
-
-# 制备时那个本地临时分支的清理**不在这里**,理由是权限:源码仓库属 uid 10001
-# (catman),而这些脚本跑在 deployer(10002)下 —— `.git` 及其子目录对它全部不可写。
-# 从前这儿有个 drop_prepared_branch,那句 `git branch -D` 于是**从来没成功过**,
-# 只是被"没删掉,留着不影响什么"那条分支吞掉了;残留的 evolve/* 让人每次开工都以为
-# "上次没合并"。它的四道闸有单测钉着、而且全绿 —— 测试跑在同一个 uid 下,摸不到
-# 生产里那道墙。第三次栽在"验证工具比要验的性质弱"上了。
-#
-# 现在这件事由 catman 自己在启动时做(src/core/src-repo-sync.ts):它每次部署后都会
-# 重启,而且正好拥有那个仓库。同一处还顺带把主线快进到线上版本。
-#
-# ⚠️ 所以**这个文件里不许出现任何会写 $SRC_DIR 的 git 命令**,只读的才行。
-# 有单测按动词白名单钉着这一条。
-
-PUSH_OK=0
-PUSH_DETAIL=""
-push_upstream() { # push_upstream <sha>
-  local sha="$1"
-  local dir="$RELEASES_DIR/$sha"
-  local url branch out
-  PUSH_OK=0
-  PUSH_DETAIL=""
-  git_trust_repo "$SRC_DIR"
-  url="$(git -C "$SRC_DIR" remote get-url origin 2>/dev/null || true)"
-  case "$url" in
-    "")
-      PUSH_DETAIL="源码仓库没有 origin,这次上线不会记录到远端。"
-      log "push:源码仓库没有 origin,跳过"; return 0 ;;
-    /* | ./* | ../*)
-      PUSH_DETAIL="origin 是本地路径,这次上线不会记录到远端。"
-      log "push:origin 是本地路径($url),跳过"; return 0 ;;
-  esac
-  # **一律推主线,不管这个 release 是在哪个分支上制备的。**
-  #
-  # 从前推的是 VERSION 里记的那个分支名,于是自我进化的常规流程(开 evolve/xxx →
-  # 制备 → ff-merge 回 main → 删掉本地分支)会把每一次上线都推到一个**临时分支**上,
-  # main 反而长期停在很早以前。真机上攒出过 5 个提交的差距,远端还多了一堆
-  # evolve/* 残骸 —— 而人正是靠远端的 main 判断"线上现在是什么"。
-  #
-  # 走到这一步的提交已经上线、过了观察期,主线本就该是它。快进不了(有人在 GitHub
-  # 上也提交了)就失败,由下面那段如实报出来 —— 绝不 --force。
-  branch="${CATMAN_UPSTREAM_BRANCH:-main}"
-  # 先说清"有没有钥匙"。没有这一句的话,没配可写密钥的机器上每次部署都会在这里
-  # 甩一段 ssh 的 Permission denied,看起来像部署出了问题,其实只是没打算推远端。
-  case "$url" in
-    *ssh://* | *@*:*)
-      if [ -z "$(push_key_path)" ]; then
-        PUSH_DETAIL="deployer 侧没有可写密钥,这次上线不会记录到远端。"
-        log "push:没有可读的可写密钥(deployer 侧),跳过 —— 远端不会记录这次上线"
-        return 0
-      fi
-      ;;
-  esac
-  git_ssh_env
-  if out="$(git -C "$dir" push "$url" "$sha:refs/heads/$branch" 2>&1)"; then
-    PUSH_OK=1
-    PUSH_DETAIL="分支 $branch 已指向这个提交。"
-    log "push:${sha:0:7} → $branch"
-  else
-    case "$out" in
-      # 非快进是**有具体含义**的失败,不是权限或网络问题:远端 $branch 与这次上线的
-      # 提交分叉了 —— 而人正是靠远端 $branch 判断"线上现在是什么"。只甩 git 的原始
-      # 报错会把人引到密钥和网络上去查,所以在这里把三件事说全:远端停在哪、线上其实
-      # 是哪个、要怎么补。
-      #
-      # ls-remote 只在这个分支里跑:走到这儿说明远端**答过话了**(它拒绝了我们),
-      # 网络是通的。别的失败原因(超时、密钥)不进这条路,不会在这里再挂一次。
-      *non-fast-forward* | *"fetch first"* | *"behind its remote"*)
-        local tip
-        tip="$(git -C "$dir" ls-remote "$url" "refs/heads/$branch" 2>/dev/null | awk '{print $1}')"
-        PUSH_DETAIL="远端 $branch 没动 —— 它停在 ${tip:0:7},与这次上线的 ${sha:0:7} 分叉了。线上跑的确实是 ${sha:0:7}(这点没问题),但远端 $branch 从现在起不再等于线上版本,要有人在开发机上把两边合一次。"
-        log "push:非快进被拒 —— 远端 $branch=${tip:0:7} vs 上线 ${sha:0:7}"
-        ;;
-      *)
-        # 只留末尾一段:git 的失败输出前面多半是无关的提示,原因在最后。
-        PUSH_DETAIL="推 $branch 失败:$(echo "$out" | tr '\n' ' ' | tail -c 200)"
-        log "push 失败(不影响本次部署,版本已经在跑了):$(echo "$out" | tr '\n' ' ')"
-        ;;
-    esac
-  fi
   return 0
 }

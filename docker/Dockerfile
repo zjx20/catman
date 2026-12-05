@@ -58,10 +58,7 @@ RUN node -v > /etc/catman-node-version && cat /etc/catman-node-version
 # 运行时需要 git/ripgrep 等常用工具(助手在容器内执行命令时常用;
 # git 还是制备 release 的必需品 —— 每个 release 是一次浅 clone)。
 #
-# `openssh-client` 必须显式列出:它只是 git 的 **Recommends**,而这里用了
-# `--no-install-recommends`,所以不写就没有 —— 而没有它,任何 `git@github.com:` 形式的
-# 远端(部署密钥的唯一用法)都会以 "cannot run ssh: No such file or directory" 失败。
-# 私有仓库的拉取是自进化的必经之路,这一条不算可选。
+# 发布保险箱的 Git SSH 推送与运维连接需要 openssh-client。
 #
 # ## 第二组:助手的手边工具
 #

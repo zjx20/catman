@@ -86,7 +86,7 @@ export class OpsManager {
       `当前 workspace（与主会话共享，可读写）：\n\n- 宿主机：${inlineCode(hostPath(this.config.mainDataDir, this.config.hostDataDir!, work))}\n- 容器内：${inlineCode(work)}`,
       r.config.dockerSocket ? "Docker socket：`/var/run/docker.sock`（完整宿主 Docker 权限，相当于宿主机 root 授权）。" : "Docker socket：未挂载，不能直接管理宿主 Docker。",
       ...(repository?.isDirectory() ? [
-        "自进化源码拉取（授权后执行）：由控制服务使用现有 SSH 配置和只读密钥，仅更新远端引用，不合并工作区；随后在 /catman-src 按上游快进合并。",
+        "自进化源码拉取（授权后执行）：由控制服务从 origin 拉取源码，仅更新远端引用，不合并工作区；随后在 /catman-src 按上游快进合并。",
         codeBlock(`catman-ops exec -- docker exec --user ${repository.uid} ${quote(this.config.containerName)} git -C ${quote(this.config.srcDir)} fetch --prune --no-recurse-submodules origin`, "bash"),
       ] : []),
       "独立 SSH shell，不运行第二个 agent。默认工具包含 shell、SSH/SCP、git、curl、文件与网络排查工具、Docker CLI/Compose。",

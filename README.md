@@ -305,14 +305,11 @@ export CATMAN_NPM_REGISTRY=https://registry.npmmirror.com
 # export CATMAN_PREPARE_MEMORY=2500m
 # export CATMAN_TEST_FLAGS="--test-concurrency=2"
 
-# ① 源码 clone 进数据卷。先准备本仓库的只读 SSH deploy key，再以 root clone 并将仓库交给 10001。
-#    公开仓库通过 HTTPS 拉取时可省去密钥配置。
+# ① 通过 HTTPS 拉取公开源码，并将仓库交给 uid 10001。
 docker run --rm -u 0:0 -v "$DATA:/data" \
   -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY -e http_proxy -e https_proxy -e no_proxy \
-  -e GIT_SSH_COMMAND="ssh -i /data/ssh/fetch/id_ed25519 -o IdentitiesOnly=yes \
-      -o UserKnownHostsFile=/data/ssh/known_hosts -o StrictHostKeyChecking=accept-new" \
   catman-env:1 \
-  sh -c 'mkdir -p /data/src && git clone -b <分支> git@github.com:<你>/catman.git /data/src/catman \
+  sh -c 'mkdir -p /data/src && git clone -b <分支> https://github.com/<你>/catman.git /data/src/catman \
          && chown -R 10001:10001 /data/src'
 
 # ② init + bless。要 root(得 chown 给 10001/10002),要 docker.sock(要起制备容器)。
@@ -350,20 +347,7 @@ docker run --rm -e HTTP_PROXY -e HTTPS_PROXY -e http_proxy -e https_proxy catman
          curl -sS -o /dev/null -m 10 -w "registry HTTP %{http_code}\n" https://registry.npmjs.org/'
 ```
 
-### 私有仓库:部署密钥放哪、怎么进容器
-
-密钥**就放在数据卷里**,于是任何挂了 `/data` 的容器天然看得到,不需要额外挂载 ——
-这也是唯一能同时喂给引导容器和将来 agent 的位置。
-
-给控制服务配置只读 SSH deploy key。目录使用 `0700`，私钥使用 `0600`，归属 UID `10001`。公开仓库也可以通过 HTTPS 拉取。
-
-```bash
-mkdir -p "$DATA/ssh/fetch"
-chmod 700 "$DATA/ssh" "$DATA/ssh/fetch"
-cp ~/catman_readonly "$DATA/ssh/fetch/id_ed25519"
-chmod 600 "$DATA/ssh/fetch/id_ed25519"
-chown -R 10001:10001 "$DATA/ssh/fetch"
-```
+### 发布凭据
 
 自进化发布后的远端推送由发布保险箱管理。服务启动后，管理员用 `/设置发布密钥` 查看绑定、录入专用凭据并确认状态。推送目标由发布绑定指定，观察期通过后只允许快进。 [发布保险箱配置](#自进化发布后的推送)
 
@@ -398,9 +382,7 @@ chown -R 10001:10001 "$DATA/ssh/fetch"
 并逐条列出会被撤销的提交。确实想撤销就 `CATMAN_ALLOW_DIVERGE=1` 重跑一次。
 判不了的情况(首次制备、基线不在这个仓库里)一律放行 —— 信息不足时不制造假警报。
 
-拉取密钥的路径由 `init.sh` 写入仓库的 `core.sshCommand`，也可用 `CATMAN_GIT_FETCH_KEY` 指定。普通 worker 无法直接读取部署用的拉取密钥。拉取上游时走临时运维授权，保留仓库的 SSH `origin`，在源码工作区用 `git merge --ff-only '@{u}'` 快进合并。
-
-> SSH 端口 22 被挡时，可在控制服务的 SSH 配置中使用 `ssh.github.com:443`，并核对该端点的主机公钥。
+源码通过运维授权在控制服务内从 origin 拉取，再在源码工作区快进合并。
 
 > **架构不必再操心**:依赖是在**目标机器上**用 `catman-env` 装的(见 `scripts/evolve/prepare.sh`),
 > 天然就是对的架构。以前那套 buildx + QEMU 多架构构建随源码直跑一起消失了 ——
@@ -1299,7 +1281,7 @@ docker run --rm -u 0:0 \
 `settings.json` 继承(守护人格的那份是空文件),否则切过去的人会被降级成普通用户,
 而诊断与恢复恰好全是管理员的活;要显式指定用 `CATMAN_ADMIN_USER_KEYS`。
 
-### 部署密钥之外还要配的两个 secret
+### 部署所需的两个 secret
 
 人格与信使之间的 IPC 凭据,**两个人格各要一个**:
 

@@ -848,19 +848,7 @@ agent 那一侧的全部知识写在 `catman-evolve` skill 里(只对**主人格
   被自我进化改写的那棵树里,agent 顺手改一行 case 就能把 Tier 3 报成 Tier 1 ——
   而人正是靠这份报告决定还欠什么(重新 bless / 重建镜像 / recreate 容器)。
   分级**不拦任何事**也拦不住;这里做的是**说出来**,免得人以为"部署成功 = 我要的都生效了"。
-- **部署密钥保留两个槽位**(`fetch_key_path` / `push_key_path`)：
-  `/data/ssh/fetch/id_ed25519`(uid 10001、远端只读)用于可信控制服务拉取源码；
-  `/data/ssh/id_ed25519`(uid 10002、远端可写)用于部署器推送。两者均不挂给 worker。
-  宿主缺少 Git 时通过可信工具容器完成拉取，不要恢复给 agent 挂 Docker socket 的旧做法。
-  管理员 worker 在 `/catman-src` 改代码、提交，再请求制备 API；仓库配置里的密钥路径
-  不代表 worker 能读取该密钥。拉取先申请含 Docker socket 的用户硬授权，按运维清单生成的
-  `catman-ops exec -- docker exec --user <owner> <控制服务> git -C <源码路径> fetch ... origin`
-  在控制服务内使用只读 SSH 密钥；随后在 worker 检查并快进合并。保持 SSH origin，
-  deployer 在发布完成后使用可写密钥推送。`init.sh` 不随意 chown 密钥，原属主决定使用槽位。
-- **远端只由 deployer 在部署成功、stable 前移之后推进**(`lib.sh` 的 `push_upstream`):
-  GitHub 上出现的永远是真正上线过并活下来的提交(推得更早会让远端记录一堆从未运行过的
-  东西,而人恰恰靠远端判断线上是什么)。推失败**只记日志,绝不反过来判部署失败**;
-  同理**绝不 `--force`**,快进失败正是它该失败的样子。
+- 源码按运维授权清单从 origin 拉取。发布通过观察期后，由控制面使用发布保险箱绑定的凭据和目标执行快进推送。
 - **制备要先让 git 接受属主不同的仓库**(`lib.sh` 的 `git_trust_repo`):`/data/src/catman`
   归 catman(10001),而制备跑在 deployer(10002)下。这个跨属主是**设计使然**,不是意外。
   属主一不同 git 就 "detected dubious ownership",**第一条 git 命令就失败**;开发机上两者是

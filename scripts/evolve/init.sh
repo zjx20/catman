@@ -59,14 +59,6 @@ mkdir -p "$RELEASES_HOST" "$DATA_DIR/src" "$DATA_DIR/npm-cache"
 # 两个仓库都放行:引导副本($REPO)与数据卷里那份可能分属不同用户。
 git_trust_repo "$SRC_DIR_HOST" "$REPO"
 
-# 首次引导只需要读取源码。发布专用凭据由上线后的保险箱管理。
-export CATMAN_SSH_DIR="$DATA_DIR/ssh"
-SSH_KEY="$(fetch_key_path)"
-if [ -n "$SSH_KEY" ] && [ -z "${GIT_SSH_COMMAND:-}" ]; then
-  export GIT_SSH_COMMAND="$(ssh_command_for "$SSH_KEY")"
-  echo "首次 clone 使用只读密钥:$SSH_KEY"
-fi
-
 # 源码仓库落到数据卷里:此后 agent 在它上面开分支干活,而它与 release 目录
 # 是两回事 —— release 是从这里 clone 出去的、只读的、可回滚的快照。
 if [ ! -d "$SRC_DIR_HOST/.git" ]; then
@@ -86,22 +78,6 @@ fi
 git -C "$SRC_DIR_HOST" config user.name "${CATMAN_GIT_USER_NAME:-catman}"
 git -C "$SRC_DIR_HOST" config user.email "${CATMAN_GIT_USER_EMAIL:-catman@localhost}"
 
-# agent 拉代码用哪把钥匙 —— 写进**仓库配置**(`core.sshCommand`)而不是容器 env。
-# 理由:env 要改 compose,而 compose 属 Tier 3(每次调整都要人);仓库配置由这个脚本
-# 写一次,此后 agent 一句朴素的 `git pull` 就能跑,不必知道钥匙在哪。
-# 这条路是**主路径**:人在开发机上改完 push 到 GitHub,路由器上的 catman 得拉得下来。
-FETCH_KEY="$(fetch_key_path)"
-if [ -n "$FETCH_KEY" ]; then
-  git -C "$SRC_DIR_HOST" config core.sshCommand "$(ssh_command_for "$FETCH_KEY")"
-  echo "agent 拉代码用:$FETCH_KEY"
-else
-  # 公开仓库走 https 不需要密钥,所以这不是错误 —— 但私有仓库下 agent 会拉不动,
-  # 而那时的报错(Permission denied (publickey))离真正的原因隔着好几层。
-  git -C "$SRC_DIR_HOST" config --unset core.sshCommand 2>/dev/null || true
-  echo "⚠️  没有找到给 agent 用的密钥($DATA_DIR/ssh/fetch/id_ed25519)。"
-  echo "    公开仓库(https)无妨;私有仓库的话 agent 拉不到远端改动 —— 见 README「部署密钥」。"
-fi
-
 # 属主必须交给对应的 uid。制备与部署跑在以 10002 运行的一次性容器里,而 agent 以
 # 10001 在 /data/src 上开分支干活 —— 这个脚本却是宿主上的人(通常 root)跑的。
 # 不 chown 的话第一次制备就 EACCES,而报错信息(npm 写不了 node_modules)跟真正的
@@ -112,38 +88,12 @@ fi
 if [ "$(id -u)" = "0" ]; then
   chown -R 10002:10002 "$RELEASES_HOST" "$DATA_DIR/npm-cache"
   chown -R 10001:10001 "$DATA_DIR/src"
-  # **密钥的属主一个字都不动。** 属主就是"这把钥匙给谁用"的唯一声明,而这里分不清
-  # 你放的那把是想给 agent 拉代码还是给 deployer 推远端 —— 猜错的后果是把好好的
-  # 配置改坏,且改的是一份凭据。所以只诊断、只报告,改由人来。
-  :
 else
   echo "⚠️  当前不是 root,跳过 chown。请确认下面两条成立(否则制备会 EACCES):"
   echo "    $RELEASES_HOST 与 $DATA_DIR/npm-cache 可被 uid 10002 写"
   echo "    $DATA_DIR/src 可被 uid 10001 写"
 fi
 
-# 拉取密钥诊断。
-#
-# 判据是**属主**不是可读性:这个脚本以 root 跑,root 读得了所有东西,拿 `[ -r ]`
-# 报出来的"✓"对真正要用它的那个 uid 毫无意义 —— 那种诊断比不诊断更坏。
-key_report() { # key_report <标签> <路径> <期望uid> <缺了会怎样>
-  local label="$1" path="$2" want="$3" lack="$4" owner
-  if [ -z "$path" ] || [ ! -f "$path" ]; then
-    echo "  ✗ $label:没有 —— $lack"
-    return 0
-  fi
-  owner="$(stat -c '%u' "$path" 2>/dev/null || echo '?')"
-  if [ "$owner" = "$want" ]; then
-    echo "  ✓ $label:$path"
-  else
-    echo "  ⚠ $label:$path 属主是 $owner,应为 $want —— ssh 会以属主检查拒用它"
-    echo "      chown $want:$want '$path' && chmod 600 '$path'"
-  fi
-}
-
-echo
-echo "源码拉取凭据:"
-key_report "agent 拉代码" "$FETCH_KEY" 10001 "私有仓库下拉不到远端改动"
 echo "发布推送:服务启动后，管理员可用 /设置发布密钥 配置部署专用凭据。"
 
 # ── 引导过没有 ─────────────────────────────────────────────────────
@@ -154,7 +104,7 @@ echo "发布推送:服务启动后，管理员可用 /设置发布密钥 配置�
 # 后果是绕过整套门禁(smoke / 健康门 / 观察期)换掉线上版本,**并且把全部回滚目标
 # 从清单里抹掉** —— 而抹掉回滚目标这件事,恰恰要等到真出事那天才被发现。
 #
-# 配置类的动作(git 身份、agent 的拉码密钥、属主、诊断)反过来是幂等的、也确实需要
+# 配置类的动作(git 身份、属主)反过来是幂等的、也确实需要
 # 能重跑,所以它们在上面、无条件执行。这就是这个脚本"可以重跑"的准确含义:
 # **重跑修的是配置,不是版本。**
 if [ -L "$RELEASES_HOST/current" ] || [ -e "$RELEASES_HOST/current" ]; then
