@@ -94,7 +94,7 @@ export async function pushRelease(secret: VaultSecret, target: PushTarget, valid
     ], { env, beforeSpawn: validate, timeout: 120_000, onOutput: chunk => { output = (output + chunk).slice(-4096); } });
     if (code !== 0) {
       if (/non-fast-forward|fetch first|behind its remote/i.test(output)) {
-        throw new ReleasePushFailure("远端分支已领先或分叉，快进推送被拒绝。");
+        throw new ReleasePushFailure("远端分支已有其他提交。请核对远端版本，再决定是否合并。");
       }
       if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(output)) {
         throw new ReleasePushFailure("SSH 主机公钥验证失败，请核对绑定配置。");
@@ -139,7 +139,7 @@ export class VaultReleasePush {
     const bound = this.opts.binding;
     if (!bound) return { ready: false, text: "请在主人格配置 CATMAN_RELEASE_VAULT_PUSH，指定管理员、凭据名、SSH 仓库、分支和已核验的主机公钥文件。" };
     if (bound.owner !== userKey || !this.opts.isAdmin(userKey)) {
-      return { ready: false, text: "发布保险箱由绑定的管理员配置。当前账户可以发布到本机。" };
+      return { ready: false, text: "当前账户可以发布到本机。远端代码仓库由负责配置的管理员同步。" };
     }
     const lines = [`目标仓库 ${inlineCode(bound.remote)}，分支 ${inlineCode(bound.branch)}。专用凭据为 ${inlineCode(bound.credential)}。`];
     const supported = this.opts.supportsVault();
@@ -147,12 +147,12 @@ export class VaultReleasePush {
     let stored = false;
     try { stored = this.opts.store?.metadata(userKey, bound.credential, "release")?.delivery.kind === "ssh"; }
     catch { lines.push("专用凭据文件无法读取。"); }
-    if (!supported) lines.push("请先固化支持保险箱推送的部署器。");
+    if (!supported) lines.push("请先更新已固化的部署脚本，以启用远端代码同步。");
     if (!trusted) lines.push("请挂载并配置已核验的 SSH 主机公钥文件。");
     if (!this.opts.store) lines.push("请先配置保险箱 HTTPS 入口和私钥目录。");
     else if (!stored) lines.push("请在 Git 托管平台登记具备该仓库写权限的公钥，然后用录入链接上传对应的 SSH 私钥。");
     const ready = supported && trusted && stored;
-    if (ready) lines.push("发布推送已就绪。发出发布指令后，观察期通过即快进推送。");
+    if (ready) lines.push("远端代码同步已就绪。发布通过观察期后会同步代码，结果另行通知。");
     return { text: lines.join("\n\n"), ready, ...(!stored && this.opts.store ? { enrollmentName: bound.credential } : {}) };
   }
 
@@ -167,14 +167,14 @@ export class VaultReleasePush {
     const previous = this.read();
     if (previous && previous.state !== "done" && (!id || previous.id === id)) {
       const result = previous.state === "running"
-        ? "发布或回滚请求终止了后续处理。请先核对远端分支，系统不会重复推送。"
-        : "授权已被新的发布或回滚取消。";
+        ? "新的发布或回滚中断了代码同步。请核对远端分支的当前版本。"
+        : "新的发布或回滚已取消本次代码同步。";
       this.write({ ...previous, state: "done", result });
     }
   }
 
   plan(sha: string, userKey: string, bakeSeconds: number): VaultPublishPlan {
-    if (!this.opts.supportsVault()) throw new Error("请先固化支持保险箱推送的部署器，再发布。");
+    if (!this.opts.supportsVault()) throw new Error("当前部署脚本还不支持远端代码同步，请先更新已固化的部署脚本，再发布。");
     this.cancel();
     const bound = this.opts.binding;
     if (!bound || bound.owner !== userKey || !this.opts.isAdmin(userKey) || !this.opts.store) {
@@ -200,7 +200,7 @@ export class VaultReleasePush {
   close(): void { clearInterval(this.timer); }
 
   private schedule(): void {
-    void this.poll().catch(() => console.error("[vault-release] 推送状态处理失败"));
+    void this.poll().catch(() => console.error("[vault-release] 代码同步状态处理失败"));
   }
 
   private validate(ticket: PushTicket): void {
@@ -231,7 +231,7 @@ export class VaultReleasePush {
     this.polling = true;
     try {
       if (ticket.state === "running") {
-        this.write({ ...ticket, state: "done", result: "推送任务曾被中断，请先核对远端分支，系统未重复执行。" });
+        this.write({ ...ticket, state: "done", result: "代码同步曾被中断。请核对远端分支的当前版本。" });
       } else if (ticket.state === "pending") {
         const report = this.opts.latestReport();
         if (report?.vaultPushId !== ticket.id && this.now() < ticket.expiresAt) return;
@@ -245,7 +245,7 @@ export class VaultReleasePush {
           const secret = await store.decrypt(owner, { name: credential, revision: ticket.revision, delivery: { kind: "ssh" } }, "release");
           await (this.opts.push ?? pushRelease)(secret, { sha: ticket.sha, remote, branch, knownHosts, releasesDir: this.opts.releasesDir },
             () => this.validate(ticket));
-          result = "代码同步成功。";
+          result = "代码已同步到远端仓库。";
         } catch (error) {
           result = error instanceof ReleasePushFailure ? error.message : "同步未完成。请核对发布状态、凭据、SSH 主机公钥和远端分支。";
         }
@@ -255,7 +255,7 @@ export class VaultReleasePush {
       }
       const done = this.read();
       if (done?.id === ticket.id && done.state === "done" && !done.announced) {
-        await this.opts.notify(done.binding.owner, `${done.result}\n\n目标为远端代码仓库的 ${inlineCode(done.binding.branch)} 分支，版本 ${inlineCode(done.sha.slice(0, 7))}。`);
+        await this.opts.notify(done.binding.owner, `${done.result}\n\n版本 ${inlineCode(done.sha.slice(0, 7))}，目标分支 ${inlineCode(done.binding.branch)}。`);
         if (this.read()?.id === done.id) this.write({ ...done, announced: true });
       }
     } finally { this.polling = false; }

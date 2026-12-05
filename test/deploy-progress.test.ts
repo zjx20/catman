@@ -101,8 +101,8 @@ test("三个阶段各说各的话,推失败与推成功不能长得一样", () =
     formatDeployProgress(parseDeployProgress({ ...GOOD, ...over })!);
   assert.match(of({ stage: "switched" }), /已切到/);
   assert.match(of({ stage: "stable" }), /观察期通过/);
-  assert.match(of({ stage: "pushed" }), /已推送到远端/);
-  assert.match(of({ stage: "pushed", ok: false }), /没能推上远端/);
+  assert.match(of({ stage: "pushed" }), /已同步到远端代码仓库/);
+  assert.match(of({ stage: "pushed", ok: false }), /未能同步到远端代码仓库/);
 });
 
 test("播报记账:标记过的不再是待播,没标记的照旧待播", () => {

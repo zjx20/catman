@@ -55,13 +55,13 @@ test("发布使用保险箱关联 ID，未绑定的管理员仅发布本机", as
   const f = fixture();
   try {
     const unsupported = f.make({ supportsVault: () => false });
-    assert.throws(() => unsupported.plan(sha, owner, 30), /固化支持保险箱/);
+    assert.throws(() => unsupported.plan(sha, owner, 30), /部署脚本还不支持远端代码同步/);
     const ctl = f.make();
     assert.equal(ctl.setup(owner).enrollmentName, credential);
     assert.match(ctl.setup(owner).text, /group\/catman.git/);
     await f.enrol();
     assert.ok(ctl.setup(owner).ready);
-    assert.match(ctl.setup(owner).text, /发布推送已就绪/);
+    assert.match(ctl.setup(owner).text, /远端代码同步已就绪/);
     assert.equal(ctl.setup("other-admin").enrollmentName, undefined);
     assert.equal(ctl.plan(sha, "other-admin", 30).argument, "skip");
     const spawned: string[][] = [];
@@ -116,7 +116,7 @@ test("一次 /发布 授权跨重启保留，只接受对应的成功部署报�
     await f.make().poll();
     assert.deepEqual(f.pushed, [sha]);
     assert.equal(f.notices.length, 1);
-    assert.match(f.notices[0]!, /代码同步成功[\s\S]*远端代码仓库的 `main` 分支/);
+    assert.match(f.notices[0]!, /代码已同步到远端仓库[\s\S]*目标分支 `main`/);
   } finally { f.cleanup(); }
 });
 
@@ -156,7 +156,7 @@ test("进程中断不自动重推，绑定只接受明确的 SSH 仓库和分支
     writeFileSync(f.statePath, JSON.stringify({ ...ticket, state: "running" }));
     await f.make().poll();
     assert.deepEqual(f.pushed, []);
-    assert.match(f.notices[0]!, /请先核对远端分支/);
+    assert.match(f.notices[0]!, /请核对远端分支/);
   } finally { f.cleanup(); }
 });
 
@@ -182,7 +182,7 @@ test("实际固定 Git 命令可快进和重复确认同一 SHA，拒绝倒退�
     await pushRelease(secret, { ...target, sha: first }, validate);
     await pushRelease(secret, { ...target, sha: first }, validate);
     await pushRelease(secret, { ...target, sha: second }, validate);
-    await assert.rejects(pushRelease(secret, { ...target, sha: first }, validate), /快进推送被拒绝/);
+    await assert.rejects(pushRelease(secret, { ...target, sha: first }, validate), /请核对远端版本/);
     assert.equal(execFileSync("git", ["--git-dir", remote, "rev-parse", "refs/heads/main"], { encoding: "utf8" }).trim(), second);
   } finally { f.cleanup(); }
 });

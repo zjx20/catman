@@ -444,7 +444,7 @@ test("发布设置指令向绑定管理员提供专用录入链接，并在录�
     assert.match(guide, /org\/catman.git/);
     await vault.enroll({ token, name: credential, kind: "ssh", value: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture", purpose: "release" });
     await h.channel.receive(U1, "/保险箱发布设置");
-    assert.match(afterGreeting(h.channel.sent).at(-1)!.text, /发布推送已就绪/);
+    assert.match(afterGreeting(h.channel.sent).at(-1)!.text, /远端代码同步已就绪/);
     assert.equal(h.agent.calls.length, 0);
   } finally { f.cleanup(); }
 });
@@ -3048,7 +3048,7 @@ test("三个里程碑按发生顺序主动播给发起人", async () => {
   assert.equal(texts.length, 3);
   assert.match(texts[0]!, /已切到/);
   assert.match(texts[1]!, /观察期通过/);
-  assert.match(texts[2]!, /已推送到远端/);
+  assert.match(texts[2]!, /已同步到远端代码仓库/);
   assert.deepEqual(deploy.progressAnnounced, ["run1-switched", "run1-stable", "run1-pushed"]);
 
   await gw.flushDeployNews();
@@ -3061,7 +3061,7 @@ test("推远端失败的里程碑照样播 —— 「本地上线了但远端没
   const { channel, gw } = build(() => 1_000_000, { deploy, settings: { adminUserKeys: [U1] } });
 
   await gw.flushDeployNews();
-  assert.match(channel.sent.at(-1)!.text, /没能推上远端/);
+  assert.match(channel.sent.at(-1)!.text, /未能同步到远端代码仓库/);
 });
 
 test("部署结果只发给发起人 —— 别人收到一句「升级完成」只会莫名其妙", async () => {

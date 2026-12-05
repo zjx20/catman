@@ -127,8 +127,8 @@ export function formatDeployProgress(p: DeployProgress): string {
       : p.stage === "stable"
         ? `✅ 观察期通过,${shortSha(p.sha)} 已转为稳定版(从现在起它才是回滚回得去的那个)。`
         : p.ok
-          ? `📤 ${shortSha(p.sha)} 已推送到远端。`
-          : `⚠️ ${shortSha(p.sha)} 没能推上远端 —— 版本照常在跑,但远端还没有这个提交。`;
+          ? `📤 版本 ${shortSha(p.sha)} 已同步到远端代码仓库。`
+          : `⚠️ 版本 ${shortSha(p.sha)} 未能同步到远端代码仓库。线上版本照常运行。`;
   return p.detail ? `${head}\n\n${p.detail.includes("\n") ? codeBlock(p.detail) : p.detail}` : head;
 }
 

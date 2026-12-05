@@ -106,7 +106,7 @@ export interface CommandDef {
 }
 
 export const COMMAND_TABLE: readonly CommandDef[] = [
-  { name: "setupReleaseVault", canonical: "/设置发布密钥", aliases: ["/保险箱发布设置", "/vault-release-setup"], desc: "查看发布推送绑定并领取专用凭据录入链接", immediate: false, adminOnly: true },
+  { name: "setupReleaseVault", canonical: "/设置发布密钥", aliases: ["/保险箱发布设置", "/vault-release-setup"], desc: "查看远端代码仓库同步设置，获取发布密钥的录入网址", immediate: false, adminOnly: true },
   { name: "openVault", canonical: "/保险箱录入", aliases: ["/vault-enroll"], desc: "获取录入个人保险箱凭据的短期链接", immediate: false },
   { name: "approveVault", canonical: "/保险箱授权", aliases: ["/vault-approve"], desc: "批准一次凭据使用申请", immediate: false, takesArg: true, argHint: "申请ID" },
   { name: "denyVault", canonical: "/保险箱拒绝", aliases: ["/vault-deny"], desc: "拒绝凭据使用申请", immediate: false, takesArg: true, argHint: "申请ID" },
