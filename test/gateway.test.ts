@@ -402,7 +402,7 @@ test("保险箱经渠道中立的网关为本人签发录入链接，审批后�
   const h = build(Date.now, { execution: { contexts: f.contexts, runtimes: f.runtimes, vault } });
   try {
     await h.channel.receive(U1, "/保险箱录入");
-    const link = afterGreeting(h.channel.sent).at(-1)!.text.match(/https:\/\/vault\.example\.invalid\/vault\/enroll#([\w-]{32})/)?.[1];
+    const link = afterGreeting(h.channel.sent).at(-1)!.text.match(/\n\n```text\nhttps:\/\/vault\.example\.invalid\/vault\/enroll#([\w-]{32})\n```/)?.[1];
     assert.ok(link);
     await vault.enroll({ token: link, name: "deploy", kind: "env", envName: "DEPLOY_TOKEN", value: "synthetic" });
     assert.equal(h.agent.calls.length, 0);
@@ -437,9 +437,9 @@ test("发布设置指令向绑定管理员提供专用录入链接，并在录�
   const h = build(Date.now, { settings: { adminUserKeys: [U1] }, releasePush,
     execution: { contexts: f.contexts, runtimes: f.runtimes, vault } });
   try {
-    await h.channel.receive(U1, "/保险箱发布设置");
+    await h.channel.receive(U1, "/设置发布密钥");
     const guide = afterGreeting(h.channel.sent).at(-1)!.text;
-    const token = guide.match(/#([\w-]{32})\/release-key/)?.[1];
+    const token = guide.match(/\n\n```text\nhttps:\/\/vault\.example\.invalid\/vault\/enroll#([\w-]{32})\/release-key\n```/)?.[1];
     assert.ok(token);
     assert.match(guide, /org\/catman.git/);
     await vault.enroll({ token, name: credential, kind: "ssh", value: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture", purpose: "release" });

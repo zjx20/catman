@@ -5,6 +5,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { readJsonFile, writeJsonFileAtomic } from "../file-store.js";
 import type { DeployReport } from "../deploy-report.js";
+import { canonicalOf } from "../commands.js";
 import { inlineCode } from "../markdown.js";
 import { credentialName, type VaultStore, type VaultSecret } from "./vault-store.js";
 import { runWithVaultCredentials } from "./vault-cli.js";
@@ -159,7 +160,7 @@ export class VaultReleasePush {
     const status = this.setup(userKey);
     return status.ready
       ? status.text
-      : `${status.text}\n\n管理员可用 ${inlineCode("/保险箱发布设置")} 查看引导。`;
+      : `${status.text}\n\n管理员可用 ${inlineCode(canonicalOf("setupReleaseVault"))} 查看引导。`;
   }
 
   cancel(id?: string): void {

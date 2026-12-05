@@ -18,6 +18,8 @@ test("规范形式与别名都能识别", () => {
   assert.equal(parseCommand("/new")?.cmd.name, "newSession");
   assert.equal(parseCommand("/cancel")?.cmd.name, "cancel");
   assert.equal(parseCommand("/继续")?.cmd.name, "continue");
+  assert.equal(canonicalOf("setupReleaseVault"), "/设置发布密钥");
+  assert.equal(parseCommand("/保险箱发布设置")?.cmd.name, "setupReleaseVault");
 });
 
 test("带参指令:/切换会话 的三种形态", () => {

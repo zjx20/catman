@@ -1288,7 +1288,7 @@ export class Gateway {
         if (setup.enrollmentName && vault) {
           try {
             const url = vault.entryLink(userKey, setup.enrollmentName);
-            text += `\n\n[录入发布专用 SSH 私钥](${url})。链接 5 分钟内可提交一次。`;
+            text += `\n\n请复制以下网址，在浏览器中录入发布专用 SSH 私钥。链接 5 分钟内可提交一次。\n\n${codeBlock(url)}`;
           } catch (error) {
             text += `\n\n${error instanceof VaultError ? error.message : "暂时无法生成专用录入链接。"}`;
           }
@@ -1307,7 +1307,7 @@ export class Gateway {
         try {
           if (cmd.name === "openVault") {
             const url = vault.entryLink(userKey);
-            await this.trySend(userKey, `[打开保险箱录入页](${url})。链接 5 分钟内有效，可提交一次，请仅由本人使用。`, "保险箱");
+            await this.trySend(userKey, `请复制以下网址，在浏览器中打开录入页。链接 5 分钟内有效，可提交一次，请仅由本人使用。\n\n${codeBlock(url)}`, "保险箱");
             return true;
           }
           const decision = vault.decide(userKey, arg.trim(), cmd.name === "approveVault");
