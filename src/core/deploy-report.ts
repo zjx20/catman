@@ -139,7 +139,13 @@ export function formatDeployReport(r: DeployReport): string {
           `你要的那个改动**没有**上线,现在跑的还是旧版本。`
         : `⛔ 这次部署在切换前就中止了(${shortSha(r.sha)}),线上版本一直没动过。`;
   const lines = [head];
-  if (r.detail) lines.push(r.detail.includes("\n") ? codeBlock(r.detail) : r.detail);
+  // The pinned deployer can keep emitting its original wording across release upgrades.
+  const detail = r.outcome === "deployed" && r.vaultPushId
+    ? r.detail
+      .replace(/^已上线并通过 (\d+)s 观察期。/, "已通过 $1 秒观察期。")
+      .replace(/\s*已交由控制面处理保险箱推送。/, "接下来会把这个版本同步到远端代码仓库，结果另行通知。")
+    : r.detail;
+  if (detail) lines.push(detail.includes("\n") ? codeBlock(detail) : detail);
   if (r.interruptedBackgroundTurns) {
     // 后台回合是用户主动切走、说过"你接着跑"的。它们被切换杀掉了,
     // 不说的话那几段就是无声无息地消失 —— 那是最糟的失败模式。

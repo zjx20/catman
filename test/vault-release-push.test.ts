@@ -116,6 +116,7 @@ test("一次 /发布 授权跨重启保留，只接受对应的成功部署报�
     await f.make().poll();
     assert.deepEqual(f.pushed, [sha]);
     assert.equal(f.notices.length, 1);
+    assert.match(f.notices[0]!, /代码同步成功[\s\S]*远端代码仓库的 `main` 分支/);
   } finally { f.cleanup(); }
 });
 
@@ -136,7 +137,7 @@ test("回滚、已切换的稳定版、轮换凭据或主机公钥会阻止推�
       if (fault === "expired") f.advance(4_000_000);
       await ctl.poll();
       assert.deepEqual(f.pushed, [], fault);
-      assert.match(f.notices[0]!, /推送未完成/, fault);
+      assert.match(f.notices[0]!, /同步未完成/, fault);
     } finally { f.cleanup(); }
   }
 });

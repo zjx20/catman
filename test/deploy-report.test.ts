@@ -108,6 +108,14 @@ test("被中断的后台回合必须点名 —— 静默吞掉是最糟的失败
   assert.match(text, /2 段后台对话被中断/);
 });
 
+test("发布报告把固定部署器的说法转换为远端代码同步提示", () => {
+  const detail = "已上线并通过 60s 观察期。 已交由控制面处理保险箱推送。";
+  const text = formatDeployReport({ ...GOOD, outcome: "deployed", detail, vaultPushId: `vp_${"a".repeat(32)}` });
+  assert.match(text, /已通过 60 秒观察期。接下来会把这个版本同步到远端代码仓库，结果另行通知。/);
+  assert.doesNotMatch(text, /控制面|保险箱推送/);
+  assert.match(formatDeployReport({ ...GOOD, outcome: "deployed", detail: "已上线并通过 60s 观察期。 本次仅发布到本机。" }), /仅发布到本机/);
+});
+
 test("已播报标记落盘 —— 不落盘的话 crash-loop 会把同一条结果反复播", () => {
   const dir = mkdtempSync(join(tmpdir(), "catman-report-"));
   try {

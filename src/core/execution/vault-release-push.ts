@@ -178,7 +178,7 @@ export class VaultReleasePush {
     this.cancel();
     const bound = this.opts.binding;
     if (!bound || bound.owner !== userKey || !this.opts.isAdmin(userKey) || !this.opts.store) {
-      return { argument: "skip", description: "本次仅发布到本机。保险箱推送需由配置绑定的管理员发起。" };
+      return { argument: "skip", description: "本次仅发布到本机。同步到远端代码仓库需要由绑定的管理员发起。" };
     }
     let credential;
     try { credential = this.opts.store.metadata(userKey, bound.credential, "release"); }
@@ -245,9 +245,9 @@ export class VaultReleasePush {
           const secret = await store.decrypt(owner, { name: credential, revision: ticket.revision, delivery: { kind: "ssh" } }, "release");
           await (this.opts.push ?? pushRelease)(secret, { sha: ticket.sha, remote, branch, knownHosts, releasesDir: this.opts.releasesDir },
             () => this.validate(ticket));
-          result = "已快进推送，远端分支指向这个提交。";
+          result = "代码同步成功。";
         } catch (error) {
-          result = error instanceof ReleasePushFailure ? error.message : "推送未完成。请核对发布状态、凭据、SSH 主机公钥和远端分支。";
+          result = error instanceof ReleasePushFailure ? error.message : "同步未完成。请核对发布状态、凭据、SSH 主机公钥和远端分支。";
         }
         const active = this.read();
         if (active?.id !== ticket.id || active.state === "done") return;
@@ -255,7 +255,7 @@ export class VaultReleasePush {
       }
       const done = this.read();
       if (done?.id === ticket.id && done.state === "done" && !done.announced) {
-        await this.opts.notify(done.binding.owner, `保险箱推送 ${inlineCode(done.sha.slice(0, 7))} 至 ${inlineCode(done.binding.branch)}。\n\n${done.result}`);
+        await this.opts.notify(done.binding.owner, `${done.result}\n\n目标为远端代码仓库的 ${inlineCode(done.binding.branch)} 分支，版本 ${inlineCode(done.sha.slice(0, 7))}。`);
         if (this.read()?.id === done.id) this.write({ ...done, announced: true });
       }
     } finally { this.polling = false; }
