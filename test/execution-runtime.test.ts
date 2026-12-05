@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
-import { RuntimeManager } from "../src/core/execution/runtime.js";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { DockerFailure, RuntimeManager, dockerCommand } from "../src/core/execution/runtime.js";
 import { ContextStore } from "../src/core/execution/contexts.js";
 import { generatedSkillsDir, sharedSkillsDir, writeSkills } from "../src/core/skills.js";
 import { join } from "node:path";
@@ -317,5 +318,150 @@ test("分层整目录只读挂载 skill：零文件复制、非管理员物理�
     }
   } finally {
     f.cleanup();
+  }
+});
+
+function makeFixtureRelease(dataDir: string, name: string): string {
+  const dir = join(dataDir, "releases", name);
+  const native = join(dir, `node_modules/@anthropic-ai/claude-agent-sdk-linux-${process.arch}`);
+  mkdirSync(native, { recursive: true });
+  mkdirSync(join(dir, "dist/src/core/execution"), { recursive: true });
+  writeFileSync(join(native, "claude"), "fixture");
+  writeFileSync(join(dir, "dist/src/core/execution/worker.js"), "fixture");
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  return dir;
+}
+
+test("旧容器绑定的 release 目录被清理后，ensure 与 tick 自动回收并按当前版本重建", async () => {
+  const f = executionFixture();
+  try {
+    const oldRelease = process.env.CATMAN_RELEASE_LINK!;
+    const c = f.contexts.chat("alice");
+    const first = await f.runtimes.ensure(c);
+    assert.equal(first.releaseDir, oldRelease);
+
+    const nextRelease = makeFixtureRelease(f.config.dataDir, "next-release");
+    process.env.CATMAN_RELEASE_LINK = nextRelease;
+    rmSync(oldRelease, { recursive: true, force: true });
+
+    const rebuilt = await f.runtimes.ensure(c);
+    assert.notEqual(rebuilt.container, first.container);
+    assert.equal(rebuilt.releaseDir, nextRelease);
+    assert.equal(f.containers.has(first.container), false);
+    assert.equal(f.containers.has(rebuilt.container), true);
+
+    // 巡检同样能回收 release 目录已消失的损坏容器
+    const thirdRelease = makeFixtureRelease(f.config.dataDir, "third-release");
+    process.env.CATMAN_RELEASE_LINK = thirdRelease;
+    rmSync(nextRelease, { recursive: true, force: true });
+    await f.runtimes.tick();
+    assert.equal(f.runtimes.all().length, 0);
+    assert.equal(f.containers.has(rebuilt.container), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("控制面升级到新 release 后，空闲旧容器平滑重建；挂着后台任务或保留锁的旧容器不被打断", async () => {
+  const f = executionFixture();
+  try {
+    const c = f.contexts.chat("alice");
+    const first = await f.runtimes.ensure(c);
+    const nextRelease = makeFixtureRelease(f.config.dataDir, "upgraded");
+    process.env.CATMAN_RELEASE_LINK = nextRelease;
+
+    // 1. 挂着保留锁（如已授权 catman-ops）时，ensure 与 tick 均不打断旧容器
+    let retained = true;
+    const releaseRetainer = f.runtimes.retainWhile(() => retained);
+    f.emptySnapshot();
+    const kept = await f.runtimes.ensure(c);
+    assert.equal(kept.container, first.container);
+    await f.runtimes.tick();
+    assert.equal(f.runtimes.all()[0]?.container, first.container);
+
+    // 2. 解除保留锁且容器空闲后，ensure 静默升级到新 release
+    retained = false;
+    releaseRetainer();
+    const upgraded = await f.runtimes.ensure(c);
+    assert.notEqual(upgraded.container, first.container);
+    assert.equal(upgraded.releaseDir, nextRelease);
+    assert.equal(f.notices.length, 0, "空闲平滑升级不应打扰用户");
+
+    // 3. tick 也会静默回收空闲且版本落后的旧容器（不必等满 30 秒）
+    const newerRelease = makeFixtureRelease(f.config.dataDir, "upgraded-2");
+    process.env.CATMAN_RELEASE_LINK = newerRelease;
+    await f.runtimes.tick();
+    assert.equal(f.runtimes.all().length, 0);
+    assert.equal(f.notices.length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("存量无 releaseDir 记录的容器在 RPC 报 MODULE_NOT_FOUND 时自动回收并重建", async () => {
+  const f = executionFixture();
+  let brokenContainer = "";
+  const docker: typeof f.options.docker = async (args, env) => {
+    if (brokenContainer && args[0] === "exec" && args[1] === brokenContainer && args.includes("rpc")) {
+      throw new DockerFailure("Docker 操作失败：Error: Cannot find module '/runtime/release/dist/...' code: 'MODULE_NOT_FOUND'");
+    }
+    return f.options.docker(args, env);
+  };
+  const manager = new RuntimeManager(f.config, f.contexts, { ...f.options, docker });
+  try {
+    const c = f.contexts.chat("alice");
+    const first = await manager.ensure(c);
+    // 模拟升级前的存量 runtimes.json（不含 releaseDir 字段）
+    const runtimePath = join(f.config.dataDir, "execution/runtimes.json");
+    const saved = JSON.parse(readFileSync(runtimePath, "utf8")) as Array<Record<string, unknown>>;
+    delete saved[0]!.releaseDir;
+    writeFileSync(runtimePath, JSON.stringify(saved));
+
+    const restarted = new RuntimeManager(f.config, f.contexts, { ...f.options, docker });
+    try {
+      // 先完成认领进入 owned，再模拟 release 被删后 RPC 报 MODULE_NOT_FOUND
+      assert.equal((await restarted.ensure(c)).container, first.container);
+      brokenContainer = first.container;
+      const replacement = await restarted.ensure(c);
+      assert.notEqual(replacement.container, first.container);
+      assert.equal(replacement.releaseDir, process.env.CATMAN_RELEASE_LINK);
+
+      // 巡检遇到 MODULE_NOT_FOUND 时也应立即回收损坏容器
+      brokenContainer = replacement.container;
+      await restarted.tick();
+      assert.equal(restarted.all().length, 0);
+      assert.equal(f.containers.has(replacement.container), false);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    manager.close();
+    f.cleanup();
+  }
+});
+
+test("dockerCommand 执行 logs 时合并 stderr，其他命令保持只返回 stdout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "catman-docker-cmd-"));
+  try {
+    const fakeDocker = join(dir, "docker");
+    writeFileSync(
+      fakeDocker,
+      [
+        "#!/usr/bin/env bash",
+        'echo "stdout-line"',
+        'echo "stderr-line" >&2',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, PATH: `${dir}:${process.env.PATH ?? ""}` };
+    const logs = await dockerCommand(["logs", "--tail", "10", "catman"], env);
+    assert.match(logs, /stdout-line/);
+    assert.match(logs, /stderr-line/);
+
+    const inspected = await dockerCommand(["inspect", "-f", "{{.State.Running}}", "catman"], env);
+    assert.equal(inspected, "stdout-line");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

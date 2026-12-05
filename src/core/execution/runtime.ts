@@ -16,6 +16,8 @@ export interface RuntimeRecord {
   contextId: string; userKey: string; container: string; token: string; admin: boolean;
   /** 创建该容器时绑定的引擎标识；引擎切换后旧容器会在下次访问或巡检时重建。 */
   harness?: Config["harness"];
+  /** 创建该容器时只读挂载的 release 目录（realpath）；目录消失或控制面升级且空闲时用于触发重建。 */
+  releaseDir?: string;
   codexAccountApiBase?: string;
   createdAt: number; lastInteractionAt: number; extensionUntil: number; warnedDeadline?: number;
   tasks: TaskRecord[]; sdkTasks: Array<{ task_id: string; description: string; ambient?: boolean }>;
@@ -27,11 +29,20 @@ export interface RuntimeRecord {
 export interface RuntimeEvent { id: string; userKey: string; contextId: string; text: string; delivered: boolean; consumed?: boolean; at: number; wake?: "task" | "prepare" }
 export type DockerCommand = (args: string[], env?: NodeJS.ProcessEnv) => Promise<string>;
 export class DockerFailure extends Error { constructor(message: string, readonly missing = false) { super(message); } }
+function isRuntimeBrokenError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /\b(?:ERR_)?MODULE_NOT_FOUND\b|Cannot find module/i.test(text);
+}
 export async function dockerCommand(args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
     const p = spawn("docker", args, { env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = ""; const timer = setTimeout(() => { p.kill("SIGKILL"); reject(new Error("Docker 操作超时")); }, 15_000);
-    p.stdout.on("data", d => { out = (out + d).slice(-512 * 1024); }); p.stderr.on("data", d => { err = (err + d).slice(-16384); });
+    const mergeLogs = args[0] === "logs";
+    p.stdout.on("data", d => { out = (out + d).slice(-512 * 1024); });
+    p.stderr.on("data", d => {
+      err = (err + d).slice(-16384);
+      if (mergeLogs) out = (out + d).slice(-512 * 1024);
+    });
     p.once("error", e => { clearTimeout(timer); reject(e); });
     p.once("exit", code => { clearTimeout(timer); code === 0 ? resolve(out.trim()) : reject(new DockerFailure(`Docker 操作失败：${err || code}`, /No such (object|container)/i.test(err))); });
   });
@@ -85,6 +96,7 @@ export class RuntimeManager {
     this.events = readExecutionState<RuntimeEvent[]>(this.eventPath, []);
     if (!Array.isArray(this.records) || !Array.isArray(this.events)) throw new Error("执行环境状态损坏");
     for (const r of this.records) if (!contexts.get(r.contextId, r.userKey) || !/^catman-ctx-c_[a-f0-9]{24}-[a-f0-9]{16}$/.test(r.container) || !/^[a-f0-9]{64}$/.test(r.token)) throw new Error("执行环境归属或身份损坏");
+    for (const r of this.records) if (r.releaseDir !== undefined && (typeof r.releaseDir !== "string" || !isAbsolute(r.releaseDir))) throw new Error("执行环境版本目录损坏");
     for (const r of this.records) for (const ids of [r.cronTaskIds, r.inheritedTaskIds]) if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => typeof id !== "string" || !/^t_[a-f0-9-]{36}$/.test(id)))) throw new Error("后台任务归属记录损坏");
     this.docker = opts.docker ?? dockerCommand;
   }
@@ -124,6 +136,39 @@ export class RuntimeManager {
     const candidate = this.resolveReleaseCandidate();
     return existsSync(candidate) ? realpathSync(candidate) : candidate;
   }
+  private releasePresent(releaseDir: string | undefined): boolean {
+    return !releaseDir || existsSync(releaseDir);
+  }
+  private async verifyReusable(r: RuntimeRecord, currentRelease: string): Promise<"reuse" | { reason: string; silent?: boolean }> {
+    const wasOwned = this.owned.has(r.container);
+    try {
+      await this.adopt(r);
+    } catch (error) {
+      if (isRuntimeBrokenError(error)) return { reason: "容器内运行文件已失效，需重建执行环境" };
+      throw error;
+    }
+    const staleRelease = Boolean(r.releaseDir && currentRelease && r.releaseDir !== currentRelease);
+    const busy = r.tasks.some(t => t.endedAt === undefined) || r.sdkTasks.length > 0 || [...this.retainers].some(retain => retain(r));
+    if (staleRelease && !busy) {
+      try {
+        const snapshot = JSON.parse(await this.rpc(r, "/processes")) as { agents?: unknown[]; unmanaged?: unknown[] };
+        if (Array.isArray(snapshot.agents) && snapshot.agents.length === 0 && Array.isArray(snapshot.unmanaged) && snapshot.unmanaged.length === 0) {
+          return { reason: "控制面已升级到新版本", silent: true };
+        }
+      } catch (error) {
+        if (isRuntimeBrokenError(error)) return { reason: "容器内运行文件已失效，需重建执行环境" };
+      }
+      return "reuse";
+    }
+    if (wasOwned && (!r.releaseDir || staleRelease)) {
+      try {
+        await this.rpc(r, "/tasks");
+      } catch (error) {
+        if (isRuntimeBrokenError(error)) return { reason: "容器内运行文件已失效，需重建执行环境" };
+      }
+    }
+    return "reuse";
+  }
   private async provision(context: ExecutionContext, harnessOverride?: Config["harness"]): Promise<RuntimeRecord> {
     if (!this.config.hostDataDir) throw new Error("多租户执行要求配置 CATMAN_HOST_DATA_DIR；拒绝退回控制进程执行");
     const targetHarnessId = harnessOverride ?? this.opts.harnessFor?.(context.userKey) ?? this.config.harness;
@@ -137,14 +182,25 @@ export class RuntimeManager {
       await this.remove(context.id, "Codex 账号连接配置已改变");
       old = undefined;
     }
+    const currentRelease = this.tryResolveReleaseDir();
+    if (old && !this.releasePresent(old.releaseDir)) {
+      await this.remove(context.id, "原版本运行目录已被清理，需重建执行环境");
+      old = undefined;
+    }
     if (old) {
       // A daemon outage must not be confused with a missing container.
       let state: string;
       try { state = await this.docker(["inspect", "-f", "{{.State.Running}}", old.container]); }
       catch (error) { if (!(error instanceof DockerFailure && error.missing)) throw error; state = "missing"; }
-      if (state === "true") { await this.adopt(old); return structuredClone(old); }
-      if (state !== "missing") await this.docker(["rm", "-f", old.container]);
-      await this.forget(old, "执行容器已停止，原后台任务已中断");
+      if (state === "true") {
+        const reusable = await this.verifyReusable(old, currentRelease);
+        if (reusable === "reuse") return structuredClone(old);
+        await this.remove(context.id, reusable.reason, reusable.silent);
+        old = undefined;
+      } else {
+        if (state !== "missing") await this.docker(["rm", "-f", old.container]);
+        await this.forget(old, "执行容器已停止，原后台任务已中断");
+      }
     }
     if (this.records.length >= this.config.maxActiveRuntimes) throw new Error("活跃执行环境已达上限，请先回收空闲环境");
     const p = this.contexts.ensure(context);
@@ -158,7 +214,7 @@ export class RuntimeManager {
     if (!Array.isArray(history)) throw new Error("后台任务状态损坏");
     const inheritedTaskIds = history.filter(t => t && /^t_[a-f0-9-]{36}$/.test(t.id) && t.status !== "running" && Number.isFinite(t.endedAt)).map(t => t.id);
     const r: RuntimeRecord = { contextId: context.id, userKey: context.userKey, container: `catman-ctx-${context.id}-${generation}`,
-      token: randomBytes(32).toString("hex"), admin: this.opts.isAdmin(context.userKey), harness: harness.id,
+      token: randomBytes(32).toString("hex"), admin: this.opts.isAdmin(context.userKey), harness: harness.id, releaseDir: release,
       ...(codex?.codexAccountApiBase ? { codexAccountApiBase: codex.codexAccountApiBase } : {}),
       createdAt: this.now(), lastInteractionAt: this.now(), extensionUntil: 0, tasks: [], sdkTasks: [], inheritedTaskIds };
     let launchAttempted = false;
@@ -318,7 +374,7 @@ export class RuntimeManager {
     const targetHarnessId = r.harness ?? this.config.harness;
     const cmd = resolveHarness({ ...this.config, harness: targetHarnessId }).containerCommand({
       config: { ...this.config, harness: targetHarnessId },
-      releaseDir: this.tryResolveReleaseDir(),
+      releaseDir: r.releaseDir ?? this.tryResolveReleaseDir(),
       isAdmin: r.admin,
     });
     const before = ["exec", "-i", "-w", p.work];
@@ -501,6 +557,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
         try {
         if (!this.canMonitor(r)) continue;
         if (r.admin !== this.opts.isAdmin(r.userKey)) { await this.stop(r.contextId, "用户权限已改变"); continue; }
+        if (!this.releasePresent(r.releaseDir)) { await this.stop(r.contextId, "原版本运行目录已被清理，已回收损坏的执行环境"); continue; }
         const expectedHarness = this.opts.harnessFor?.(r.userKey) ?? this.config.harness;
         let snapshot: { tasks: TaskRecord[]; processes: string[]; agents?: string[]; unmanaged?: string[] };
         try {
@@ -510,8 +567,12 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
           if (!this.canMonitor(r)) continue;
           if (!Array.isArray(snapshot.tasks) || !Array.isArray(snapshot.processes)) throw new Error("运行时状态无效");
         }
-        catch {
+        catch (rpcError) {
           if (!this.canMonitor(r)) continue;
+          if (isRuntimeBrokenError(rpcError)) {
+            await this.stop(r.contextId, "容器内运行文件已失效，已回收损坏的执行环境");
+            continue;
+          }
           try {
             const state = await this.docker(["inspect", "-f", "{{.State.Running}}", r.container]);
             if (!this.canMonitor(r)) continue;
@@ -543,6 +604,10 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
         const noActiveWork = snapshot.agents?.length === 0 && snapshot.unmanaged?.length === 0 && !r.tasks.some(t => t.endedAt === undefined) && ![...this.retainers].some(retain => retain(r));
         if (noActiveWork && (r.harness ?? "claude") !== expectedHarness) {
           await this.stop(r.contextId, "执行引擎已切换", true); continue;
+        }
+        const expectedRelease = this.tryResolveReleaseDir();
+        if (noActiveWork && r.releaseDir && expectedRelease && r.releaseDir !== expectedRelease) {
+          await this.stop(r.contextId, "控制面已升级到新版本", true); continue;
         }
         if (noActiveWork && this.now() - r.lastInteractionAt >= 30_000) {
           await this.stop(r.contextId, "没有活动进程，释放空闲执行环境", true); continue;

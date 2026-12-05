@@ -478,6 +478,56 @@ container_restarts() { # container_restarts [容器名]
 # 链接本身完好无损,日志上只有一句轻描淡写的"GC 清理 release current"。
 # 结果是 current 与全部回滚目标同时变成空目录:保留集算得再对也白搭,因为删错的
 # 不是"没被保留的那些",而是"保留集本身指着的那些"。真机上发生过。
+# 枚举仍在运行或尚未清理的 worker 容器所挂载的 release sha。
+# 与 runtime.ts 的 collectArtifacts 一致：只看 label=catman.context=1，
+# 防止 release_gc 把活跃容器脚下的 /runtime/release 掏空。
+# 返回非零表示 Docker 不可读，调用方必须跳过本次 GC（宁可漏删，不可错删）。
+active_container_release_shas() {
+  local docker_bin="${CATMAN_DOCKER_BIN:-docker}"
+  if [ -z "${CATMAN_DOCKER_BIN:-}" ] && [ -z "${DOCKER_HOST:-}" ] && [ ! -S /var/run/docker.sock ]; then
+    return 0
+  fi
+  command -v "$docker_bin" >/dev/null 2>&1 || return 0
+  local ids_raw
+  ids_raw="$("$docker_bin" ps -aq --filter label=catman.context=1)" || return 1
+  local ids=() id
+  while IFS= read -r id; do
+    [ -n "$id" ] && ids+=("$id")
+  done <<< "$ids_raw"
+  [ "${#ids[@]}" -gt 0 ] || return 0
+  local mounts
+  mounts="$("$docker_bin" inspect --format '{{json .Mounts}}' "${ids[@]}")" || return 1
+  node -e '
+    const fs = require("fs"), path = require("path");
+    const hostData = (process.env.CATMAN_HOST_DATA_DIR || "").replace(/\/+$/, "");
+    const hostReleases = hostData ? path.join(hostData, "releases") : "";
+    const lines = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
+    if (lines.length !== Number(process.argv[1])) throw new Error("incomplete inspect output");
+    const seen = new Set();
+    for (const line of lines) {
+      const entries = JSON.parse(line);
+      if (!Array.isArray(entries)) throw new Error("invalid mounts");
+      for (const m of entries) {
+        if (!m || typeof m.Source !== "string") continue;
+        if (hostReleases) {
+          const rel = path.relative(hostReleases, m.Source);
+          if (rel && rel !== ".." && !rel.startsWith("../") && !path.isAbsolute(rel)) {
+            const first = rel.split("/")[0];
+            if (/^[0-9a-f]{40}$/.test(first)) seen.add(first);
+          }
+        }
+        const byPath = /\/releases\/([0-9a-f]{40})(?:\/|$)/.exec(m.Source);
+        if (byPath) seen.add(byPath[1]);
+        if (typeof m.Destination === "string" && (m.Destination.startsWith("/runtime/release") || m.Destination.startsWith("/runtime/skills/release"))) {
+          const byDst = /\/([0-9a-f]{40})(?:\/|$)/.exec(m.Source);
+          if (byDst) seen.add(byDst[1]);
+        }
+      }
+    }
+    for (const sha of seen) console.log(sha);
+  ' "${#ids[@]}" <<< "$mounts"
+}
+
 release_gc() {
   local keep_file
   keep_file="$(mktemp)"
@@ -487,6 +537,13 @@ release_gc() {
     p="$(pointer_sha "$name")"
     [ -n "$p" ] && echo "$p" >> "$keep_file"
   done
+  local active_shas
+  if ! active_shas="$(active_container_release_shas)"; then
+    log "GC 跳过:无法读取活跃 worker 容器的挂载信息,宁可漏删不可错删"
+    rm -f "$keep_file"
+    return 0
+  fi
+  [ -n "$active_shas" ] && printf '%s\n' "$active_shas" >> "$keep_file"
   sort -u "$keep_file" -o "$keep_file"
 
   local dir sha

@@ -2008,6 +2008,14 @@ export class Gateway {
     turn: MintedTurn,
     continuation?: { events: RuntimeEvent[]; begin: () => boolean },
   ): Promise<boolean> {
+    // 在首个 await（发回执 / 会话切换说明）前同步绑定 contextId 并重置续接预算：
+    // 否则在等待回执发出的窗口内，后台续接定时器看不到这个已签发的前台回合，
+    // 会并发拉起同一上下文的续接回合，撞上 maxTurns 差异把对方会话关掉。
+    const context = this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
+    if (context) turn.ctx.contextId = context.id;
+    if (context && !continuation) this.continuations?.reset(context.id);
+    const pre = { cwd: context ? this.execution!.contexts.paths(context).work : cwd };
+
     // 本回合发出的所有回执(首条 + 每次追加输入各一条),收尾时一起撤回。
     const ackIds: string[] = [];
     // 追加输入的回执是异步发的(feed 必须同步返回),收尾前要等它们落地才拿得到 id。
@@ -2029,10 +2037,6 @@ export class Gateway {
     // 回合一开始就拿得到的 sessionId。**存在的全部理由是抛错那条路** ——
     // 成功时用 reply.sessionId 就够了,而抛错时 reply 根本不存在。
     let observedSessionId: string | undefined;
-    const context = this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
-    if (context) turn.ctx.contextId = context.id;
-    if (context && !continuation) this.continuations?.reset(context.id);
-    const pre = { cwd: context ? this.execution!.contexts.paths(context).work : cwd };
 
     // 进度消息串行链:保证按事件产生顺序逐条发送,最终回复排在链尾之后。
     // 节流从**回合开始**起算,而不是从第一个事件 —— 用户等待的是前者。

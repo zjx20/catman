@@ -396,6 +396,46 @@ test("GC:清单与指针都不认的才删", () => {
   });
 });
 
+test("GC:活跃 worker 容器挂载着的 release 即使不在清单和指针里也绝不能删", () => {
+  withDir((dir) => {
+    const [a, active, unused] = [SHA("a"), SHA("b"), SHA("c")];
+    makeRelease(dir, a);
+    makeRelease(dir, active);
+    makeRelease(dir, unused);
+    const mockDocker = join(dir, "mock-docker.sh");
+    writeFileSync(
+      mockDocker,
+      [
+        "#!/usr/bin/env bash",
+        'case "$1" in',
+        '  ps) echo "container-1" ;;',
+        `  inspect) printf '[{"Source":"/host/catman/releases/%s/dist","Destination":"/runtime/release/dist"}]\\n' "${active}" ;;`,
+        "  *) exit 1 ;;",
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    inLib(dir, `export CATMAN_DOCKER_BIN="${mockDocker}"; history_push ${a}; pointer_set current ${a}; release_gc`);
+    assert.ok(existsSync(join(dir, a)), "清单里的要留");
+    assert.ok(existsSync(join(dir, active)), "活跃 worker 正在挂载的 release 必须保留，否则容器内运行文件会被掏空");
+    assert.ok(!existsSync(join(dir, unused)), "无人使用的旧 release 仍应正常清理");
+  });
+});
+
+test("GC:Docker 不可读时跳过清理 —— 宁可漏删,不可错删", () => {
+  withDir((dir) => {
+    const [a, candidate] = [SHA("a"), SHA("c")];
+    makeRelease(dir, a);
+    makeRelease(dir, candidate);
+    const brokenDocker = join(dir, "broken-docker.sh");
+    writeFileSync(brokenDocker, "#!/usr/bin/env bash\necho 'daemon unreachable' >&2\nexit 1\n", { mode: 0o755 });
+    inLib(dir, `export CATMAN_DOCKER_BIN="${brokenDocker}"; history_push ${a}; pointer_set current ${a}; release_gc`);
+    assert.ok(existsSync(join(dir, a)), "当前版本必须保留");
+    assert.ok(existsSync(join(dir, candidate)), "无法确认活跃容器挂载时必须跳过 GC，宁可漏删不可错删");
+  });
+});
+
 test("GC:名字不像 release 的一概不碰 —— 宁可漏删,不可错删", () => {
   // 第二道闸。制备中途留下的 `<sha>.tmp`、人手工放进来的东西,都不该被 GC 处置:
   // 漏删只是占点磁盘(人看得见),错删的却是出事时唯一能回退的东西。

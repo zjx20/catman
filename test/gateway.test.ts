@@ -583,6 +583,36 @@ test("已进入聚合窗口的用户输入优先消费后台结果，不再另�
   } finally { await h.gw.stop(); f.cleanup(); }
 });
 
+test("用户回合发送回执等待期间，自动续接不会并发拉起同一上下文", async () => {
+  const { f, h } = continuationGateway();
+  try {
+    await h.channel.receive(U1, "原任务"); const context = f.contexts.all(U1)[0]!;
+    f.runtimes.notifyUser(U1, context.id, "done", false, "task");
+    let ackEntered!: () => void;
+    let releaseAck!: () => void;
+    const ackGate = new Promise<void>(r => { releaseAck = r; });
+    const ackStarted = new Promise<void>(r => { ackEntered = r; });
+    const origSend = h.channel.send.bind(h.channel);
+    h.channel.send = async (userKey, text, kind = "body") => {
+      if (kind === "ack") {
+        ackEntered();
+        await ackGate;
+      }
+      return origSend(userKey, text, kind);
+    };
+    const input = h.channel.receive(U1, "我来接着查");
+    await ackStarted;
+    // 回执尚未发完时，queues 已清空但 turn.ctx.contextId 必须已同步就位，拦住并发续接
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 1, "等待回执期间绝不能并发启动后台续接");
+    releaseAck();
+    await input;
+    assert.equal(h.agent.calls.length, 2);
+    assert.equal(h.agent.peakInFlight, 1);
+    assert.equal(h.agent.calls[1]!.backgroundEventIds, undefined);
+  } finally { await h.gw.stop(); f.cleanup(); }
+});
+
 test("完整回合:准入 → decide → 回执 → agent → record → send", async () => {
   const t = 1_000_000;
   const { channel, agent } = build(() => t);
