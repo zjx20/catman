@@ -1,0 +1,140 @@
+import { randomUUID } from "node:crypto";
+import { constants, closeSync, fstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { Decrypter, Encrypter, generateIdentity, identityToRecipient } from "age-encryption";
+import { tenantId } from "./contexts.js";
+
+export type VaultDelivery = { kind: "ssh" } | { kind: "env"; envName: string };
+export interface VaultMetadata { name: string; revision: string; delivery: VaultDelivery }
+interface StoredCredential extends VaultMetadata { ciphertext: string }
+export interface VaultSecret extends VaultMetadata { value: string }
+
+export class VaultError extends Error {
+  constructor(message: string, readonly status = 400) { super(message); }
+}
+
+export function credentialName(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value)) {
+    throw new VaultError("凭据名须为 1–64 位字母、数字、连字符或下划线，并以字母或数字开头");
+  }
+  return value;
+}
+
+export function vaultDelivery(kind: unknown, envName: unknown): VaultDelivery {
+  if (kind === "ssh" && envName === undefined) return { kind };
+  if (kind === "env" && typeof envName === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/.test(envName)
+    && !/^(?:CATMAN_|SSH_AUTH_SOCK$|SSH_AGENT_PID$)/i.test(envName)) {
+    return { kind, envName };
+  }
+  throw new VaultError("交付方式须为 ssh，或 env 并提供有效的环境变量名");
+}
+
+function readPrivate(path: string, maxBytes: number): string | undefined {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes || (stat.mode & 0o077)) throw new VaultError("保险箱存储权限或文件大小异常", 503);
+    const buffer = Buffer.alloc(stat.size + 1);
+    let count = 0;
+    while (count < buffer.length) {
+      const read = readSync(fd, buffer, count, buffer.length - count, null);
+      if (!read) break;
+      count += read;
+    }
+    if (count !== stat.size) throw new VaultError("保险箱文件在读取时发生变化", 503);
+    return buffer.toString("utf8", 0, count);
+  } finally { closeSync(fd); }
+}
+
+function writePrivate(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, content, { flag: "wx", mode: 0o600, flush: true });
+    renameSync(temporary, path);
+  } finally { rmSync(temporary, { force: true }); }
+}
+
+
+export class VaultStore {
+  private readonly saving = new Set<string>();
+  constructor(private readonly dataDir: string, private readonly keyDir: string) {}
+
+  private location(userKey: string, name: string): string {
+    return join(this.dataDir, tenantId(userKey), `${credentialName(name)}.json`);
+  }
+
+  private read(userKey: string, name: string): StoredCredential | undefined {
+    const encoded = readPrivate(this.location(userKey, name), 272 * 1024);
+    if (encoded === undefined) return undefined;
+    try {
+      const value = JSON.parse(encoded) as StoredCredential;
+      if (value.name !== name || typeof value.ciphertext !== "string" || !value.ciphertext
+        || typeof value.revision !== "string" || !/^[a-f0-9-]{36}$/.test(value.revision)) throw new Error();
+      return { ...value, delivery: vaultDelivery(value.delivery.kind, value.delivery.kind === "env" ? value.delivery.envName : undefined) };
+    } catch {
+      throw new VaultError("凭据库记录无法读取", 503);
+    }
+  }
+
+  metadata(userKey: string, name: string): VaultMetadata | undefined {
+    const record = this.read(userKey, name);
+    if (record) return { name, revision: record.revision, delivery: record.delivery };
+  }
+
+  async save(userKey: string, name: string, delivery: VaultDelivery, value: unknown, replace: boolean): Promise<void> {
+    if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 32 * 1024 || value.includes("\0")) {
+      throw new VaultError("凭据须为非空文本且不超过 32 KiB");
+    }
+    if (delivery.kind === "ssh") {
+      if (!/^-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----\r?\n/.test(value)) throw new VaultError("请上传受 ssh-add 支持的 SSH 私钥");
+      value = value.replace(/\r\n/g, "\n").replace(/\n*$/, "\n");
+    }
+    if (this.saving.has(userKey)) throw new VaultError("此账户正在保存凭据，请稍后重试", 409);
+    this.saving.add(userKey);
+    try {
+      const current = this.read(userKey, name);
+      if (current && !replace) throw new VaultError("该凭据名已存在，须明确选择替换", 409);
+      const path = join(this.keyDir, `${tenantId(userKey)}.age-key`);
+      let identity = readPrivate(path, 1024);
+      if (!identity) {
+        // A missing identity for an existing vault is an explicit recovery/reinitialization case.
+        if (existsVault(this.dataDir, userKey)) throw new VaultError("保险箱私钥缺失，须重新初始化后录入", 503);
+        identity = await generateIdentity();
+        writePrivate(path, identity);
+      }
+      const metadata: VaultMetadata = { name, revision: randomUUID(), delivery };
+      const encrypter = new Encrypter();
+      encrypter.addRecipient(await identityToRecipient(identity.trim()));
+      const ciphertext = await encrypter.encrypt(JSON.stringify({ ...metadata, value }));
+      writePrivate(this.location(userKey, name), JSON.stringify({ ...metadata, ciphertext: Buffer.from(ciphertext).toString("base64") }));
+    } finally { this.saving.delete(userKey); }
+  }
+
+  async decrypt(userKey: string, record: VaultMetadata): Promise<VaultSecret> {
+    const stored = this.read(userKey, record.name);
+    if (!stored || stored.revision !== record.revision) throw new VaultError("凭据已变更，请重新申请", 409);
+    const identity = readPrivate(join(this.keyDir, `${tenantId(userKey)}.age-key`), 1024);
+    if (!identity) throw new VaultError("保险箱私钥缺失，须重新初始化后录入", 503);
+    try {
+      const decrypter = new Decrypter();
+      decrypter.addIdentity(identity.trim());
+      const clear = await decrypter.decrypt(Buffer.from(stored.ciphertext, "base64"), "text");
+      const secret = JSON.parse(clear) as VaultSecret;
+      if (secret.name !== record.name || secret.revision !== record.revision || typeof secret.value !== "string"
+        || JSON.stringify(secret.delivery) !== JSON.stringify(stored.delivery)) throw new Error();
+      return secret;
+    } catch { throw new VaultError("凭据无法解密", 503); }
+  }
+}
+
+
+function existsVault(root: string, userKey: string): boolean {
+  try { return readdirSync(join(root, tenantId(userKey))).some(name => name.endsWith(".json")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}

@@ -1,5 +1,8 @@
 import { ContextStore, requireExecutionLayout } from "./core/execution/contexts.js";
 import { RuntimeManager } from "./core/execution/runtime.js";
+import { VaultService } from "./core/execution/vault.js";
+import { VaultStore } from "./core/execution/vault-store.js";
+import { createVaultWeb, startVaultWeb, vaultWebConfig } from "./dashboard/vault-web.js";
 import { OpsManager } from "./core/execution/ops.js";
 import { CapabilityBroker } from "./core/execution/broker.js";
 import { resolveHarness } from "./core/execution/harness.js";
@@ -136,7 +139,15 @@ async function main(): Promise<void> {
     isAdmin: userKey => settings.isAdmin(userKey),
     notify: (userKey, contextId, text) => runtimes.notifyUser(userKey, contextId, text),
   });
-  const execution = { contexts, runtimes, broker, ops, modelCatalog };
+  const vaultConfig = config.persona === "primary" ? vaultWebConfig(config.dataDir, process.env) : undefined;
+  const vault = vaultConfig && new VaultService({
+    store: new VaultStore(vaultConfig.dataDir, vaultConfig.keyDir),
+    origin: vaultConfig.origin,
+    notify: (scope, text) => runtimes.notifyUser(scope.userKey, scope.contextId, text),
+    notifyEnrollment: async (userKey, text) => { await gatewayRef?.push(userKey, text, "announce"); },
+  });
+  const vaultWeb = vault && createVaultWeb(vault);
+  const execution = { contexts, runtimes, broker, ops, modelCatalog, vault };
   const agent = new Agent(config, execution);
   const sessions = new SessionManager({
     store: new FileStore(config.statePath),
@@ -332,7 +343,7 @@ async function main(): Promise<void> {
     ...(bridgeClient ? { accounts: new IpcAccountsProxy(bridgeClient) } : {}),
     chat,
     contexts,
-    executionApi: new ExecutionApi({ config, contexts, runtimes, broker, turns, ops, isAdmin: userKey => settings.isAdmin(userKey) }),
+    executionApi: new ExecutionApi({ config, contexts, runtimes, broker, turns, ops, vault, isAdmin: userKey => settings.isAdmin(userKey) }),
     selfApi: { turns, prefs, users, sessions, settings, configDir, contexts, modelCatalog },
     notifyApi: {
       tokens: notifyTokens,
@@ -402,6 +413,9 @@ async function main(): Promise<void> {
     modelCatalog.close();
     runtimes.close();
     ops.close();
+    vault?.close();
+    vaultWeb?.closeAllConnections();
+    vaultWeb?.close();
     agent.close();
     await broker.close();
     await gateway.stop();
@@ -415,6 +429,7 @@ async function main(): Promise<void> {
   // dashboard 先起:渠道连接可能要好几秒,这期间 /health 就该答得出
   // (bootOk=false),否则 deployer 的健康门只能干等到超时,分不清"还在起"
   // 与"起不来"。
+  if (vaultWeb && vaultConfig) await startVaultWeb(vaultWeb, vaultConfig.port);
   dashboard.start();
   await gateway.start();
   // 调度器**排在渠道之后**起:它起来就会去收上一轮遗留的执行,而收完是要发通知的 ——
@@ -423,6 +438,7 @@ async function main(): Promise<void> {
   cron?.scheduler.start();
   runtimes.start();
   ops.start();
+  vault?.start();
 
   bootOk = true;
   console.info(`catman 已启动,渠道=${channel.name},${versionLine(version)}`);

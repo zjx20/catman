@@ -1,0 +1,172 @@
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative } from "node:path";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { VaultError } from "../core/execution/vault-store.js";
+import type { VaultService } from "../core/execution/vault.js";
+
+const PAGE = `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Catman 保险箱</title>
+<link rel="stylesheet" href="/vault/enroll.css">
+<script defer src="/vault/enroll.js"></script>
+<main>
+<h1>录入保险箱凭据</h1>
+<form id="enroll" method="post" autocomplete="off">
+  <label for="alias">凭据名</label>
+  <input id="alias" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\\-]{0,63}" placeholder="github">
+  <label for="kind">交付方式</label>
+  <select id="kind"><option value="ssh">SSH agent</option><option value="env">环境变量</option></select>
+  <div id="ssh-fields"><label for="ssh-file">SSH 私钥文件（无口令）</label><input id="ssh-file" type="file"></div>
+  <div id="env-fields" hidden>
+    <label for="env-name">环境变量名</label>
+    <input id="env-name" placeholder="DEPLOY_API_TOKEN" maxlength="128">
+    <label for="value">凭据</label>
+    <input id="value" type="password" maxlength="32768" autocomplete="new-password">
+  </div>
+  <label class="replace"><input id="replace" type="checkbox"> 替换同名凭据</label>
+  <button id="submit" disabled>加密保存</button>
+  <noscript>此表单需要 JavaScript。</noscript>
+</form>
+<p id="result" role="status"></p>
+</main>
+</html>`;
+
+const CSS = `
+:root { color-scheme: light dark; font: 16px system-ui,sans-serif; }
+body { margin: 0; }
+main { max-width: 28rem; margin: 2rem auto; padding: 0 1.25rem; }
+h1 { font-size: 1.6rem; }
+label, input:not([type=checkbox]), select, button { display: block; }
+label { margin: 1rem 0 .4rem; font-weight: 600; }
+input:not([type=checkbox]), select, button { box-sizing: border-box; max-width: 100%; width: 100%; padding: .6rem; font: inherit; }
+.replace { font-weight: 400; }
+button { margin-top: 1.4rem; }
+#result { overflow-wrap: anywhere; }
+`;
+
+const JS = `
+const get = id => document.getElementById(id);
+const token = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+const form = get("enroll");
+const button = get("submit");
+const result = get("result");
+const kind = get("kind");
+const file = get("ssh-file");
+const envName = get("env-name");
+const value = get("value");
+const update = () => {
+  const ssh = kind.value === "ssh";
+  get("ssh-fields").hidden = !ssh;
+  get("env-fields").hidden = ssh;
+  file.required = ssh;
+  envName.required = value.required = !ssh;
+};
+update();
+kind.addEventListener("change", update);
+if (/^[a-zA-Z0-9_-]{32}$/.test(token)) button.disabled = false;
+else result.textContent = "录入链接无效，请从 Catman 重新打开链接。";
+
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  button.disabled = true;
+  result.textContent = "正在加密保存…";
+  let saved = false;
+  try {
+    const mode = kind.value;
+    if (mode === "ssh" && file.files[0].size > 32768) throw new Error("SSH 私钥文件不能超过 32 KiB。");
+    const response = await fetch(location.pathname, {
+      method: "POST", cache: "no-store", credentials: "omit",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        token, name: get("alias").value, kind: mode, replace: get("replace").checked,
+        ...(mode === "env" ? { envName: envName.value, value: value.value } : { value: await file.files[0].text() }),
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    saved = true;
+    form.reset();
+    form.hidden = true;
+    const delivery = data.delivery.kind === "env" ? "环境变量 " + data.delivery.envName : "SSH agent";
+    result.textContent = "凭据「" + data.name + "」已加密保存，交付方式为 " + delivery + "。";
+  } catch (error) {
+    result.textContent = error.message || "保存失败，请重试。";
+  } finally {
+    if (!saved) button.disabled = false;
+  }
+});
+`;
+
+function reply(res: ServerResponse, status: number, type: string, body: string): void {
+  res.writeHead(status, {
+    "content-type": type, "cache-control": "no-store", "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff", "x-frame-options": "DENY",
+    "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  });
+  res.end(body);
+}
+
+async function entryBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    // JSON escaping may expand a 32 KiB value.
+    if (bytes > 224 * 1024) throw new VaultError("请求过大", 413);
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new VaultError("表单内容无效"); }
+}
+
+export function createVaultWeb(vault: VaultService): ReturnType<typeof createServer> {
+  return createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, async (req, res) => {
+    const json = (status: number, body: object) => reply(res, status, "application/json; charset=utf-8", JSON.stringify(body));
+    if (req.method === "GET") {
+      if (req.url === "/vault/enroll") return reply(res, 200, "text/html; charset=utf-8", PAGE);
+      if (req.url === "/vault/enroll.js") return reply(res, 200, "text/javascript; charset=utf-8", JS);
+      if (req.url === "/vault/enroll.css") return reply(res, 200, "text/css; charset=utf-8", CSS);
+    }
+    if (req.method !== "POST" || req.url !== "/vault/enroll") return json(404, { error: "没有此页面" });
+    if (req.headers.origin !== vault.origin || req.headers["content-type"] !== "application/json") {
+      return json(403, { error: "请从保险箱录入页提交" });
+    }
+    try { json(201, await vault.enroll(await entryBody(req))); }
+    catch (error) {
+      if (error instanceof VaultError) json(error.status, { error: error.message });
+      else json(503, { error: "保险箱保存失败，请联系部署管理员" });
+    }
+  });
+}
+
+export async function startVaultWeb(server: ReturnType<typeof createServer>, port: number): Promise<void> {
+  server.listen(port, "0.0.0.0");
+  await once(server, "listening");
+}
+
+
+export function vaultWebConfig(dataDir: string, env: NodeJS.ProcessEnv): { origin: string; dataDir: string; keyDir: string; port: number } | undefined {
+  if (!env.CATMAN_VAULT_ORIGIN) return undefined;
+  const publicUrl = URL.parse(env.CATMAN_VAULT_ORIGIN);
+  if (!publicUrl || publicUrl.protocol !== "https:" || publicUrl.username || publicUrl.password
+    || publicUrl.pathname !== "/" || publicUrl.search || publicUrl.hash) {
+    throw new Error("CATMAN_VAULT_ORIGIN 须为独立的 HTTPS 源地址");
+  }
+  if (!env.CATMAN_VAULT_KEY_DIR || !isAbsolute(env.CATMAN_VAULT_KEY_DIR)) throw new Error("须指定 CATMAN_VAULT_KEY_DIR");
+  const keyDir = realpathSync(env.CATMAN_VAULT_KEY_DIR);
+  const keyStat = statSync(keyDir);
+  if (!keyStat.isDirectory() || (keyStat.mode & 0o077)) throw new Error("保险箱私钥目录必须仅服务账户可访问");
+  const within = (parent: string, child: string) => {
+    const path = relative(parent, child);
+    return path !== ".." && !path.startsWith("../") && !isAbsolute(path);
+  };
+  const dataRoot = realpathSync(dataDir);
+  if (within(dataRoot, keyDir) || within(keyDir, dataRoot)) throw new Error("保险箱私钥目录须独立于 CATMAN_DATA_DIR");
+  const port = Number(env.CATMAN_VAULT_PORT || 8790);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("CATMAN_VAULT_PORT 须为 1024–65535");
+  return { origin: publicUrl.origin, dataDir: join(dataRoot, "vault"), keyDir, port };
+}

@@ -28,6 +28,9 @@
  */
 
 export type CommandName =
+  | "openVault"
+  | "approveVault"
+  | "denyVault"
   | "grantOps"
   | "revokeOps"
   | "opsStatus"
@@ -102,6 +105,9 @@ export interface CommandDef {
 }
 
 export const COMMAND_TABLE: readonly CommandDef[] = [
+  { name: "openVault", canonical: "/保险箱录入", aliases: ["/vault-enroll"], desc: "获取录入个人保险箱凭据的短期链接", immediate: false },
+  { name: "approveVault", canonical: "/保险箱授权", aliases: ["/vault-approve"], desc: "批准一次凭据使用申请", immediate: false, takesArg: true, argHint: "申请ID" },
+  { name: "denyVault", canonical: "/保险箱拒绝", aliases: ["/vault-deny"], desc: "拒绝凭据使用申请", immediate: false, takesArg: true, argHint: "申请ID" },
   { name: "grantOps", canonical: "/授权", aliases: ["/authorize"], desc: "批准指定运维申请，与原会话容器同生共死", immediate: false, adminOnly: true, takesArg: true, argHint: "运维申请ID" },
   { name: "revokeOps", canonical: "/运维回收", aliases: ["/ops-revoke"], desc: "回收指定运维容器并终止其 SSH 连接，保留 workspace", immediate: true, adminOnly: true, takesArg: true, argHint: "运维环境ID" },
   { name: "opsStatus", canonical: "/运维", aliases: ["/ops"], desc: "查看运维申请、授权和挂载清单", immediate: true, adminOnly: true },

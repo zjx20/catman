@@ -1,0 +1,215 @@
+import { randomBytes } from "node:crypto";
+import { canonicalOf } from "../commands.js";
+import { codeBlock, inlineCode } from "../markdown.js";
+import { credentialName, vaultDelivery, VaultError, type VaultMetadata, type VaultSecret, type VaultStore } from "./vault-store.js";
+
+const IDLE_MS = 10 * 60_000;
+const ENTRY_MS = 5 * 60_000;
+const MAX_GROUPS = 16;
+const MAX_CREDENTIALS = 16;
+export type VaultScope = { userKey: string; contextId: string };
+type Decision = "pending" | "approved" | "denied" | "used";
+interface Grant extends VaultMetadata {
+  requestId: string;
+  state: Decision;
+}
+interface Group extends VaultScope { authId: string; touchedAt: number; grants: Map<string, Grant> }
+interface Entry { userKey: string; expiresAt: number; saving: boolean }
+
+function groupId(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(value)) {
+    throw new VaultError("auth-id 须为 1–80 位字母、数字、连字符或下划线，并以字母或数字开头");
+  }
+  return value;
+}
+
+function object(value: unknown, allowed: string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !allowed.includes(key))) {
+    throw new VaultError("保险箱请求参数无效");
+  }
+  return value as Record<string, unknown>;
+}
+
+export class VaultService {
+  private readonly groups = new Map<string, Group>();
+  private readonly entries = new Map<string, Entry>();
+  private readonly claiming = new Set<Grant>();
+  private readonly now: () => number;
+  private timer?: ReturnType<typeof setInterval>;
+
+  constructor(private readonly opts: {
+    store: VaultStore; origin: string; notify: (scope: VaultScope, text: string) => void;
+    notifyEnrollment?: (userKey: string, text: string) => Promise<void>;
+    now?: () => number;
+  }) { this.now = opts.now ?? Date.now; }
+
+  get origin(): string { return this.opts.origin; }
+
+  start(): void { this.timer ??= setInterval(() => this.prune(), 30_000).unref(); }
+  close(): void { clearInterval(this.timer); this.timer = undefined; }
+  private prune(): void {
+    const now = this.now();
+    for (const [key, group] of this.groups) if (now - group.touchedAt >= IDLE_MS) this.groups.delete(key);
+    for (const [token, entry] of this.entries) if (!entry.saving && now >= entry.expiresAt) this.entries.delete(token);
+  }
+
+  private key(scope: VaultScope, authId: string): string {
+    return JSON.stringify([scope.userKey, scope.contextId, authId]);
+  }
+
+  entryLink(userKey: string): string {
+    this.prune();
+    if ([...this.entries.values()].filter(entry => entry.userKey === userKey).length >= 4) {
+      throw new VaultError("已有多个待使用的录入链接，请使用已发送的链接或等待过期", 429);
+    }
+    const token = randomBytes(24).toString("base64url");
+    this.entries.set(token, { userKey, expiresAt: this.now() + ENTRY_MS, saving: false });
+    return `${this.origin}/vault/enroll#${token}`;
+  }
+
+  async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"] }> {
+    const { token, name, kind, envName, value, replace } = object(input, ["token", "name", "kind", "envName", "value", "replace"]);
+    this.prune();
+    const entry = typeof token === "string" ? this.entries.get(token) : undefined;
+    if (typeof token !== "string" || !entry || entry.expiresAt <= this.now()) throw new VaultError("录入链接已失效，请在 Catman 重新申请", 404);
+    if (entry.saving) throw new VaultError("该链接正在保存凭据", 409);
+    if (replace !== undefined && typeof replace !== "boolean") throw new VaultError("替换参数无效");
+    const alias = credentialName(name);
+    const delivery = vaultDelivery(kind, envName);
+    entry.saving = true;
+    try {
+      await this.opts.store.save(entry.userKey, alias, delivery, value, replace === true);
+      this.entries.delete(token);
+      const label = delivery.kind === "ssh" ? "SSH agent" : `环境变量 ${inlineCode(delivery.envName)}`;
+      void this.opts.notifyEnrollment?.(entry.userKey, `保险箱已保存凭据 ${inlineCode(alias)}，交付方式为 ${label}。`)
+        .catch(() => console.error("[vault] 录入回执发送失败"));
+      return { name: alias, delivery };
+    } finally { entry.saving = false; }
+  }
+
+  ask(scope: VaultScope, input: unknown): object {
+    const { authId, credential, kind, envName } = object(input, ["authId", "credential", "kind", "envName"]);
+    const id = groupId(authId), name = credentialName(credential);
+    this.prune();
+    const key = this.key(scope, id);
+    const metadata = this.opts.store.metadata(scope.userKey, name);
+    if (!metadata) throw new VaultError("此保险箱没有该凭据，请让用户通过录入网页添加", 404);
+    const requested = kind ?? metadata.delivery.kind;
+    if (requested !== metadata.delivery.kind) throw new VaultError("交付方式须与凭据登记的类型一致");
+    const delivery = vaultDelivery(requested, envName ?? (metadata.delivery.kind === "env" ? metadata.delivery.envName : undefined));
+    let group = this.groups.get(key);
+    const previous = group?.grants.get(name);
+    if (previous?.revision === metadata.revision) {
+      if (JSON.stringify(previous.delivery) !== JSON.stringify(delivery)) {
+        throw new VaultError("该申请的交付参数已固定，变更参数请使用新的 auth-id", 409);
+      }
+      return this.view(previous);
+    }
+    if (!group) {
+      if ([...this.groups.values()].filter(item => item.userKey === scope.userKey).length >= MAX_GROUPS) {
+        throw new VaultError("待用的保险箱申请组过多，请等待已有申请过期", 429);
+      }
+      group = { ...scope, authId: id, touchedAt: this.now(), grants: new Map() };
+    }
+    if (!previous && group.grants.size >= MAX_CREDENTIALS) throw new VaultError("同一 auth-id 最多申请 16 项凭据");
+    const grant: Grant = { ...metadata, delivery, requestId: `v_${randomBytes(12).toString("hex")}`, state: "pending" };
+    const deliveryText = grant.delivery.kind === "ssh"
+      ? "临时 SSH agent，子进程可使用其签名能力"
+      : `环境变量 ${inlineCode(grant.delivery.envName)}，子进程可读取凭据原文`;
+    this.opts.notify(scope, [
+      "**保险箱使用申请**",
+      `凭据 ${inlineCode(name)} · 申请组 ${inlineCode(id)} · 会话 ${inlineCode(scope.contextId)}`,
+      `交付方式为${deliveryText}。授权限用一次，申请组空闲 10 分钟失效。`,
+      "批准请发送", codeBlock(`${canonicalOf("approveVault")} ${grant.requestId}`),
+      "拒绝请发送", codeBlock(`${canonicalOf("denyVault")} ${grant.requestId}`),
+    ].join("\n\n"));
+    group.touchedAt = this.now();
+    group.grants.set(name, grant);
+    this.groups.set(key, group);
+    return this.view(grant);
+  }
+
+  private view(grant: Grant): { name: string; state: Decision; requestId: string; delivery: VaultMetadata["delivery"] } {
+    return { name: grant.name, state: grant.state, requestId: grant.requestId, delivery: grant.delivery };
+  }
+
+  status(scope: VaultScope, input: unknown): object {
+    const { authId } = object(input, ["authId"]);
+    const id = groupId(authId);
+    this.prune();
+    const group = this.groups.get(this.key(scope, id));
+    if (!group) throw new VaultError("申请组不存在或已过期", 404);
+    return { authId: id, expiresAt: group.touchedAt + IDLE_MS, grants: [...group.grants.values()].map(grant => this.view(grant)) };
+  }
+
+  decide(userKey: string, requestId: string, approve: boolean): { authId: string; contextId: string; name: string; state: Decision; changed: boolean; ready: boolean } {
+    this.prune();
+    for (const group of this.groups.values()) {
+      if (group.userKey !== userKey) continue;
+      for (const grant of group.grants.values()) {
+        if (grant.requestId !== requestId) continue;
+        if (this.opts.store.metadata(userKey, grant.name)?.revision !== grant.revision) {
+          throw new VaultError("凭据已变更，请重新申请", 409);
+        }
+        const changed = grant.state === "pending";
+        if (changed) {
+          grant.state = approve ? "approved" : "denied";
+          group.touchedAt = this.now();
+        } else if (!(approve ? grant.state === "approved" : grant.state === "denied")) {
+          throw new VaultError("该项申请已处理，请重新申请", 409);
+        }
+        return {
+          authId: group.authId, contextId: group.contextId, name: grant.name, state: grant.state, changed,
+          ready: [...group.grants.values()].every(item => item.state !== "pending"),
+        };
+      }
+    }
+    throw new VaultError("没有可处理的申请，或申请已过期", 404);
+  }
+
+  async take(scope: VaultScope, input: unknown, isCurrent: () => boolean): Promise<VaultSecret[]> {
+    const { authId, credentials } = object(input, ["authId", "credentials"]);
+    const id = groupId(authId);
+    if (!Array.isArray(credentials) || !credentials.length || credentials.length > MAX_CREDENTIALS) {
+      throw new VaultError("请选择 1–16 项凭据");
+    }
+    const names = credentials.map(credentialName);
+    if (new Set(names).size !== names.length) throw new VaultError("批量领取不能重复指定同一凭据");
+    const key = this.key(scope, id);
+    this.prune();
+    const group = this.groups.get(key);
+    if (!group) throw new VaultError("申请组不存在或已过期", 404);
+    const grants = names.map(name => {
+      const grant = group.grants.get(name);
+      if (grant?.state !== "approved") throw new VaultError(`凭据 ${name} 当前状态为 ${grant?.state ?? "未申请"}`, 409);
+      if (this.opts.store.metadata(scope.userKey, name)?.revision !== grant.revision) {
+        throw new VaultError("凭据已变更，请重新申请", 409);
+      }
+      if (this.claiming.has(grant)) throw new VaultError("凭据正在被另一条命令领取", 409);
+      return grant;
+    });
+    const envNames = grants.flatMap(grant => grant.delivery.kind === "env" ? [grant.delivery.envName] : []);
+    if (new Set(envNames).size !== envNames.length) throw new VaultError("多项凭据使用了同一个环境变量名", 409);
+
+    for (const grant of grants) this.claiming.add(grant);
+    try {
+      const secrets: VaultSecret[] = [];
+      for (const grant of grants) {
+        const secret = await this.opts.store.decrypt(scope.userKey, grant);
+        secrets.push({ ...secret, delivery: grant.delivery });
+      }
+      // Revalidate after async decryption, then consume the entire bundle before responding.
+      this.prune();
+      if (!isCurrent() || this.groups.get(key) !== group || grants.some(grant => grant.state !== "approved"
+        || group.grants.get(grant.name) !== grant
+        || this.opts.store.metadata(scope.userKey, grant.name)?.revision !== grant.revision)) {
+        throw new VaultError("运行环境、凭据或授权已变更，请重新确认", 409);
+      }
+      for (const grant of grants) grant.state = "used";
+      group.touchedAt = this.now();
+      return secrets;
+    } finally {
+      for (const grant of grants) this.claiming.delete(grant);
+    }
+  }
+}

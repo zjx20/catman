@@ -286,6 +286,7 @@ export class RuntimeManager {
     const launcher = '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/task-cli.js "$@"\n';
     for (const name of ["catman-task", "catman-notify"]) writeFileSync(join(target, name), launcher, { mode: 0o755 });
     writeFileSync(join(target, "catman-ops"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/ops-cli.js "$@"\n', { mode: 0o755 });
+    writeFileSync(join(target, "catman-vault"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/vault-cli.js "$@"\n', { mode: 0o755 });
     return { projection: target, skillGroups };
   }
   private async adopt(r: RuntimeRecord): Promise<void> {

@@ -1,0 +1,128 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { constants } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import type { VaultSecret } from "./vault-store.js";
+
+const USAGE = [
+  "catman-vault ask --auth-id ID --credential NAME [--auth-kind ssh|env] [--env-name NAME]",
+  "catman-vault status --auth-id ID",
+  "catman-vault use --auth-id ID --credential NAME [--credential NAME …] -- COMMAND [ARG …]",
+].join("\n");
+
+type Request = {
+  verb: "ask" | "status" | "use"; authId: string; credentials: string[]; command: string[]; kind?: string; envName?: string;
+};
+
+export function parseVaultArgs(argv: string[]): Request {
+  const [verb, ...args] = argv;
+  if (verb !== "ask" && verb !== "status" && verb !== "use") throw new Error(USAGE);
+  const separator = args.indexOf("--");
+  const options = separator === -1 ? args : args.slice(0, separator);
+  const command = separator === -1 ? [] : args.slice(separator + 1);
+  const credentials: string[] = [];
+  let authId: string | undefined, kind: string | undefined, envName: string | undefined;
+  for (let index = 0; index < options.length; index += 2) {
+    const option = options[index], value = options[index + 1];
+    if (!value || value.startsWith("-")) throw new Error(USAGE);
+    if (option === "--auth-id" && !authId) authId = value;
+    else if (option === "--credential") credentials.push(value);
+    else if (verb === "ask" && option === "--auth-kind" && !kind) kind = value;
+    else if (verb === "ask" && option === "--env-name" && !envName) envName = value;
+    else throw new Error(USAGE);
+  }
+  if (!authId || (verb === "ask" && credentials.length !== 1) || (verb === "status" && credentials.length > 0)
+    || (verb === "use" ? !command[0] || credentials.length === 0 : separator !== -1)) throw new Error(USAGE);
+  return { verb, authId, credentials, command, kind, envName };
+}
+
+function exited(child: ChildProcess): Promise<number> {
+  return new Promise(resolve => {
+    child.once("error", () => resolve(127));
+    child.once("exit", (code, signal) => resolve(code ?? (signal ? 128 + constants.signals[signal] : 1)));
+  });
+}
+
+async function addIdentity(value: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const child = spawn("ssh-add", ["-"], { env, detached: true, timeout: 5000, stdio: ["pipe", "ignore", "ignore"] });
+  const result = exited(child);
+  child.stdin.on("error", () => {});
+  child.stdin.end(value);
+  if (await result !== 0) throw new Error("无法加载 SSH 私钥，请核对私钥格式并使用无口令的专用密钥");
+}
+
+export async function runWithVaultCredentials(secrets: VaultSecret[], [program, ...args]: string[]): Promise<number> {
+  if (!program) throw new Error(USAGE);
+  const env: NodeJS.ProcessEnv = Object.assign(Object.create(null), process.env);
+  delete env.CATMAN_RUNTIME_TOKEN;
+  delete env.CATMAN_SESSION_TOKEN;
+  const ssh = secrets.filter(secret => secret.delivery.kind === "ssh");
+  let directory: string | undefined, agent: ChildProcess | undefined, agentExited: Promise<number> | undefined;
+  let child: ChildProcess | undefined, interruption: NodeJS.Signals | undefined;
+  const signal = (name: NodeJS.Signals) => {
+    interruption ??= name;
+    if (child) child.kill(name);
+  };
+  process.on("SIGINT", signal);
+  process.on("SIGTERM", signal);
+  process.on("SIGHUP", signal);
+  try {
+    if (ssh.length) {
+      // Unix socket paths are limited even when the caller sets a long workspace TMPDIR.
+      directory = mkdtempSync("/tmp/catman-vault-");
+      const socket = join(directory, "agent");
+      agent = spawn("ssh-agent", ["-D", "-a", socket, "-t", "1h"], { stdio: "ignore" });
+      let stopped = false;
+      agentExited = exited(agent).then(code => { stopped = true; return code; });
+      const deadline = Date.now() + 3000;
+      while (!existsSync(socket) && !interruption && !stopped && Date.now() < deadline) await delay(25);
+      if (interruption) return 128 + constants.signals[interruption];
+      if (stopped || !existsSync(socket)) throw new Error("临时 SSH agent 启动失败");
+      env.SSH_AUTH_SOCK = socket;
+      delete env.SSH_AGENT_PID;
+      for (const secret of ssh) {
+        if (interruption) return 128 + constants.signals[interruption];
+        await addIdentity(secret.value, { ...env, SSH_ASKPASS_REQUIRE: "never" });
+      }
+    }
+    for (const secret of secrets) if (secret.delivery.kind === "env") env[secret.delivery.envName] = secret.value;
+    if (interruption) return 128 + constants.signals[interruption];
+    child = spawn(program, args, { env, stdio: "inherit", shell: false });
+    child.once("error", () => { console.error("无法启动目标命令"); });
+    return await exited(child);
+  } finally {
+    agent?.kill();
+    await agentExited;
+    if (directory) rmSync(directory, { recursive: true, force: true });
+    process.off("SIGINT", signal);
+    process.off("SIGTERM", signal);
+    process.off("SIGHUP", signal);
+  }
+}
+
+async function main(argv: string[]): Promise<void> {
+  if (!argv.length || (argv.length === 1 && ["help", "--help"].includes(argv[0]!))) { console.log(USAGE); return; }
+  const { verb, authId, credentials, command, kind, envName } = parseVaultArgs(argv);
+  const base = process.env.CATMAN_API_BASE, token = process.env.CATMAN_RUNTIME_TOKEN;
+  if (!base || !token) throw new Error("必须在 Catman 会话或任务的执行环境中运行");
+  const response = await fetch(new URL(`/api/runtime/vault/${verb}`, base), {
+    method: "POST", redirect: "error", cache: "no-store",
+    headers: { "X-Catman-Runtime": token, "content-type": "application/json" },
+    body: JSON.stringify(verb === "use" ? { authId, credentials } : verb === "ask" ? { authId, credential: credentials[0], kind, envName } : { authId }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) {
+    const value = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(value.error ?? `保险箱接口返回 ${response.status}`);
+  }
+  if (verb === "use") {
+    const secrets = await response.json() as VaultSecret[];
+    process.exitCode = await runWithVaultCredentials(secrets, command);
+  } else console.log(JSON.stringify(await response.json()));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main(process.argv.slice(2)).catch(error => { console.error((error as Error).message); process.exitCode = 1; });
+}

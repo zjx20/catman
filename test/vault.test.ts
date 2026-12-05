@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { Decrypter } from "age-encryption";
+import { CapabilityBroker } from "../src/core/execution/broker.js";
+import { tenantId } from "../src/core/execution/contexts.js";
+import { parseVaultArgs, runWithVaultCredentials } from "../src/core/execution/vault-cli.js";
+import { VaultStore } from "../src/core/execution/vault-store.js";
+import { VaultService } from "../src/core/execution/vault.js";
+import { TurnTokens } from "../src/core/turn-tokens.js";
+import { ExecutionApi } from "../src/dashboard/api-execution.js";
+import { createVaultWeb } from "../src/dashboard/vault-web.js";
+import { executionFixture } from "./helpers/execution.js";
+
+const alice = { userKey: "channel-a:account:alice", contextId: "chat-alice" };
+const bob = { userKey: "channel-b:account:bob", contextId: "chat-bob" };
+const origin = "https://vault.example.invalid";
+const first = { kind: "env", envName: "VAULT_TEST_FIRST" } as const;
+const second = { kind: "env", envName: "VAULT_TEST_SECOND" } as const;
+const use = (credentials: string[] = ["first", "second"]) => ({ authId: "task", credentials });
+const ask = (vault: VaultService, credential: string, owner = alice) =>
+  vault.ask(owner, { authId: "task", credential }) as { requestId: string; state: string };
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "vault-test-"));
+  const data = join(root, "data"), keys = join(root, "keys");
+  const notices: string[] = [];
+  let now = 0;
+  const store = new VaultStore(data, keys);
+  const service = () => new VaultService({ store, origin, now: () => now, notify: (_, text) => notices.push(text) });
+  return { root, data, keys, store, notices, service, advance: (ms: number) => { now += ms; }, clean: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+async function listen(server: Server): Promise<string> {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function close(server: Server): Promise<void> {
+  server.closeAllConnections();
+  await new Promise<void>(resolve => server.close(() => resolve()));
+}
+
+test("age 密文、在线私钥和用户隔离，重启保留凭据并丢弃审批", async () => {
+  const f = fixture();
+  try {
+    await f.store.save(alice.userKey, "first", first, "first-secret", false);
+    await f.store.save(bob.userKey, "first", first, "bob-secret", false);
+    const records = join(f.data, tenantId(alice.userKey));
+    const raw = readFileSync(join(records, readdirSync(records)[0]!), "utf8");
+    assert.ok(!raw.includes("first-secret"));
+    const ciphertext = Buffer.from((JSON.parse(raw) as { ciphertext: string }).ciphertext, "base64");
+    assert.ok(ciphertext.subarray(0, 22).toString().startsWith("age-encryption.org/v1"));
+    const wrong = new Decrypter();
+    wrong.addIdentity(readFileSync(join(f.keys, `${tenantId(bob.userKey)}.age-key`), "utf8"));
+    await assert.rejects(wrong.decrypt(ciphertext, "text"));
+    const rightKey = join(f.keys, `${tenantId(alice.userKey)}.age-key`);
+    assert.equal(statSync(rightKey).mode & 0o777, 0o600);
+    const vault = f.service();
+    const grant = ask(vault, "first");
+    assert.throws(() => vault.decide(bob.userKey, grant.requestId, true), /没有可处理/);
+    vault.decide(alice.userKey, grant.requestId, true);
+    const reopened = f.service();
+    assert.throws(() => reopened.status(alice, { authId: "task" }), /不存在或已过期/);
+    assert.equal((await f.store.decrypt(alice.userKey, f.store.metadata(alice.userKey, "first")!)).value, "first-secret");
+    rmSync(rightKey);
+    await assert.rejects(f.store.save(alice.userKey, "first", first, "replacement", true), /私钥缺失/);
+  } finally { f.clean(); }
+});
+
+test("批量领取原子核销，拒绝跨会话、未批准、重复领取和并发领取", async () => {
+  const f = fixture();
+  try {
+    await f.store.save(alice.userKey, "first", first, "first-value", false);
+    await f.store.save(alice.userKey, "second", second, "second-value", false);
+    const vault = f.service();
+    const a = ask(vault, "first"), b = ask(vault, "second");
+    assert.deepEqual(ask(vault, "first"), a);
+    assert.equal(f.notices.length, 2);
+    assert.match(f.notices[0]!, /VAULT_TEST_FIRST/);
+    assert.ok(!f.notices[0]!.includes("first-value"));
+    assert.equal(vault.decide(alice.userKey, a.requestId, true).ready, false);
+    await assert.rejects(vault.take(alice, use(), () => true), /second 当前状态为 pending/);
+    assert.equal(ask(vault, "first").state, "approved");
+    assert.equal(vault.decide(alice.userKey, b.requestId, true).ready, true);
+    await assert.rejects(vault.take({ ...alice, contextId: "another-chat" }, use(), () => true), /不存在/);
+    await assert.rejects(vault.take(alice, use(["first", "first"]), () => true), /重复/);
+    await assert.rejects(vault.take(alice, use(), () => false), /已变更/);
+    const results = await Promise.allSettled([vault.take(alice, use(), () => true), vault.take(alice, use(), () => true)]);
+    const [winner] = results.filter(item => item.status === "fulfilled");
+    assert.equal(results.filter(item => item.status === "fulfilled").length, 1);
+    assert.deepEqual(winner?.value.map(item => item.value), ["first-value", "second-value"]);
+    await assert.rejects(vault.take(alice, use(), () => true), /当前状态为 used/);
+  } finally { f.clean(); }
+});
+
+test("查询不续期，凭据替换作废旧审批，变量名冲突不消耗授权", async () => {
+  const f = fixture();
+  try {
+    await f.store.save(alice.userKey, "first", first, "old", false);
+    await f.store.save(alice.userKey, "second", first, "other", false);
+    const vault = f.service();
+    const a = ask(vault, "first"), b = ask(vault, "second");
+    vault.decide(alice.userKey, a.requestId, true); vault.decide(alice.userKey, b.requestId, true);
+    await assert.rejects(vault.take(alice, use(), () => true), /同一个环境变量/);
+    assert.equal(ask(vault, "second").state, "approved");
+    await f.store.save(alice.userKey, "first", second, "new", true);
+    await assert.rejects(vault.take(alice, use(), () => true), /凭据已变更/);
+    const newer = ask(vault, "first");
+    assert.notEqual(newer.requestId, a.requestId);
+    assert.throws(() => vault.decide(alice.userKey, a.requestId, true), /没有可处理/);
+    assert.equal(vault.decide(alice.userKey, newer.requestId, false).state, "denied");
+    f.advance(599_999);
+    assert.ok(vault.status(alice, { authId: "task" }));
+    f.advance(1);
+    assert.throws(() => vault.status(alice, { authId: "task" }), /已过期/);
+  } finally { f.clean(); }
+});
+
+test("申请可覆盖环境变量名，审批冻结参数和交付种类", async () => {
+  const f = fixture();
+  try {
+    await f.store.save(alice.userKey, "first", first, "value", false);
+    const vault = f.service();
+    assert.throws(() => vault.ask(alice, { authId: "task", credential: "first", kind: "ssh" }), /与凭据登记/);
+    const grant = vault.ask(alice, { authId: "task", credential: "first", kind: "env", envName: "OVERRIDE_TOKEN" }) as { requestId: string };
+    assert.match(f.notices[0]!, /OVERRIDE_TOKEN/);
+    assert.throws(() => ask(vault, "first"), /参数已固定/);
+    vault.decide(alice.userKey, grant.requestId, true);
+    const [credential] = await vault.take(alice, use(["first"]), () => true);
+    assert.deepEqual(credential?.delivery, { kind: "env", envName: "OVERRIDE_TOKEN" });
+  } finally { f.clean(); }
+});
+
+test("录入页 GET 不核销，表单限制源，成功提交只可一次", async () => {
+  const f = fixture();
+  const v = f.service();
+  const server = createVaultWeb(v);
+  const url = await listen(server);
+  try {
+    const token = new URL(v.entryLink(alice.userKey)).hash.slice(1);
+    const get = await fetch(`${url}/vault/enroll#${token}`);
+    assert.equal(get.status, 200);
+    assert.equal(get.headers.get("cache-control"), "no-store");
+    assert.equal(get.headers.get("referrer-policy"), "no-referrer");
+    assert.match(await get.text(), /加密保存/);
+    const value = "synthetic-web-secret";
+    const send = (data: object, from = origin) => fetch(`${url}/vault/enroll`, {
+      method: "POST", headers: { origin: from, "content-type": "application/json" }, body: JSON.stringify(data),
+    });
+    const form = { token, name: "first", kind: "env", envName: first.envName, value };
+    assert.equal((await send(form, "https://preview.example.invalid")).status, 403);
+    const bad = await send({ ...form, envName: "CATMAN_RUNTIME_TOKEN" });
+    assert.equal(bad.status, 400);
+    assert.ok(!(await bad.text()).includes(value));
+    const enrolled = await send(form);
+    assert.equal(enrolled.status, 201);
+    assert.deepEqual(await enrolled.json(), { name: "first", delivery: first });
+    assert.equal((await send(form)).status, 404);
+    const expired = new URL(v.entryLink(alice.userKey)).hash.slice(1);
+    f.advance(300_000);
+    assert.equal((await send({ ...form, token: expired })).status, 404);
+    assert.equal((await fetch(`${url}/api/runtime/vault/use`)).status, 404);
+    assert.ok(!f.store.metadata(bob.userKey, "first"));
+  } finally { await close(server); f.clean(); }
+});
+
+test("实际 CLI 经受限运行身份领取两份凭据，使用临时 SSH agent 并保留命令退出码", async () => {
+  const f = fixture(), execution = executionFixture();
+  const vault = f.service();
+  const isAdmin = () => false;
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), execution.runtimes, isAdmin);
+  const api = new ExecutionApi({ config: execution.config, contexts: execution.contexts, runtimes: execution.runtimes, broker, turns: new TurnTokens(), isAdmin, vault });
+  const server = createServer((req, res) => { void api.handle(req, res, new URL(req.url!, "http://localhost"), false); });
+  const url = await listen(server);
+  try {
+    const context = execution.contexts.chat(alice.userKey);
+    const runtime = await execution.runtimes.ensure(context);
+    const key = join(f.root, "synthetic-ssh-key");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
+    await f.store.save(alice.userKey, "first", { kind: "ssh" }, readFileSync(key, "utf8"), false);
+    await f.store.save(alice.userKey, "second", second, "synthetic-token", false);
+    const request = (path: string, token?: string) => fetch(`${url}/api/runtime/vault/${path}`, {
+      method: "POST", headers: { "content-type": "application/json", ...(token ? { "X-Catman-Runtime": token } : {}) },
+      body: JSON.stringify({ authId: "task" }),
+    });
+    assert.equal((await request("status")).status, 401);
+    assert.equal((await request("approve", runtime.token)).status, 404);
+    const scope = { userKey: alice.userKey, contextId: context.id };
+    for (const name of ["first", "second"]) vault.decide(alice.userKey, ask(vault, name, scope).requestId, true);
+    const argv = ["use", "--auth-id", "task", "--credential", "first", "--credential", "second", "--", process.execPath, "-e", `
+      const cp = require("node:child_process");
+      const signature = cp.execFileSync("ssh-keygen", ["-Y", "sign", "-f", process.argv[1], "-n", "git"], { input: "vault-test-payload" });
+      if (!signature.toString().includes("SSH SIGNATURE") || process.env.VAULT_TEST_SECOND !== "synthetic-token" || process.env.CATMAN_RUNTIME_TOKEN) process.exit(90);
+      console.log(process.env.SSH_AUTH_SOCK);
+      process.exit(23);
+    `, `${key}.pub`];
+    rmSync(key);
+    const cli = spawn(process.execPath, ["--import", "tsx", "src/core/execution/vault-cli.ts", ...argv], {
+      env: { ...process.env, CATMAN_API_BASE: url, CATMAN_RUNTIME_TOKEN: runtime.token },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "", log = "";
+    cli.stdout.on("data", data => { output += data; });
+    cli.stderr.on("data", data => { log += data; });
+    const [code] = await once(cli, "close");
+    assert.equal(code, 23, log);
+    assert.match(output.trim(), /catman-vault-.+\/agent$/);
+    assert.throws(() => statSync(output.trim()), /ENOENT/);
+    assert.ok(!output.includes("synthetic-token"));
+    assert.equal(ask(vault, "first", scope).state, "used");
+  } finally { await close(server); await broker.close(); execution.cleanup(); f.clean(); }
+});
+
+test("CLI 保留字面命令参数，失败的 SSH 准备不执行命令", async () => {
+  assert.deepEqual(parseVaultArgs(["use", "--auth-id", "task", "--credential", "first", "--", "script", "value -- x"]).command,
+    ["script", "value -- x"]);
+  assert.throws(() => parseVaultArgs(["use", "--auth-id", "task", "--credential", "first", "script"]), /catman-vault/);
+  await assert.rejects(runWithVaultCredentials([{ name: "bad", revision: "test", delivery: { kind: "ssh" }, value: "invalid" }],
+    [process.execPath, "-e", "process.exit(91)"]), /无法加载 SSH 私钥/);
+});

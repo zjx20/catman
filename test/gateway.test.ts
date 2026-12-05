@@ -1,3 +1,5 @@
+import { VaultStore } from "../src/core/execution/vault-store.js";
+import { VaultService } from "../src/core/execution/vault.js";
 import type { CronJob } from "../src/core/cron/types.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -387,6 +389,32 @@ test("运维只有用户硬指令授权，清单自动续接原会话；重复�
     await h.channel.receive(U1, `/运维回收 ${request.id}`);
     assert.equal(ops.list(U1).length, 0); assert.equal(f.runtimes.all(U1).length, 1);
   } finally { ops.close(); f.cleanup(); }
+});
+
+test("保险箱经渠道中立的网关为本人签发录入链接，审批后只续接一次", async () => {
+  const f = executionFixture();
+  const store = new VaultStore(join(f.root, "vault"), join(f.root, "vault-keys"));
+  const vault = new VaultService({ store, origin: "https://vault.example.invalid", notify: () => {} });
+  const h = build(Date.now, { execution: { contexts: f.contexts, runtimes: f.runtimes, vault } });
+  try {
+    await h.channel.receive(U1, "/保险箱录入");
+    const link = afterGreeting(h.channel.sent).at(-1)!.text.match(/https:\/\/vault\.example\.invalid\/vault\/enroll#([\w-]{32})/)?.[1];
+    assert.ok(link);
+    await vault.enroll({ token: link, name: "deploy", kind: "env", envName: "DEPLOY_TOKEN", value: "synthetic" });
+    assert.equal(h.agent.calls.length, 0);
+    await h.channel.receive(U1, "部署");
+    const context = f.contexts.all(U1)[0]!;
+    f.contexts.started(context.id, h.sessions.currentOf(U1)!.sessionId);
+    const { requestId } = vault.ask({ userKey: U1, contextId: context.id }, { authId: "release", credential: "deploy" }) as { requestId: string };
+    await h.channel.receive(U2, `/保险箱授权 ${requestId}`);
+    assert.match(afterGreeting(h.channel.sent).at(-1)!.text, /没有可处理/);
+    await h.channel.receive(U1, `/保险箱授权 ${requestId}`);
+    await waitUntil(() => h.agent.calls.length === 2 && !h.turns.foregroundFor(U1), "保险箱审批后续接");
+    assert.match(h.agent.calls[1]!.prompt, /release/);
+    assert.doesNotMatch(h.agent.calls[1]!.prompt, /synthetic/);
+    await h.channel.receive(U1, `/保险箱授权 ${requestId}`);
+    assert.equal(h.agent.calls.length, 2);
+  } finally { f.cleanup(); }
 });
 
 function continuationGateway() {

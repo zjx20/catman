@@ -9,6 +9,8 @@ import type { RuntimeManager } from "../core/execution/runtime.js";
 import { BrokerUpstreamError, type CapabilityBroker, type SharedTools } from "../core/execution/broker.js";
 import { isCodexBrokerPath } from "../core/execution/codex-broker.js";
 import type { TurnTokens } from "../core/turn-tokens.js";
+import type { VaultService } from "../core/execution/vault.js";
+import { VaultError } from "../core/execution/vault-store.js";
 import type { OpsManager } from "../core/execution/ops.js";
 import { BUILTIN_ADMIN_USER_KEY } from "../core/identity.js";
 import { formatPrepareReport, readPrepareTail } from "../core/prepare-report.js";
@@ -23,7 +25,7 @@ async function body(req: IncomingMessage): Promise<any> {
 export class ExecutionApi {
   private preparing = false;
   private readonly notifyHits = new Map<string, number[]>();
-  constructor(readonly opts: { config: Config; contexts: ContextStore; runtimes: RuntimeManager; broker: CapabilityBroker; turns: TurnTokens; ops?: OpsManager; isAdmin: (userKey: string) => boolean }) {}
+  constructor(readonly opts: { config: Config; contexts: ContextStore; runtimes: RuntimeManager; broker: CapabilityBroker; turns: TurnTokens; ops?: OpsManager; vault?: VaultService; isAdmin: (userKey: string) => boolean }) {}
   async handle(req: IncomingMessage, res: ServerResponse, url: URL, staticAdmin: boolean): Promise<boolean> {
     const path = url.pathname;
     if (!path.startsWith("/api/runtime/") && path !== "/api/execution" && !path.startsWith("/api/execution/")) return false;
@@ -46,6 +48,27 @@ export class ExecutionApi {
     try {
       if (path.startsWith("/api/runtime/")) {
         if (!runtime) { json(res, 401, { error: "需要有效的运行环境身份" }); return true; }
+        if (path.startsWith("/api/runtime/vault/")) {
+          res.setHeader("cache-control", "no-store");
+          const vault = this.opts.vault;
+          if (!vault || req.method !== "POST") { json(res, 404, { error: "保险箱接口不可用" }); return true; }
+          const scope = { userKey: runtime.userKey, contextId: runtime.contextId };
+          const verb = path.slice("/api/runtime/vault/".length);
+          try {
+            if (verb !== "ask" && verb !== "status" && verb !== "use") {
+              json(res, 404, { error: "保险箱接口只提供 ask、status 和 use" }); return true;
+            }
+            const input = await body(req);
+            if (verb === "ask") json(res, 200, vault.ask(scope, input));
+            else if (verb === "status") json(res, 200, vault.status(scope, input));
+            else json(res, 200, await vault.take(scope, input, () => runtimes.resolve(runtime.token)?.contextId === runtime.contextId));
+          } catch (error) {
+            if (error instanceof VaultError) json(res, error.status, { error: error.message });
+            else if (error instanceof SyntaxError) json(res, 400, { error: "保险箱请求无效" });
+            else json(res, 503, { error: "保险箱暂不可用，请联系部署管理员" });
+          }
+          return true;
+        }
         if (path.startsWith("/api/runtime/ops/")) {
           if (!this.opts.isAdmin(principal)) { json(res, 403, { error: "运维需要管理员权限" }); return true; }
           const ops = this.opts.ops;

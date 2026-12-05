@@ -33,6 +33,7 @@ export const ADMIN_SKILL = "catman-admin";
 export const EVOLVE_SKILL = "catman-evolve";
 export const OPS_SKILL = "catman-ops";
 export const RESCUE_SKILL = "catman-rescue";
+export const VAULT_SKILL = "catman-vault";
 export const WEBGRAB_SKILL = "webgrab";
 
 export type SkillTier = "user" | "admin";
@@ -56,6 +57,7 @@ export const BUILTIN_SKILLS: readonly string[] = [
   ...GENERATED_SKILLS,
   OPS_SKILL,
   WEBGRAB_SKILL,
+  VAULT_SKILL,
 ];
 
 /**

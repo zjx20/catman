@@ -1,5 +1,7 @@
 import type { ContextStore } from "./execution/contexts.js";
 import type { RuntimeManager } from "./execution/runtime.js";
+import type { VaultService } from "./execution/vault.js";
+import { VaultError } from "./execution/vault-store.js";
 import type { OpsManager } from "./execution/ops.js";
 import type { ModelCatalog } from "./execution/model-catalog.js";
 import { BackgroundContinuations, CONTINUATION_TIMEOUT_MS, CONTINUATION_MAX_TURNS, CONTINUATION_MAX_USD, CHAT_MAX_TURNS } from "./execution/continuations.js";
@@ -154,7 +156,7 @@ const NEWS_RETRY_MS = 60_000;
 const QUOTA_TIMEOUT_MS = 2_000;
 
 export interface GatewayOptions {
-  execution?: { contexts: ContextStore; runtimes: RuntimeManager; ops?: OpsManager };
+  execution?: { contexts: ContextStore; runtimes: RuntimeManager; ops?: OpsManager; vault?: VaultService };
   /** 动态模型目录与各引擎就绪状态中心；用于 /引擎、/模型 跨引擎自动路由与故障切换引导。 */
   modelCatalog?: ModelCatalog;
   channel: Channel;
@@ -1271,6 +1273,40 @@ export class Gateway {
     moreInputAfter: boolean,
   ): Promise<boolean> {
     switch (cmd.name) {
+      case "openVault":
+      case "approveVault":
+      case "denyVault": {
+        const execution = this.execution, vault = execution?.vault;
+        if (!execution || !vault) {
+          await this.trySend(userKey, "部署尚未启用保险箱。", "保险箱");
+          return true;
+        }
+        try {
+          if (cmd.name === "openVault") {
+            const url = vault.entryLink(userKey);
+            await this.trySend(userKey, `[打开保险箱录入页](${url})。链接 5 分钟内有效，可提交一次，请仅由本人使用。`, "保险箱");
+            return true;
+          }
+          const decision = vault.decide(userKey, arg.trim(), cmd.name === "approveVault");
+          const text = `保险箱申请组 ${inlineCode(decision.authId)} 的凭据 ${inlineCode(decision.name)} 已${decision.state === "approved" ? "批准" : "拒绝"}。`;
+          await this.trySend(userKey, text, "保险箱审批");
+          if (!decision.changed || !decision.ready) return true;
+          const fg = this.turns.foregroundFor(userKey);
+          const current = this.sessions.currentOf(userKey);
+          const currentContext = current && execution.contexts.bySession(userKey, current.sessionId);
+          if (fg?.contextId === decision.contextId || (!fg && currentContext?.id === decision.contextId)) {
+            this.sessions.touch(userKey);
+            void this.deliverInput(userKey, {
+              kind: "input", text: `系统保险箱审批已处理：${text} 请先查询该申请组状态，再按原任务继续。`, attachments: [],
+            }, this.users.ensureWorkspace(userKey))?.catch(() => console.error("[vault] 审批后续接失败"));
+          } else {
+            await this.trySend(userKey, "请回到原会话继续。定时任务可在原任务仍运行时领取已批准的凭据。", "保险箱审批");
+          }
+        } catch (error) {
+          await this.trySend(userKey, error instanceof VaultError ? error.message : "保险箱操作失败，请联系部署管理员。", "保险箱");
+        }
+        return true;
+      }
       case "grantOps": {
         try {
           const execution = this.execution, ops = execution?.ops;
