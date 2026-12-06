@@ -154,6 +154,7 @@ async function main(): Promise<void> {
   }
   const vault = vaultConfig && vaultStore && new VaultService({
     store: vaultStore,
+    isAdmin: user => settings.isAdmin(user),
     mayEnroll: () => enrollmentReady,
     mayEnrollRelease: (user, name) => releaseBinding?.owner === user && releaseBinding.credential === name && settings.isAdmin(user),
     origin: vaultConfig.origin,

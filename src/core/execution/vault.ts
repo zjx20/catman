@@ -1,15 +1,18 @@
 import { randomBytes } from "node:crypto";
+import { checkPersonalUpstream } from "./vault-http.js";
 import { canonicalOf } from "../commands.js";
 import { codeBlock, inlineCode } from "../markdown.js";
-import { credentialName, vaultDelivery, VaultError, type VaultMetadata, type VaultSecret, type VaultStore } from "./vault-store.js";
+import { credentialName, httpDelivery, vaultDelivery, VaultError, type VaultMetadata, type VaultSecret, type VaultStore } from "./vault-store.js";
 
 const IDLE_MS = 10 * 60_000;
 const ENTRY_MS = 5 * 60_000;
 const MAX_GROUPS = 16;
 const MAX_CREDENTIALS = 16;
+const SHARED_HTTP_OWNER = "catman:shared-http";
 export type VaultScope = { userKey: string; contextId: string };
 type Decision = "pending" | "approved" | "denied" | "used";
 interface Grant extends VaultMetadata {
+  delivery: ReturnType<typeof vaultDelivery>;
   requestId: string;
   state: Decision;
 }
@@ -41,6 +44,7 @@ export class VaultService {
     store: VaultStore; origin: string; notify: (scope: VaultScope, text: string) => void;
     notifyEnrollment?: (userKey: string, text: string) => Promise<void>;
     mayEnroll?: () => boolean;
+    isAdmin?: (userKey: string) => boolean;
     mayEnrollRelease?: (userKey: string, name: string) => boolean;
     now?: () => number;
   }) { this.now = opts.now ?? Date.now; }
@@ -73,15 +77,33 @@ export class VaultService {
     return `${this.origin}/vault/enroll#${token}${releaseName ? `/${releaseName}` : ""}`;
   }
 
-  async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"]; purpose?: "release" }> {
-    const { token, name, kind, envName, value, replace, purpose } = object(input, ["token", "name", "kind", "envName", "value", "replace", "purpose"]);
+  proxyCredential(userKey: string, scope: string, alias: string) {
+    const shared = scope === "shared";
+    if (!shared && scope !== "me") throw new VaultError("HTTP 凭据范围无效");
+    const owner = shared ? SHARED_HTTP_OWNER : userKey;
+    const purpose = shared ? "shared-http" : "http";
+    const record = this.opts.store.metadata(owner, credentialName(alias), purpose);
+    if (!record || record.delivery.kind !== "http") throw new VaultError("该范围内没有此 HTTP 凭据", 404);
+    return { delivery: record.delivery, revision: record.revision, decrypt: () => this.opts.store.decrypt(owner, record, purpose) };
+  }
+
+  async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"]; purpose?: "release"; scope?: "me" | "shared" }> {
+    const { token, name, kind, envName, value, replace, purpose, scope = kind === "http" ? "me" : undefined, upstream, inject, field } = object(input, ["token", "name", "kind", "envName", "value", "replace", "purpose", "scope", "upstream", "inject", "field"]);
     this.prune();
     const entry = typeof token === "string" ? this.entries.get(token) : undefined;
     if (typeof token !== "string" || !entry || entry.expiresAt <= this.now()) throw new VaultError("录入链接已失效，请在 Catman 重新申请", 404);
     if (entry.saving) throw new VaultError("该链接正在保存凭据", 409);
     if (replace !== undefined && typeof replace !== "boolean") throw new VaultError("替换参数无效");
     const alias = credentialName(name);
-    const delivery = vaultDelivery(kind, envName);
+    const delivery = kind === "http" ? httpDelivery(upstream, inject, field) : vaultDelivery(kind, envName);
+    const shared = scope === "shared";
+    if (delivery.kind === "http") {
+      if (scope !== "me" && !shared) throw new VaultError("请选择个人或全局共享");
+      if (shared && !this.opts.isAdmin?.(entry.userKey)) throw new VaultError("仅管理员可配置全局 HTTP 凭据", 403);
+      if (!shared && !this.opts.isAdmin?.(entry.userKey)) checkPersonalUpstream(new URL(delivery.upstream));
+    } else if (scope !== undefined || upstream !== undefined || inject !== undefined || field !== undefined) {
+      throw new VaultError("代理配置仅用于 HTTP 凭据");
+    }
     if (entry.releaseName && (purpose !== "release" || alias !== entry.releaseName)) throw new VaultError("这个链接只用于录入指定的发布专用凭据", 403);
     if (purpose !== undefined && purpose !== "release") throw new VaultError("凭据用途无效");
     if (purpose === "release" && (delivery.kind !== "ssh" || !this.opts.mayEnrollRelease?.(entry.userKey, alias))) {
@@ -89,12 +111,16 @@ export class VaultService {
     }
     entry.saving = true;
     try {
-      await this.opts.store.save(entry.userKey, alias, delivery, value, replace === true, purpose);
+      await this.opts.store.save(shared ? SHARED_HTTP_OWNER : entry.userKey, alias, delivery, value, replace === true,
+        delivery.kind === "http" ? (shared ? "shared-http" : "http") : purpose);
       this.entries.delete(token);
-      const label = purpose === "release" ? "自进化发布专用" : delivery.kind === "ssh" ? "SSH agent" : `环境变量 ${inlineCode(delivery.envName)}`;
+      let label: string;
+      if (delivery.kind === "http") label = "HTTP 代理 " + inlineCode(`${scope}/${alias}`);
+      else if (delivery.kind === "env") label = "环境变量 " + inlineCode(delivery.envName);
+      else label = purpose === "release" ? "自进化发布专用" : "SSH agent";
       void this.opts.notifyEnrollment?.(entry.userKey, `保险箱已保存凭据 ${inlineCode(alias)}，交付方式为 ${label}。`)
         .catch(() => console.error("[vault] 录入回执发送失败"));
-      return { name: alias, delivery, ...(purpose ? { purpose } : {}) };
+      return { name: alias, delivery, ...(kind === "http" ? { scope: shared ? "shared" as const : "me" as const } : {}), ...(purpose ? { purpose } : {}) };
     } finally { entry.saving = false; }
   }
 

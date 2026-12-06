@@ -11,6 +11,7 @@ import { isCodexBrokerPath } from "../core/execution/codex-broker.js";
 import type { TurnTokens } from "../core/turn-tokens.js";
 import type { VaultReleasePush } from "../core/execution/vault-release-push.js";
 import type { VaultService } from "../core/execution/vault.js";
+import { HTTP_PROXY_ROOT, proxyCaller, proxyTicket } from "../core/execution/vault-http.js";
 import { VaultError } from "../core/execution/vault-store.js";
 import type { OpsManager } from "../core/execution/ops.js";
 import { BUILTIN_ADMIN_USER_KEY } from "../core/identity.js";
@@ -29,6 +30,30 @@ export class ExecutionApi {
   constructor(readonly opts: { config: Config; contexts: ContextStore; runtimes: RuntimeManager; broker: CapabilityBroker; turns: TurnTokens; ops?: OpsManager; vault?: VaultService; releasePush?: VaultReleasePush | undefined; isAdmin: (userKey: string) => boolean }) {}
   async handle(req: IncomingMessage, res: ServerResponse, url: URL, staticAdmin: boolean): Promise<boolean> {
     const path = url.pathname;
+    if (path.startsWith(HTTP_PROXY_ROOT)) {
+      res.setHeader("cache-control", "no-store");
+      try {
+        const { runtime, scope, name, suffix, native } = proxyCaller(req, url, this.opts.runtimes);
+        const vault = this.opts.vault;
+        if (!vault) throw new VaultError("保险箱未启用", 503);
+        const binding = vault.proxyCredential(runtime.userKey, scope, name);
+        if (native && (native.inject !== binding.delivery.inject || native.field !== binding.delivery.field)) {
+          throw new VaultError("票据字段不匹配", 401);
+        }
+        const secret = await binding.decrypt();
+        const trustedNetwork = scope === "shared" || this.opts.isAdmin(runtime.userKey);
+        await this.opts.broker.vaultProxy(req, res, url, suffix, secret, trustedNetwork, () => {
+          if (!this.opts.runtimes.resolve(runtime.token)) throw new VaultError("运行环境已回收", 401);
+          if (vault.proxyCredential(runtime.userKey, scope, name).revision !== binding.revision) throw new VaultError("凭据已更新，请重新请求", 409);
+          if (scope === "me" && !this.opts.isAdmin(runtime.userKey) && trustedNetwork) throw new VaultError("代理权限已变更", 403);
+        });
+      } catch (error) {
+        if (res.headersSent) res.destroy();
+        else json(res, error instanceof VaultError || error instanceof BrokerUpstreamError ? error.status : 502,
+          { error: error instanceof VaultError ? error.message : "代理上游请求失败" });
+      }
+      return true;
+    }
     if (!path.startsWith("/api/runtime/") && path !== "/api/execution" && !path.startsWith("/api/execution/")) return false;
     if (isCodexBrokerPath(path)) {
       await this.opts.broker.codex.handle(req, res, url, false);
@@ -56,8 +81,14 @@ export class ExecutionApi {
           const scope = { userKey: runtime.userKey, contextId: runtime.contextId };
           const verb = path.slice("/api/runtime/vault/".length);
           try {
+            if (verb === "proxy") {
+              const { scope, name } = await body(req);
+              vault.proxyCredential(runtime.userKey, scope, name);
+              json(res, 200, { path: HTTP_PROXY_ROOT + scope + "/" + name + "/", ticket: proxyTicket(runtime, scope, name) });
+              return true;
+            }
             if (verb !== "ask" && verb !== "status" && verb !== "use") {
-              json(res, 404, { error: "保险箱接口只提供 ask、status 和 use" }); return true;
+              json(res, 404, { error: "保险箱接口只提供 ask、status、use 和 proxy" }); return true;
             }
             const input = await body(req);
             if (verb === "ask") json(res, 200, vault.ask(scope, input));

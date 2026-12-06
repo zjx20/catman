@@ -296,3 +296,81 @@ test("CLI 保留字面命令参数，失败的 SSH 准备不执行命令", async
   await assert.rejects(runWithVaultCredentials([{ name: "bad", revision: "test", delivery: { kind: "ssh" }, value: "invalid" }],
     [process.execPath, "-e", "process.exit(91)"]), /无法加载 SSH 私钥/);
 });
+
+test("HTTP 代理范围、SDK 请求头和仅 Base URL 模式，密钥轮换及运行环境回收", async () => {
+  const f = fixture(), execution = executionFixture();
+  const isAdmin = (owner: string) => owner === alice.userKey;
+  const vault = new VaultService({ store: f.store, origin, notify() {}, isAdmin });
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), execution.runtimes, isAdmin);
+  const api = new ExecutionApi({ ...execution, vault, broker, turns: new TurnTokens(), isAdmin });
+  const requests: { url: string; headers: import("node:http").IncomingHttpHeaders; body: string }[] = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ url: req.url!, headers: req.headers, body: Buffer.concat(chunks).toString() });
+    if (req.url?.endsWith("/redirect")) res.writeHead(302, { location: "http://invalid.local/" });
+    res.end("ok");
+  });
+  const apiServer = createServer((req, res) => { void api.handle(req, res, new URL(req.url!, "http://localhost"), false); });
+  const endpoint = await listen(upstream), base = await listen(apiServer);
+  const enroll = (owner: string, fields: object) => vault.enroll({
+    token: new URL(vault.entryLink(owner)).hash.slice(1), kind: "http", name: "images", scope: "shared",
+    upstream: endpoint + "/v1", inject: "header", field: "X-Vendor-Key", value: "upstream-secret", ...fields,
+  });
+  try {
+    await assert.rejects(enroll(bob.userKey, {}), /管理员/);
+    await assert.rejects(enroll(bob.userKey, { scope: "me", upstream: "https://127.0.0.1" }), /公网/);
+    await enroll(alice.userKey, {});
+    await enroll(alice.userKey, { scope: "me", value: "personal-secret" });
+    assert.throws(() => vault.proxyCredential(bob.userKey, "me", "images"), /没有/);
+    assert.throws(() => vault.ask(alice, { authId: "test", credential: "images" }), /没有/);
+
+    const owner = await execution.runtimes.ensure(execution.contexts.chat(alice.userKey));
+    const personal = await fetch(base + "/api/runtime/vault/proxy", { method: "POST",
+      headers: { "X-Catman-Runtime": owner.token }, body: JSON.stringify({ scope: "me", name: "images" }) });
+    const personalConfig = await personal.json() as { ticket: string; path: string };
+    assert.equal((await fetch(base + personalConfig.path + "list", { headers: { authorization: "Bearer " + personalConfig.ticket } })).status, 200);
+    assert.equal(requests.at(-1)?.headers["x-vendor-key"], "personal-secret");
+    const runtime = await execution.runtimes.ensure(execution.contexts.chat(bob.userKey));
+    const issue = (scope: string) => fetch(base + "/api/runtime/vault/proxy", { method: "POST",
+      headers: { "X-Catman-Runtime": runtime.token }, body: JSON.stringify({ scope, name: "images" }) });
+    assert.equal((await issue("me")).status, 404);
+    const issued = await issue("shared");
+    assert.equal(issued.status, 200);
+    const { ticket, path } = await issued.json() as { ticket: string; path: string };
+    const call = (suffix: string, headers: Record<string, string>) => fetch(base + path + suffix, { method: "POST", headers, body: "payload" });
+    assert.equal((await call("draw", { "X-Vendor-Key": ticket })).status, 200);
+    assert.equal(requests.at(-1)?.headers["x-vendor-key"], "upstream-secret");
+    for (const urlOnly of [false, true]) {
+      const program = `const r = await fetch(new URL("draw?size=2", process.env.IMAGE_URL), {
+        method: "POST", headers: process.env.IMAGE_KEY ? { Authorization: "Bearer "+process.env.IMAGE_KEY } : {},
+        body:"image-body" }); console.log(await r.text()); process.exitCode=r.ok && !process.env.CATMAN_RUNTIME_TOKEN ? 0 : 1`;
+      const cli = spawn(process.execPath, ["--import", "tsx", "src/core/execution/vault-cli.ts",
+        "proxy", "shared/images", "--base-url-env", "IMAGE_URL", ...(urlOnly ? [] : ["--api-key-env", "IMAGE_KEY"]),
+        "--", process.execPath, "--input-type=module", "-e", program], {
+        env: { ...process.env, CATMAN_API_BASE: base, CATMAN_RUNTIME_TOKEN: runtime.token }, stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "", err = ""; cli.stdout.on("data", c => { out += c; }); cli.stderr.on("data", c => { err += c; });
+      assert.equal((await once(cli, "close"))[0], 0, err);
+      assert.equal(out.trim(), "ok");
+      const received = requests.at(-1)!;
+      assert.equal(received.url, "/v1/draw?size=2");
+      assert.equal(received.body, "image-body");
+      assert.equal(received.headers["x-vendor-key"], "upstream-secret");
+      assert.equal(received.headers.authorization, undefined);
+      assert.equal(received.headers["x-catman-runtime"], undefined);
+    }
+    await enroll(alice.userKey, { replace: true, inject: "query", field: "apikey", value: "rotated" });
+    assert.equal((await call("list?apikey=" + ticket, {})).status, 200);
+    assert.equal(requests.at(-1)?.url, "/v1/list?apikey=rotated");
+    await enroll(alice.userKey, { replace: true, inject: "bearer" });
+    assert.equal((await call("list", { "X-API-Key": ticket })).status, 200);
+    assert.equal(requests.at(-1)?.headers.authorization, "Bearer upstream-secret");
+    assert.equal((await call("redirect", { "X-API-Key": ticket })).status, 502);
+    const count = requests.length;
+    assert.equal((await fetch(base + path.replace("shared", "me"), { headers: { authorization: "Bearer " + ticket } })).status, 401);
+    await execution.runtimes.stop(runtime.contextId, "fixture", true);
+    assert.equal((await call("list", { "X-API-Key": ticket })).status, 401);
+    assert.equal(requests.length, count);
+  } finally { await close(apiServer); await close(upstream); await broker.close(); execution.cleanup(); f.clean(); }
+});

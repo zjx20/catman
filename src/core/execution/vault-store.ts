@@ -4,8 +4,9 @@ import { dirname, join } from "node:path";
 import { Decrypter, Encrypter, generateIdentity, identityToRecipient } from "age-encryption";
 import { tenantId } from "./contexts.js";
 
-export type VaultDelivery = { kind: "ssh" } | { kind: "env"; envName: string };
-export type VaultPurpose = "session" | "release";
+export interface HttpDelivery { kind: "http"; upstream: string; inject: "bearer" | "header" | "query"; field?: string }
+export type VaultDelivery = HttpDelivery | { kind: "ssh" } | { kind: "env"; envName: string };
+export type VaultPurpose = "session" | "release" | "http" | "shared-http";
 export interface VaultMetadata { name: string; revision: string; delivery: VaultDelivery }
 interface StoredCredential extends VaultMetadata { ciphertext: string }
 export interface VaultSecret extends VaultMetadata { value: string }
@@ -21,13 +22,28 @@ export function credentialName(value: unknown): string {
   return value;
 }
 
-export function vaultDelivery(kind: unknown, envName: unknown): VaultDelivery {
+export function vaultDelivery(kind: unknown, envName: unknown): Exclude<VaultDelivery, HttpDelivery> {
   if (kind === "ssh" && envName === undefined) return { kind };
   if (kind === "env" && typeof envName === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/.test(envName)
     && !/^(?:CATMAN_|SSH_AUTH_SOCK$|SSH_AGENT_PID$)/i.test(envName)) {
     return { kind, envName };
   }
   throw new VaultError("交付方式须为 ssh，或 env 并提供有效的环境变量名");
+}
+
+export function httpDelivery(upstream: unknown, inject: unknown, field: unknown): HttpDelivery {
+  const url = typeof upstream === "string" && upstream.length <= 2048 ? URL.parse(upstream) : null;
+  if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new VaultError("请填写固定 HTTP(S) 上游地址，不含凭据、查询串或片段");
+  }
+  if (inject === "bearer") return { kind: "http", upstream: url.href, inject };
+  if ((inject !== "header" && inject !== "query") || typeof field !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(field)) {
+    throw new VaultError("请指定注入位置和有效字段名");
+  }
+  if (inject === "header" && /^(?:host|connection|content-length|transfer-encoding|upgrade|expect|te|trailer|forwarded|via|proxy-.*|x-forwarded-.*|x-catman-.*|__proto__|constructor)$/i.test(field)) {
+    throw new VaultError("该请求头用于连接或路由，不能注入凭据");
+  }
+  return { kind: "http", upstream: url.href, inject, field: inject === "header" ? field.toLowerCase() : field };
 }
 
 function readPrivate(path: string, maxBytes: number): string | undefined {
@@ -67,7 +83,7 @@ export class VaultStore {
   constructor(private readonly dataDir: string, private readonly keyDir: string) {}
 
   private location(userKey: string, name: string, purpose: VaultPurpose): string {
-    return join(this.dataDir, tenantId(userKey), purpose === "release" ? "release" : "", `${credentialName(name)}.json`);
+    return join(this.dataDir, tenantId(userKey), purpose === "session" ? "" : purpose, `${credentialName(name)}.json`);
   }
 
   private read(userKey: string, name: string, purpose: VaultPurpose): StoredCredential | undefined {
@@ -77,7 +93,11 @@ export class VaultStore {
       const value = JSON.parse(encoded) as StoredCredential;
       if (value.name !== name || typeof value.ciphertext !== "string" || !value.ciphertext
         || typeof value.revision !== "string" || !/^[a-f0-9-]{36}$/.test(value.revision)) throw new Error();
-      return { ...value, delivery: vaultDelivery(value.delivery.kind, value.delivery.kind === "env" ? value.delivery.envName : undefined) };
+      const saved = value.delivery;
+      const delivery = saved.kind === "http"
+        ? httpDelivery(saved.upstream, saved.inject, saved.field)
+        : vaultDelivery(saved.kind, saved.kind === "env" ? saved.envName : undefined);
+      return { ...value, delivery };
     } catch {
       throw new VaultError("凭据库记录无法读取", 503);
     }
@@ -92,6 +112,8 @@ export class VaultStore {
     if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 32 * 1024 || value.includes("\0")) {
       throw new VaultError("凭据须为非空文本且不超过 32 KiB");
     }
+    if ((delivery.kind === "http") !== (purpose === "http" || purpose === "shared-http")) throw new VaultError("HTTP 凭据须独立保存");
+    if (delivery.kind === "http" && delivery.inject !== "query" && /[^\x20-\x7e]/.test(value)) throw new VaultError("HTTP 请求头凭据须为可打印 ASCII 字符");
     if (delivery.kind === "ssh") {
       if (!/^-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----\r?\n/.test(value)) throw new VaultError("请上传受 ssh-add 支持的 SSH 私钥");
       value = value.replace(/\r\n/g, "\n").replace(/\n*$/, "\n");
@@ -112,7 +134,7 @@ export class VaultStore {
       const metadata: VaultMetadata = { name, revision: randomUUID(), delivery };
       const encrypter = new Encrypter();
       encrypter.addRecipient(await identityToRecipient(identity.trim()));
-      const ciphertext = await encrypter.encrypt(JSON.stringify({ ...metadata, value, ...(purpose === "release" ? { purpose } : {}) }));
+      const ciphertext = await encrypter.encrypt(JSON.stringify({ ...metadata, value, ...(purpose === "session" ? {} : { purpose }) }));
       writePrivate(this.location(userKey, name, purpose), JSON.stringify({ ...metadata, ciphertext: Buffer.from(ciphertext).toString("base64") }));
     } finally { this.saving.delete(userKey); }
   }
@@ -136,6 +158,6 @@ export class VaultStore {
 
 
 function existsVault(root: string, userKey: string): boolean {
-  try { return readdirSync(join(root, tenantId(userKey))).some(name => name === "release" || name.endsWith(".json")); }
+  try { return readdirSync(join(root, tenantId(userKey))).some(name => ["release", "http", "shared-http"].includes(name) || name.endsWith(".json")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }

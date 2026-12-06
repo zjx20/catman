@@ -18,7 +18,7 @@ const PAGE = `<!doctype html>
   <label for="alias">凭据名</label>
   <input id="alias" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\\-]{0,63}" placeholder="github">
   <label for="kind">交付方式</label>
-  <select id="kind"><option value="ssh">SSH agent</option><option value="env">环境变量</option></select>
+  <select id="kind"><option value="ssh">SSH agent</option><option value="env">环境变量</option><option value="http">HTTP 代理</option></select>
   <div id="ssh-fields">
     <label for="ssh-value">粘贴 SSH 私钥（无口令）</label>
     <textarea id="ssh-value" rows="6" maxlength="32768" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
@@ -30,6 +30,17 @@ const PAGE = `<!doctype html>
     <input id="env-name" placeholder="DEPLOY_API_TOKEN" maxlength="128">
     <label for="value">凭据</label>
     <input id="value" type="password" maxlength="32768" autocomplete="new-password">
+  </div>
+  <div id="http-fields" hidden>
+    <label for="scope">使用范围</label>
+    <select id="scope"><option value="me">个人聊天和定时任务</option><option value="shared">全局共享（仅管理员可录入）</option></select>
+    <label for="upstream">上游 Base URL（可含固定路径）</label>
+    <input id="upstream" type="url" maxlength="2048" placeholder="https://api.example.com/v1/">
+    <label for="inject">密钥注入位置</label>
+    <select id="inject"><option value="bearer">Authorization: Bearer</option><option value="header">指定请求头</option><option value="query">指定查询参数</option></select>
+    <div id="field-row" hidden><label for="field">字段名</label><input id="field" maxlength="96"></div>
+    <label for="http-value">上游 API 密钥</label>
+    <input id="http-value" type="password" maxlength="32768" autocomplete="new-password">
   </div>
   <label class="replace"><input id="release" type="checkbox"> 自进化发布专用（须先配置绑定）</label>
   <label class="replace"><input id="replace" type="checkbox"> 替换同名凭据</label>
@@ -68,10 +79,16 @@ const value = get("value");
 const update = () => {
   const ssh = kind.value === "ssh";
   get("ssh-fields").hidden = !ssh;
-  get("env-fields").hidden = ssh;
+  const http = kind.value === "http";
+  get("env-fields").hidden = kind.value !== "env";
+  get("http-fields").hidden = !http;
+  get("upstream").disabled = !http;
+  get("upstream").required = get("http-value").required = http;
+  get("field-row").hidden = !http || get("inject").value === "bearer";
+  get("field").required = !get("field-row").hidden;
   get("release").disabled = !ssh;
   if (!ssh) get("release").checked = false;
-  envName.required = value.required = !ssh;
+  envName.required = value.required = kind.value === "env";
 };
 if (releaseName) {
   get("alias").value = releaseName;
@@ -84,6 +101,7 @@ if (releaseName) {
 update();
 if (releaseName) get("release").disabled = true;
 kind.addEventListener("change", update);
+get("inject").onchange = update;
 if (/^[a-zA-Z0-9_-]{32}$/.test(token)) button.disabled = false;
 else result.textContent = "录入链接无效，请从 Catman 重新打开链接。";
 
@@ -111,7 +129,8 @@ form.addEventListener("submit", async event => {
       body: JSON.stringify({
         token, name: get("alias").value, kind: mode, replace: get("replace").checked,
         ...(get("release").checked ? { purpose: "release" } : {}),
-        ...(mode === "env" ? { envName: envName.value, value: value.value } : { value: await readSshKey() }),
+        ...(mode === "http" ? { scope: get("scope").value, upstream: get("upstream").value, inject: get("inject").value,
+          field: get("inject").value === "bearer" ? undefined : get("field").value, value: get("http-value").value } : mode === "env" ? { envName: envName.value, value: value.value } : { value: await readSshKey() }),
       }),
     });
     const data = await response.json();
@@ -119,7 +138,7 @@ form.addEventListener("submit", async event => {
     saved = true;
     form.reset();
     form.hidden = true;
-    const delivery = data.purpose === "release" ? "自进化发布专用" : data.delivery.kind === "env" ? "环境变量 " + data.delivery.envName : "SSH agent";
+    const delivery = data.delivery.kind === "http" ? "HTTP 代理 " + data.scope + "/" + data.name : data.purpose === "release" ? "自进化发布专用" : data.delivery.kind === "env" ? "环境变量 " + data.delivery.envName : "SSH agent";
     result.textContent = "凭据「" + data.name + "」已加密保存，交付方式为 " + delivery + "。";
   } catch (error) {
     result.textContent = error.message || "保存失败，请重试。";

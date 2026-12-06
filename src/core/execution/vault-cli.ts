@@ -4,9 +4,10 @@ import { constants } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import type { VaultSecret } from "./vault-store.js";
+import { vaultDelivery, type VaultSecret } from "./vault-store.js";
 
 const USAGE = [
+  "catman-vault proxy me/NAME|shared/NAME --base-url-env VAR [--api-key-env VAR] -- COMMAND [ARG …]",
   "catman-vault ask --auth-id ID --credential NAME [--auth-kind ssh|env] [--env-name NAME]",
   "catman-vault status --auth-id ID",
   "catman-vault use --auth-id ID --credential NAME [--credential NAME …] -- COMMAND [ARG …]",
@@ -54,7 +55,7 @@ async function addIdentity(value: string, env: NodeJS.ProcessEnv): Promise<void>
 }
 
 export async function runWithVaultCredentials(secrets: VaultSecret[], [program, ...args]: string[], options?: {
-  env: NodeJS.ProcessEnv; beforeSpawn: () => void; timeout: number; onOutput?: (chunk: string) => void;
+  env: NodeJS.ProcessEnv; beforeSpawn: () => void; timeout: number; inheritStdio?: boolean; onOutput?: (chunk: string) => void;
 }): Promise<number> {
   if (!program) throw new Error(USAGE);
   const env: NodeJS.ProcessEnv = Object.assign(Object.create(null), options?.env ?? process.env);
@@ -93,7 +94,7 @@ export async function runWithVaultCredentials(secrets: VaultSecret[], [program, 
     if (interruption) return 128 + constants.signals[interruption];
     options?.beforeSpawn();
     child = spawn(program, args, {
-      env, stdio: options?.onOutput ? ["ignore", "pipe", "pipe"] : options ? "ignore" : "inherit", shell: false,
+      env, stdio: options?.onOutput ? ["ignore", "pipe", "pipe"] : options && !options.inheritStdio ? "ignore" : "inherit", shell: false,
       ...(options ? { timeout: options.timeout, killSignal: "SIGKILL" as const } : {}),
     });
     if (options?.onOutput) {
@@ -112,11 +113,44 @@ export async function runWithVaultCredentials(secrets: VaultSecret[], [program, 
   }
 }
 
+async function runProxy(argv: string[], base: string, runtimeToken: string): Promise<number> {
+  const [binding, ...args] = argv;
+  const match = /^(me|shared)\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$/.exec(binding ?? "");
+  const separator = args.indexOf("--");
+  if (!match || ![2, 4].includes(separator) || !args[separator + 1]) throw new Error(USAGE);
+  let baseVar: string | undefined, keyVar: string | undefined;
+  for (let i = 0; i < separator; i += 2) {
+    const variable = args[i + 1];
+    vaultDelivery("env", variable);
+    if (args[i] === "--base-url-env" && !baseVar) baseVar = variable;
+    else if (args[i] === "--api-key-env" && !keyVar) keyVar = variable;
+    else throw new Error(USAGE);
+  }
+  if (!baseVar || baseVar === keyVar) throw new Error(USAGE);
+  const response = await fetch(new URL("/api/runtime/vault/proxy", base), {
+    method: "POST", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(30_000),
+    headers: { "X-Catman-Runtime": runtimeToken, "content-type": "application/json" },
+    body: JSON.stringify({ scope: match[1], name: match[2] }),
+  });
+  if (!response.ok) throw new Error(`无法申请 HTTP 代理票据（${response.status}）`);
+  const { path, ticket } = await response.json() as { path: string; ticket: string };
+  const url = new URL(path, base);
+  const env = { ...process.env };
+  if (keyVar) env[keyVar] = ticket;
+  else url.pathname += "~" + ticket + "/";
+  env[baseVar] = url.href;
+  return runWithVaultCredentials([], args.slice(separator + 1), { env, beforeSpawn() {}, timeout: 0, inheritStdio: true });
+}
+
 async function main(argv: string[]): Promise<void> {
   if (!argv.length || (argv.length === 1 && ["help", "--help"].includes(argv[0]!))) { console.log(USAGE); return; }
-  const { verb, authId, credentials, command, kind, envName } = parseVaultArgs(argv);
   const base = process.env.CATMAN_API_BASE, token = process.env.CATMAN_RUNTIME_TOKEN;
   if (!base || !token) throw new Error("必须在 Catman 会话或任务的执行环境中运行");
+  if (argv[0] === "proxy") {
+    process.exitCode = await runProxy(argv.slice(1), base, token);
+    return;
+  }
+  const { verb, authId, credentials, command, kind, envName } = parseVaultArgs(argv);
   const response = await fetch(new URL(`/api/runtime/vault/${verb}`, base), {
     method: "POST", redirect: "error", cache: "no-store",
     headers: { "X-Catman-Runtime": token, "content-type": "application/json" },

@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { EnvHttpProxyAgent, request } from "undici";
+import { EnvHttpProxyAgent, request, type Dispatcher } from "undici";
+import { checkPersonalUpstream, publicUpstreamAgent } from "./vault-http.js";
+import { VaultError, type VaultSecret } from "./vault-store.js";
 import { dirname, join } from "node:path";
 import { writeJsonFileAtomic } from "../file-store.js";
 import type { RuntimeManager, RuntimeRecord } from "./runtime.js";
@@ -50,6 +52,7 @@ export class CapabilityBroker {
   private tools: SharedTools;
   private readonly sessions = new Map<string, string>();
   private readonly dispatcher = new EnvHttpProxyAgent({ noProxy: ["localhost", "127.0.0.1", process.env.NO_PROXY ?? process.env.no_proxy ?? ""].join(",") });
+  private readonly publicDispatcher = publicUpstreamAgent();
   private readonly headersTimeoutMs: number;
   private readonly bodyTimeoutMs: number;
   constructor(
@@ -69,7 +72,7 @@ export class CapabilityBroker {
     });
   }
   configure(value: SharedTools): void { this.validate(value); writeJsonFileAtomic(this.path, value, 0o600); this.tools = structuredClone(value); }
-  async close(): Promise<void> { await Promise.all([this.dispatcher.close(), this.codex.close()]); }
+  async close(): Promise<void> { await Promise.all([this.dispatcher.close(), this.publicDispatcher.close(), this.codex.close()]); }
   describe() {
     const redact = (map: Record<string, SharedEndpoint>) => Object.fromEntries(Object.entries(map).map(([name, endpoint]) => [name, {
       url: endpoint.url, adminOnly: endpoint.adminOnly ?? false, methods: endpoint.methods,
@@ -163,6 +166,30 @@ export class CapabilityBroker {
       headers["anthropic-beta"] = [headers["anthropic-beta"], "oauth-2025-04-20"].filter(Boolean).join(",");
     }
     if (sessionKey && this.sessions.has(sessionKey)) headers["mcp-session-id"] = this.sessions.get(sessionKey)!;
+    await this.forward(req, res, target, headers, this.dispatcher, sessionKey);
+  }
+
+  async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void): Promise<void> {
+    const { delivery, value: secret } = credential;
+    if (delivery.kind !== "http") throw new VaultError("需要 HTTP 代理凭据");
+    if (!["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"].includes(req.method ?? "")) throw new VaultError("请求方法无效", 405);
+    const target = new URL(delivery.upstream);
+    if (!trustedNetwork) checkPersonalUpstream(target);
+    target.pathname = target.pathname.replace(/\/$/, "") + "/" + suffix;
+    target.search = url.search;
+    const headers: Record<string, string> = Object.create(null);
+    for (const key of ["content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta", "idempotency-key"]) {
+      const value = req.headers[key];
+      if (typeof value === "string") headers[key] = value;
+    }
+    if (delivery.inject === "query") target.searchParams.set(delivery.field!, secret);
+    else if (delivery.inject === "header") headers[delivery.field!] = secret;
+    else headers.authorization = "Bearer " + secret;
+    await this.forward(req, res, target, headers, trustedNetwork ? this.dispatcher : this.publicDispatcher, undefined, validate);
+  }
+
+  private async forward(req: IncomingMessage, res: ServerResponse, target: URL, headers: Record<string, string | string[]>,
+    dispatcher: Dispatcher, sessionKey?: string, validateVault?: () => void): Promise<void> {
     let clientDisconnected = false;
     const abort = new AbortController();
     req.once("aborted", () => { clientDisconnected = true; abort.abort(); });
@@ -177,15 +204,16 @@ export class CapabilityBroker {
       for await (const chunk of req) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.length;
-        if (total > 16 * 1024 * 1024) throw new Error("代理请求体过大");
+        if (total > 16 * 1024 * 1024) throw new VaultError("代理请求体过大", 413);
         chunks.push(buf);
       }
       requestBody = Buffer.concat(chunks);
     }
+    validateVault?.();
     let response: Awaited<ReturnType<typeof request>>;
     try {
       response = await request(target, {
-        dispatcher: this.dispatcher,
+        dispatcher,
         method: req.method as "GET",
         headers,
         body: requestBody,
@@ -200,6 +228,18 @@ export class CapabilityBroker {
     if (sessionKey && response.statusCode === 404) this.sessions.delete(sessionKey);
     if (sessionKey && typeof response.headers["mcp-session-id"] === "string") this.sessions.set(sessionKey, response.headers["mcp-session-id"]);
     const responseHeaders = Object.fromEntries(Object.entries(response.headers).filter(([k]) => !["set-cookie", "connection", "transfer-encoding", "mcp-session-id"].includes(k)));
+    if (validateVault) {
+      if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {
+        response.body.on("error", () => {}).destroy();
+        throw new VaultError("上游返回重定向，已停止转发", 502);
+      }
+      // Serve application data without giving upstream content the dashboard origin's privileges.
+      for (const key of Object.keys(responseHeaders)) {
+        if (!["content-type", "content-encoding", "content-length", "retry-after"].includes(key)) delete responseHeaders[key];
+      }
+      Object.assign(responseHeaders, { "cache-control": "no-store", "referrer-policy": "no-referrer",
+        "content-security-policy": "sandbox; default-src 'none'", "x-content-type-options": "nosniff" });
+    }
     res.writeHead(response.statusCode, responseHeaders);
     await new Promise<void>((resolve, reject) => { response.body.once("error", reject); response.body.once("end", resolve); response.body.pipe(res); });
   }
