@@ -25,7 +25,7 @@ import { AcpSession, spawnAcpSubprocess } from "../src/core/execution/acp-sessio
 import { ExecutionArtifacts } from "../src/core/execution/artifacts.js";
 import { CapabilityBroker } from "../src/core/execution/broker.js";
 import { ContextStore } from "../src/core/execution/contexts.js";
-import { startLocalGeminiProbeServer } from "../src/core/execution/harness.js";
+import { codexHarness, startLocalGeminiProbeServer } from "../src/core/execution/harness.js";
 import { checkInstructions } from "../src/core/execution/instruction-check.js";
 import { RuntimeManager } from "../src/core/execution/runtime.js";
 import { TranscriptRecorder } from "../src/core/execution/transcript-recorder.js";
@@ -78,6 +78,7 @@ function send(obj) {
 }
 
 let activePrompt = false;
+let codexPromptId;
 let cancelled = false;
 let turnCounter = 0;
 let pendingPermissionResolve = null;
@@ -121,6 +122,7 @@ rl.on("line", async (line) => {
       id: msg.id,
       result: {
         protocolVersion: 1,
+        ...(mode === "codex-live" || mode === "codex-idle" ? { _meta: { steering: { supported: true } } } : {}),
         agentInfo: { name: "mock-agy", version: "1.0.0" },
         agentCapabilities: {
           loadSession: mode === "load-replay",
@@ -214,9 +216,32 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (msg.method === "_session/steering") {
+    if (mode === "codex-live") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { outcome: "injected" } });
+      send({ jsonrpc: "2.0", id: codexPromptId, result: { stopReason: "end_turn" } });
+    } else {
+      // 主 prompt 先结束；客户端须等追加请求的回执，再决定是否跟进。
+      send({ jsonrpc: "2.0", id: codexPromptId, result: { stopReason: "end_turn" } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } });
+    }
+    return;
+  }
+
   if (msg.method === "session/prompt") {
     const sessionId = msg.params.sessionId;
     turnCounter += 1;
+
+    if (mode.startsWith("codex-")) {
+      if (turnCounter === 1) {
+        codexPromptId = msg.id;
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "tool1", name: "Read" } } });
+        if (mode !== "codex-legacy") return;
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
 
     if (activePrompt && mode === "reject-steer") {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Agent busy, concurrent prompt unsupported" } });
@@ -676,7 +701,7 @@ test("AcpSession 中途补话 feed()：支持并发 steering，且被服务端�
           cwd: dir,
           env: { ...process.env, MOCK_ACP_MODE: "steer-wait", MOCK_ACP_LOG: steerLog },
         }),
-      { cwd: dir, supportsSteering: true, onClose: () => {}, stopAgent: async () => {} },
+      { cwd: dir, steeringMethod: "session/prompt", onClose: () => {}, stopAgent: async () => {} },
     );
     try {
       let steered = false;
@@ -706,7 +731,7 @@ test("AcpSession 中途补话 feed()：支持并发 steering，且被服务端�
           cwd: dir,
           env: { ...process.env, MOCK_ACP_MODE: "reject-steer" },
         }),
-      { cwd: dir, supportsSteering: true, onClose: () => {}, stopAgent: async () => {} },
+      { cwd: dir, steeringMethod: "session/prompt", onClose: () => {}, stopAgent: async () => {} },
     );
     try {
       let fed = false;
@@ -726,6 +751,51 @@ test("AcpSession 中途补话 feed()：支持并发 steering，且被服务端�
       fallbackSession.close();
     }
   });
+});
+
+test("Codex 在工具运行中注入补话，收轮或旧桥接器只顺序跟进一次", async t => {
+  for (const mode of ["codex-live", "codex-idle", "codex-legacy"]) {
+    await t.test(mode, async () => {
+      const f = executionFixture();
+      try {
+        const context = f.contexts.chat("alice");
+        const paths = f.contexts.paths(context);
+        writeMockAcpAgentScript(paths.work);
+        const wrapper = join(paths.work, "mock-codex");
+        writeFileSync(wrapper, '#!/bin/sh\nexec node "$PWD/mock-acp-agent.mjs"\n', { mode: 0o755 });
+        const log = join(paths.work, "requests.json");
+        const session = codexHarness.openSession({
+          config: f.config, context, paths, wrapperPath: wrapper,
+          env: { PATH: process.env.PATH, MOCK_ACP_LOG: log, MOCK_ACP_MODE: mode },
+          skills: [], mcpServers: {}, isAdmin: false, onStderr() {}, onClose() {},
+          onBackgroundTasksChanged() {}, onBackgroundNotice() {}, stopAgent: async () => {},
+        });
+        try {
+          const reply = await session.run({
+            prompt: "查看日志", attachments: [], signal: AbortSignal.timeout(5000),
+            onProgress: () => { assert.equal(session.feed("只看今天", []), true); },
+          });
+          assert.equal(reply.isError, false);
+          const requests = (JSON.parse(readFileSync(log, "utf8")) as any[]).map(row => row.msg);
+          const steers = requests.filter(req => req.method === "_session/steering");
+          assert.equal(steers.length, mode === "codex-legacy" ? 0 : 1);
+          if (steers.length) {
+            assert.deepEqual(steers[0].params, {
+              sessionId: "acp_sess_001", prompt: [{ type: "text", text: "只看今天" }],
+              _meta: { steering: { idleBehavior: "promptRequired" } },
+            });
+          }
+          const prompts = requests.filter(req => req.method === "session/prompt");
+          assert.deepEqual(prompts.map(req => req.params.prompt[0].text),
+            mode === "codex-live" ? ["查看日志"] : ["查看日志", "只看今天"]);
+        } finally {
+          session.close();
+        }
+      } finally {
+        f.cleanup();
+      }
+    });
+  }
 });
 
 test("AcpSession 自动放行工具权限请求，并以 -32601 拦截容器反向读写控制面文件或终端", async () => {

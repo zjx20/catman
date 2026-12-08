@@ -137,8 +137,8 @@ export interface AcpSessionOptions {
   additionalDirectories?: readonly string[];
   systemPromptAppend?: string;
   mcpServers?: Readonly<Record<string, AcpMcpServerSpec>>;
-  /** 是否允许在 `session/prompt` 运行中途并发发送 steering `session/prompt`。 */
-  supportsSteering?: boolean;
+  /** agy 支持并发 prompt，Codex 则需在握手时确认桥接器的专用扩展。 */
+  steeringMethod?: "session/prompt" | "_session/steering";
   transcript?: TranscriptRecorder;
   logLabel?: string;
   idleMs?: number;
@@ -166,6 +166,7 @@ interface PendingTurnState {
   currentMessageId?: string;
   replies: string[];
   followUps: Array<{ prompt: string; attachments: readonly Attachment[] }>;
+  promptActive: boolean;
   inFlightSteers: Set<Promise<void>>;
   toolNames: Map<string, string>;
   recordedTools: Set<string>;
@@ -244,6 +245,7 @@ export class AcpSession {
   private closed = false;
   private initPromise?: Promise<void>;
   private caps: AcpAgentCapabilities = {};
+  private steeringMethod?: AcpSessionOptions["steeringMethod"];
   private configOptions: AcpConfigOption[] = [];
   private sessionId = "";
   private replaying = false;
@@ -461,6 +463,7 @@ export class AcpSession {
         const initRes = await this.rpc<{
           protocolVersion?: number;
           agentCapabilities?: AcpAgentCapabilities;
+          _meta?: { steering?: { supported?: boolean } };
           agentInfo?: { name?: string; version?: string };
         }>("initialize", {
           protocolVersion: 1,
@@ -479,6 +482,9 @@ export class AcpSession {
           throw new Error(`不支持的 ACP 协议版本: ${initRes.protocolVersion}`);
         }
         this.caps = initRes?.agentCapabilities ?? {};
+        if (this.opts.steeringMethod === "session/prompt" || initRes?._meta?.steering?.supported === true) {
+          this.steeringMethod = this.opts.steeringMethod;
+        }
 
         const commonParams: Record<string, unknown> = {
           cwd: this.opts.cwd,
@@ -858,29 +864,25 @@ export class AcpSession {
     if (!state || this.closed || state.cancelling) return false;
     if (this.sessionId) this.opts.transcript?.recordUser(this.sessionId, prompt, attachments);
 
-    if (this.opts.supportsSteering && this.sessionId) {
+    // 先按到达顺序占位，确认已送达再移除。收轮时即使回执乱序也只补送一次。
+    const followUp = { prompt, attachments };
+    const method = this.steeringMethod;
+    if (state.promptActive && method) {
       const blocks = this.buildPromptBlocks(prompt, attachments);
-      const steerPromise = this.rpc<{ stopReason?: string }>("session/prompt", {
+      const steer = this.rpc<{ outcome?: string }>(method, {
         sessionId: this.sessionId,
         prompt: blocks,
-      })
-        .then(() => {
-          // Steering 请求在主轮结束时一并收尾，正文已在统一流中收集。
-        })
-        .catch(() => {
-          // 若服务端不支持并发 prompt（报错拒绝），转入顺序跟进队列在本回合紧接着跑完，绝不丢消息。
-          if (this.current === state && !state.cancelling && !this.closed) {
-            state.followUps.push({ prompt, attachments });
-          }
-        })
-        .finally(() => {
-          state.inFlightSteers.delete(steerPromise);
-        });
-      state.inFlightSteers.add(steerPromise);
-      return true;
+        ...(method === "_session/steering" ? { _meta: { steering: { idleBehavior: "promptRequired" } } } : {}),
+      }).then(result => {
+        if (method === "session/prompt" || result?.outcome === "injected" || result?.outcome === "startedNewTurn") {
+          state.followUps = state.followUps.filter(input => input !== followUp);
+        }
+      }).catch(() => {
+        // 旧桥接器或拒收的输入继续走顺序跟进。
+      }).finally(() => { state.inFlightSteers.delete(steer); });
+      state.inFlightSteers.add(steer);
     }
-
-    state.followUps.push({ prompt, attachments });
+    state.followUps.push(followUp);
     return true;
   }
 
@@ -897,6 +899,7 @@ export class AcpSession {
       textBuf: "",
       replies: [],
       followUps: [],
+      promptActive: false,
       inFlightSteers: new Set(),
       toolNames: new Map(),
       recordedTools: new Set(),
@@ -936,6 +939,7 @@ export class AcpSession {
               const blocks = this.buildPromptBlocks(nextPrompt.prompt, nextPrompt.attachments, nextPrompt.ambient);
               state.hadActivitySinceStep = false;
               let stopReason = "end_turn";
+              state.promptActive = true;
               try {
                 const res = await this.rpc<{ stopReason?: string }>("session/prompt", {
                   sessionId: this.sessionId,
@@ -948,6 +952,8 @@ export class AcpSession {
                 const detail = err instanceof Error ? err.message : String(err);
                 state.replies.push(detail);
                 break;
+              } finally {
+                state.promptActive = false;
               }
 
               if (state.inFlightSteers.size) {
