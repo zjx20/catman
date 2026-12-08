@@ -21,7 +21,8 @@ const model = {
   context_window: 30_000,
 };
 
-export function startCodexProbeUpstream(onPrompt: (request: unknown) => void) {
+export function startCodexProbeUpstream(onPrompt: (request: unknown) => void, modelIds = [CODEX_PROBE_MODEL]) {
+  const models = modelIds.map((slug, index) => ({ ...model, slug, priority: index + 1 }));
   return createServer(async (req, res) => {
     if (req.headers.authorization !== `Bearer ${CODEX_PROBE_PAT}`) {
       res.writeHead(401).end();
@@ -36,7 +37,7 @@ export function startCodexProbeUpstream(onPrompt: (request: unknown) => void) {
         email: null, chatgpt_account_id: accountId, chatgpt_user_id: "catman-instruction-user",
         chatgpt_plan_type: "enterprise", chatgpt_account_is_fedramp: false,
       });
-      if (path === "/model/models") return json({ models: [model] });
+      if (path === "/model/models") return json({ models });
       if (path === "/account/wham/accounts/check") return json({
         accounts: [{
           id: accountId, plan_type: "enterprise", workspace_backend_origin: "NO_CONSTRAINT",

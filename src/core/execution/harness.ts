@@ -124,7 +124,7 @@ export interface AgentHarness {
   containerEnv(paths: ContextPaths): Record<string, string>;
 
   /** 会话子进程启动时的引擎专属环境变量（通过 CapabilityBroker 代理模型流量）。 */
-  sessionEnv(apiBase: string, runtimeToken: string, paths: ContextPaths): Record<string, string>;
+  sessionEnv(apiBase: string, runtimeToken: string, paths: ContextPaths, model?: string): Record<string, string>;
 
   /** `wrapper` 在容器内经 `task-cli.js exec --` 拉起的实际命令与参数。 */
   containerCommand(input: { config: Config; releaseDir: string; isAdmin: boolean }): string[];
@@ -761,9 +761,9 @@ export const codexHarness: AgentHarness = {
 
   containerCommand() { return codexCommand(codexWorkerInstall); },
 
-  sessionEnv(apiBase, runtimeToken, paths) {
+  sessionEnv(apiBase, runtimeToken, paths, model) {
     return {
-      ...codexEnvironment(apiBase, runtimeToken, join(paths.sdk, ".codex"), codexWorkerInstall),
+      ...codexEnvironment(apiBase, runtimeToken, join(paths.sdk, ".codex"), codexWorkerInstall, model),
       CODEX_CA_CERTIFICATE: codexWorkerCa,
       // The runtime already supplies the filesystem/process sandbox. Docker hosts
       // need not support nesting Codex's Linux sandbox inside a worker.
@@ -774,11 +774,12 @@ export const codexHarness: AgentHarness = {
   async runProbe(prompt, opts, config) {
     const home = mkdtempSync(join(tmpdir(), "catman-codex-probe-"));
     const installation = codexInstall(config.mainDataDir);
+    const model = opts.model ?? config.model;
     try {
-      return await withLocalCodex(installation, home, { modelCatalogPath: join(config.dataDir, "execution", "codex-models.json") }, async spawn => {
+      return await withLocalCodex(installation, home, { model, modelCatalogPath: join(config.dataDir, "execution", "codex-models.json") }, async spawn => {
         const cwd = opts.cwd ?? home;
         const session = new AcpSession(() => spawn(cwd), {
-          cwd, model: opts.model ?? config.model, maxTurns: 1,
+          cwd, model, maxTurns: 1,
           systemPromptAppend: systemInstructionSupplement(config.persona),
           logLabel: "selfcheck", idleMs: 50, onClose: () => {}, stopAgent: async () => {},
         });

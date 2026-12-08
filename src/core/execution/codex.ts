@@ -46,8 +46,10 @@ export function codexConfig(apiBase: string, modelApiBase: string): string {
   ].join("\n");
 }
 
-export function codexEnvironment(apiBase: string, token: string, codexHome: string, installation: string): Record<string, string> {
+export function codexEnvironment(apiBase: string, token: string, codexHome: string, installation: string, model?: string): Record<string, string> {
   return {
+    // 桥接器在 thread/resume 时就检查历史模型，等 session/set_config_option 再选已经太晚。
+    ...(model ? { CODEX_CONFIG: JSON.stringify({ model }) } : {}),
     CODEX_HOME: codexHome,
     CODEX_PATH: codexBinary(installation, "codex"),
     CODEX_ACCESS_TOKEN: codexCapability(token),
@@ -60,7 +62,7 @@ export function codexEnvironment(apiBase: string, token: string, codexHome: stri
 export async function withLocalCodex<T>(
   installation: string,
   codexHome: string,
-  options: Pick<CodexBrokerOptions, "pat" | "upstream" | "modelCatalogPath">,
+  options: Pick<CodexBrokerOptions, "pat" | "upstream" | "modelCatalogPath"> & { model?: string },
   run: (spawn: (cwd: string) => AcpDuplexStreams) => Promise<T>,
 ): Promise<T> {
   const runtimeToken = randomBytes(32).toString("hex");
@@ -90,7 +92,7 @@ export async function withLocalCodex<T>(
     const env = {
       PATH: process.env.PATH, HOME: codexHome, NO_PROXY: "127.0.0.1,localhost", INITIAL_AGENT_MODE: "read-only",
       CODEX_CA_CERTIFICATE: tls.caPath,
-      ...codexEnvironment(apiBase, runtimeToken, codexHome, installation),
+      ...codexEnvironment(apiBase, runtimeToken, codexHome, installation, options.model),
     };
     return await run(cwd => {
       const child = spawnAcpSubprocess(codexCommand(installation), { cwd, env });

@@ -358,10 +358,14 @@ export class Agent {
     if (!entry) {
       const agentId = randomUUID();
       const codex = harness.id === "codex" ? this.config : undefined;
+      const configuredModel = harness.id === this.config.harness ? this.config.model : undefined;
+      const startupModel = opts.model ?? (codex?.model && e.modelCatalog
+        ? e.modelCatalog.compatibleModelFor("codex", codex.model)
+        : configuredModel);
       const env: Record<string, string | undefined> = {
         ...networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase),
         PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: paths.sdk, TZ: this.config.tz,
-        ...harness.sessionEnv(codex?.codexAccountApiBase ?? this.config.apiBase, runtime.token, paths),
+        ...harness.sessionEnv(codex?.codexAccountApiBase ?? this.config.apiBase, runtime.token, paths, startupModel),
         CATMAN_API_BASE: this.config.apiBase,
         CATMAN_SESSION_TOKEN: runtime.token, CATMAN_RUNTIME_TOKEN: runtime.token, CATMAN_AGENT_ID: agentId,
         CATMAN_CONTEXT_ID: activeContext.id, CATMAN_CONTEXT_DIR: paths.work, CATMAN_USER_PRIVATE_DIR: "/user",
@@ -381,7 +385,7 @@ export class Agent {
         session: undefined!, options: opts, harnessId: harness.id, model: opts.model, effort: opts.effort, maxTurns: opts.maxTurns, maxBudgetUsd: opts.maxBudgetUsd,
       };
       const session = harness.openSession({
-        config: effectiveConfig,
+        config: codex ? { ...effectiveConfig, model: startupModel } : effectiveConfig,
         context: activeContext,
         paths,
         wrapperPath: e.runtimes.wrapper(activeContext, runtime),

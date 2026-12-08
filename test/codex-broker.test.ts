@@ -13,6 +13,7 @@ import { codexConfig, codexEnvironment, codexInstall, withLocalCodex } from "../
 import { AcpSession } from "../src/core/execution/acp-session.js";
 import { CODEX_PROBE_MODEL, CODEX_PROBE_PAT, startCodexProbeUpstream } from "../src/core/execution/codex-probe.js";
 import { ExecutionArtifacts } from "../src/core/execution/artifacts.js";
+import { codexHarness } from "../src/core/execution/harness.js";
 import { ContextStore } from "../src/core/execution/contexts.js";
 import { checkCodexInstructions } from "../src/core/execution/instruction-check.js";
 import { RuntimeManager } from "../src/core/execution/runtime.js";
@@ -245,6 +246,9 @@ test("Codex worker mounts only the pinned installation and receives a scoped PAT
   const env = codexEnvironment(config.codexAccountApiBase, runtime.token, codexHome, "/runtime/harness/codex");
   assert.equal(env.CODEX_ACCESS_TOKEN, `at-${runtime.token}`);
   assert.equal(env.CODEX_HOME, codexHome);
+  assert.equal(env.CODEX_CONFIG, undefined);
+  const selected = codexHarness.sessionEnv(config.codexAccountApiBase, runtime.token, f.contexts.paths(context), "example-model");
+  assert.deepEqual(JSON.parse(selected.CODEX_CONFIG!), { model: "example-model" });
   assert.ok(!JSON.stringify(env).includes(process.env.CATMAN_CODEX_PAT));
   f.contexts.started(context.id, context.sdkSessionId, "codex");
   const stored = JSON.parse(readFileSync(join(config.dataDir, "execution", "contexts.json"), "utf8"));
@@ -261,25 +265,32 @@ test("native Codex PAT proxy delivers chat and cron instruction layers", { skip:
   }
 });
 
-test("native Codex resumes through a new broker capability without changing its session ID", { skip: !testInstall, timeout: 45_000 }, async () => {
+test("native Codex resumes the same session with its selected model and a new broker capability", { skip: !testInstall, timeout: 45_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "catman-codex-resume-"));
   const cwd = join(root, "work");
   mkdirSync(cwd);
   const requests: string[] = [];
-  const upstream = startCodexProbeUpstream(request => requests.push(JSON.stringify(request)));
+  const selected = "gpt-6.2-astra";
+  const upstream = startCodexProbeUpstream(request => requests.push(JSON.stringify(request)), [CODEX_PROBE_MODEL, selected]);
   try {
     const base = await listen(upstream);
     let sessionId: string | undefined;
     for (const marker of ["codex first turn marker", "codex resumed turn marker"]) {
       await withLocalCodex(testInstall!, join(root, "sdk", ".codex"), {
-        pat: () => CODEX_PROBE_PAT, upstream: { auth: base + "/auth", account: base + "/account", model: base + "/model" },
+        model: selected, pat: () => CODEX_PROBE_PAT, upstream: { auth: base + "/auth", account: base + "/account", model: base + "/model" },
       }, async spawn => {
         const session = new AcpSession(() => spawn(cwd), {
-          cwd, resumeSessionId: sessionId, model: CODEX_PROBE_MODEL,
+          cwd, resumeSessionId: sessionId, model: selected,
           onClose: () => {}, stopAgent: async () => {},
         });
         try {
-          const reply = await session.run({ prompt: marker, attachments: [], signal: AbortSignal.timeout(20_000) });
+          const notices: string[] = [];
+          const reply = await session.run({
+            prompt: marker, attachments: [], signal: AbortSignal.timeout(20_000),
+            onNotice: notice => notices.push(notice),
+          });
+          assert.equal(JSON.parse(requests.at(-1)!).model, selected);
+          assert.doesNotMatch(notices.join("\n"), /recorded with model.*resuming with/i);
           assert.equal(reply.text, "ok");
           if (sessionId) assert.equal(reply.sessionId, sessionId);
           sessionId = reply.sessionId;
