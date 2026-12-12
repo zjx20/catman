@@ -175,6 +175,132 @@ test("录入页 GET 不核销，表单限制源，成功提交只可一次", asy
   } finally { await close(server); f.clean(); }
 });
 
+function prefilledLink(notice: string) {
+  const link = new URL(notice.match(/\[打开录入页\]\(([^)]+)\)/)![1]!);
+  assert.equal(link.origin + link.pathname, origin + "/vault/enroll");
+  assert.equal(link.search, "");
+  assert.match(link.hash, /^#prefill\/[\w-]{32}$/);
+  return { hash: link.hash, token: link.hash.split("/")[1]! };
+}
+
+test("聊天 CLI 预填 HTTP 后仅向本人发链接，录入页展示固定配置并只提交密钥", async () => {
+  const f = fixture(), execution = executionFixture();
+  const isAdmin = (owner: string) => owner === alice.userKey;
+  const vault = new VaultService({ store: f.store, origin, notify() {}, isAdmin,
+    notifyEnrollment: async (owner, text) => { assert.equal(owner, alice.userKey); f.notices.push(text); } });
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), execution.runtimes, isAdmin);
+  const api = new ExecutionApi({ ...execution, vault, broker, turns: new TurnTokens(), isAdmin });
+  const control = createServer((req, res) => { void api.handle(req, res, new URL(req.url!, "http://localhost"), false); });
+  const web = createVaultWeb(vault);
+  const base = await listen(control), url = await listen(web);
+  try {
+    const chat = await execution.runtimes.ensure(execution.contexts.chat(alice.userKey));
+    const cron = await execution.runtimes.ensure(execution.contexts.cron(alice.userKey, "daily"));
+    const upstream = "https://api.example.invalid/v4/accounts/test";
+    const cli = (runtimeToken: string, ...args: string[]) => promisify(execFile)(process.execPath,
+      ["--import", "tsx", "src/core/execution/vault-cli.ts", "enroll", "http", "shared/cf", upstream, ...args],
+      { env: { PATH: process.env.PATH, CATMAN_API_BASE: base, CATMAN_RUNTIME_TOKEN: runtimeToken } });
+    await assert.rejects(cli(cron.token), /本人聊天/);
+    await assert.rejects(cli(chat.token, "bearer", "extra"), /catman-vault enroll/);
+    assert.equal(f.notices.length, 0);
+    const { stdout, stderr } = await cli(chat.token);
+    assert.deepEqual(JSON.parse(stdout), { sent: true });
+    assert.equal(stderr, "");
+    const { hash, token } = prefilledLink(f.notices[0]!);
+    const value = "synthetic-browser-secret";
+    const post = (data: object, from = origin) => fetch(url + "/vault/enroll", {
+      method: "POST", headers: { origin: from, "content-type": "application/json" }, body: JSON.stringify(data),
+    });
+    assert.equal((await post({ token, preview: true }, "https://other.invalid")).status, 403);
+    assert.equal((await post({ token, value, upstream: "https://other.invalid" })).status, 400);
+    const script = await fetch(url + "/vault/enroll.js").then(response => response.text());
+    const rows: string[] = [], requests: unknown[] = [];
+    let submit!: () => Promise<void>;
+    const form = {
+      hidden: true, reset() {},
+      addEventListener(_: string, fn: (ev: { preventDefault(): void }) => Promise<void>) {
+        submit = () => fn({ preventDefault() {} });
+      },
+    };
+    const nodes: Record<string, object> = {
+      enroll: form, kind: { value: "ssh", addEventListener() {} }, replace: { checked: true },
+      summary: { append: (...parts: { textContent: string }[]) => rows.push(...parts.map(p => p.textContent)) },
+    };
+    await runInNewContext(script, {
+      document: { getElementById: (id: string) => (nodes[id] ??= {}), createElement: () => ({}) },
+      history: { replaceState() {} }, location: { hash, pathname: "/vault/enroll" },
+      fetch: (path: string, init: RequestInit) => {
+        requests.push(JSON.parse(String(init.body)));
+        return fetch(url + path, { ...init, headers: { ...init.headers, origin } });
+      },
+    });
+    assert.equal(form.hidden, false);
+    assert.ok(rows.includes("shared/cf") && rows.includes(upstream) && rows.includes("Authorization: Bearer"));
+    assert.match(rows.join(" "), /全局共享/);
+    for (const id of ["details", "http-config", "release-row", "replace-row"]) assert.deepEqual(nodes[id], { hidden: true });
+    assert.deepEqual(nodes["http-fields"], { hidden: false });
+    Object.assign(nodes["http-value"]!, { value });
+    await submit();
+    assert.deepEqual(requests, [{ token, preview: true }, { token, value }]);
+    assert.equal(form.hidden, true);
+    assert.equal((await vault.proxyCredential(bob.userKey, "shared", "cf").decrypt()).value, value);
+    assert.equal((await post({ token, preview: true })).status, 404);
+    assert.equal((await post({ token, value })).status, 404);
+    assert.ok(!f.notices.join("").includes(value));
+  } finally { await close(control); await close(web); await broker.close(); execution.cleanup(); f.clean(); }
+});
+
+test("预填拒绝密钥、覆盖指令及越权绑定，发送失败或过期作废，保存前重新检查权限", async () => {
+  const f = fixture();
+  let now = 0, admin = false, fail = false;
+  const vault = new VaultService({ store: f.store, origin, now: () => now, notify() {}, isAdmin: () => admin,
+    notifyEnrollment: async (_, text) => { f.notices.push(text); if (fail) throw new Error("offline"); } });
+  const send = (options: object) => vault.sendPrefilledLink(alice.userKey, options);
+  const latest = () => prefilledLink(f.notices.at(-1)!).token;
+  const http = { kind: "http", name: "demo", upstream: "https://example.invalid/v1", inject: "header", field: "X-API-Key" };
+  try {
+    for (const invalid of [{ value: "secret" }, { replace: true }, { purpose: "release" }, { scope: "shared" },
+      { userKey: bob.userKey }, { upstream: "https://example.invalid/?token=secret" }, { upstream: "http://localhost" },
+      { field: "Host" }]) await assert.rejects(send({ ...http, ...invalid }));
+    await assert.rejects(send({ kind: "env", name: "test", envName: "CATMAN_RUNTIME_TOKEN" }));
+    assert.equal(f.notices.length, 0);
+    fail = true;
+    await assert.rejects(send(http), /发送失败/);
+    assert.throws(() => vault.preview({ token: latest() }), /失效/);
+    fail = false;
+    await send(http);
+    const token = latest();
+    assert.deepEqual(vault.preview({ token }), { ...http, scope: "me", field: "x-api-key" });
+    now += 300_000;
+    assert.throws(() => vault.preview({ token }), /失效/);
+    await assert.rejects(vault.enroll({ token, value: "test" }), /失效/);
+    admin = true;
+    await send({ ...http, scope: "shared" });
+    admin = false;
+    assert.throws(() => vault.preview({ token: latest() }), /仅管理员/);
+    await assert.rejects(vault.enroll({ token: latest(), value: "test" }), /仅管理员/);
+  } finally { f.clean(); }
+});
+
+test("环境变量及 SSH 预填保留个人用途，替换同名凭据仍需用户明确选择", async () => {
+  const f = fixture();
+  const vault = new VaultService({ store: f.store, origin, notify() {},
+    notifyEnrollment: async (_, text) => { f.notices.push(text); } });
+  try {
+    await f.store.save(alice.userKey, "first", first, "old", false);
+    await vault.sendPrefilledLink(alice.userKey, { name: "first", ...first });
+    const { token } = prefilledLink(f.notices[0]!);
+    assert.equal(vault.preview({ token }).kind, "env");
+    await assert.rejects(vault.enroll({ token, value: "new" }), /明确选择替换/);
+    assert.equal((await f.store.decrypt(alice.userKey, f.store.metadata(alice.userKey, "first")!)).value, "old");
+    assert.deepEqual(await vault.enroll({ token, value: "new", replace: true }), { name: "first", delivery: first });
+    await vault.sendPrefilledLink(alice.userKey, { name: "github", kind: "ssh" });
+    const ssh = { token: prefilledLink(f.notices.at(-1)!).token, value: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n" };
+    await assert.rejects(vault.enroll({ ...ssh, purpose: "release" }), /参数无效/);
+    assert.deepEqual(await vault.enroll(ssh), { name: "github", delivery: { kind: "ssh" } });
+  } finally { f.clean(); }
+});
+
 test("SSH 表单支持粘贴或上传，空值、双份输入和超长粘贴不会提交", async () => {
   const f = fixture(), vault = f.service(), server = createVaultWeb(vault);
   const url = await listen(server);

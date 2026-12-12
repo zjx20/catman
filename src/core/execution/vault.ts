@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { checkPersonalUpstream } from "./vault-http.js";
 import { canonicalOf } from "../commands.js";
 import { codeBlock, inlineCode } from "../markdown.js";
-import { credentialName, httpDelivery, vaultDelivery, VaultError, type VaultMetadata, type VaultSecret, type VaultStore } from "./vault-store.js";
+import { credentialName, httpDelivery, vaultDelivery, VaultError, type VaultDelivery, type VaultMetadata, type VaultSecret, type VaultStore } from "./vault-store.js";
 
 const IDLE_MS = 10 * 60_000;
 const ENTRY_MS = 5 * 60_000;
@@ -17,7 +17,9 @@ interface Grant extends VaultMetadata {
   state: Decision;
 }
 interface Group extends VaultScope { authId: string; touchedAt: number; grants: Map<string, Grant> }
-interface Entry { userKey: string; expiresAt: number; saving: boolean; releaseName?: string }
+const ENROLL_FIELDS = ["name", "kind", "envName", "scope", "upstream", "inject", "field"] as const;
+type Preset = { name: string; scope?: "me" | "shared" } & VaultDelivery;
+interface Entry { userKey: string; expiresAt: number; saving: boolean; releaseName?: string; preset?: Preset }
 
 function groupId(value: unknown): string {
   if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(value)) {
@@ -26,7 +28,7 @@ function groupId(value: unknown): string {
   return value;
 }
 
-function object(value: unknown, allowed: string[]): Record<string, unknown> {
+function object(value: unknown, allowed: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !allowed.includes(key))) {
     throw new VaultError("保险箱请求参数无效");
   }
@@ -64,17 +66,76 @@ export class VaultService {
   }
 
   entryLink(userKey: string, releaseName?: string): string {
-    if (this.opts.mayEnroll && !this.opts.mayEnroll()) throw new VaultError("保险箱录入页暂不可用，请联系部署管理员", 503);
     if (releaseName && !this.opts.mayEnrollRelease?.(userKey, credentialName(releaseName))) {
       throw new VaultError("该账户和凭据名称尚未绑定到自进化发布", 403);
     }
+    const token = this.issueEntry(userKey, { releaseName });
+    return `${this.origin}/vault/enroll#${token}${releaseName ? `/${releaseName}` : ""}`;
+  }
+
+  private issueEntry(userKey: string, options: Pick<Entry, "releaseName" | "preset">): string {
+    if (this.opts.mayEnroll && !this.opts.mayEnroll()) throw new VaultError("保险箱录入页暂不可用，请联系部署管理员", 503);
     this.prune();
     if ([...this.entries.values()].filter(entry => entry.userKey === userKey).length >= 4) {
       throw new VaultError("已有多个待使用的录入链接，请使用已发送的链接或等待过期", 429);
     }
     const token = randomBytes(24).toString("base64url");
-    this.entries.set(token, { userKey, expiresAt: this.now() + ENTRY_MS, saving: false, ...(releaseName ? { releaseName } : {}) });
-    return `${this.origin}/vault/enroll#${token}${releaseName ? `/${releaseName}` : ""}`;
+    this.entries.set(token, { userKey, expiresAt: this.now() + ENTRY_MS, saving: false, ...options });
+    return token;
+  }
+
+  private entry(token: unknown): Entry {
+    this.prune();
+    const entry = typeof token === "string" ? this.entries.get(token) : undefined;
+    if (!entry || entry.expiresAt <= this.now()) throw new VaultError("录入链接已失效，请在 Catman 重新申请", 404);
+    if (entry.saving) throw new VaultError("该链接正在保存凭据", 409);
+    return entry;
+  }
+
+  private target(userKey: string, fields: Partial<Record<typeof ENROLL_FIELDS[number], unknown>>) {
+    const { name, kind, envName, upstream, inject, field, scope = kind === "http" ? "me" : undefined } = fields;
+    const alias = credentialName(name);
+    if (kind !== "http") {
+      if (scope !== undefined || upstream !== undefined || inject !== undefined || field !== undefined) {
+        throw new VaultError("代理配置仅用于 HTTP 凭据");
+      }
+      return { alias, delivery: vaultDelivery(kind, envName) };
+    }
+    const delivery = httpDelivery(upstream, inject, field);
+    if (scope !== "me" && scope !== "shared") throw new VaultError("请选择个人或全局共享");
+    if (scope === "shared" && !this.opts.isAdmin?.(userKey)) throw new VaultError("仅管理员可配置全局 HTTP 凭据", 403);
+    if (scope === "me" && !this.opts.isAdmin?.(userKey)) checkPersonalUpstream(new URL(delivery.upstream));
+    return { alias, delivery, scope } as const;
+  }
+
+  // 录入链接是写入能力。只经本人渠道交付，worker 仅收到发送结果。
+  async sendPrefilledLink(userKey: string, input: unknown): Promise<void> {
+    const fields = object(input, ENROLL_FIELDS);
+    if (fields.kind === "http" && (fields.envName !== undefined || (fields.inject === "bearer" && fields.field !== undefined))) {
+      throw new VaultError("HTTP 代理参数无效");
+    }
+    const { alias, delivery, scope } = this.target(userKey, fields);
+    if (!this.opts.notifyEnrollment) throw new VaultError("保险箱通知渠道暂不可用", 503);
+    const token = this.issueEntry(userKey, { preset: { name: alias, ...delivery, scope } });
+    const url = `${this.origin}/vault/enroll#prefill/${token}`;
+    const label = scope ? `${scope}/${alias}` : alias;
+    const detail = delivery.kind === "http" ? inlineCode(new URL(delivery.upstream).origin)
+      : delivery.kind === "env" ? inlineCode(delivery.envName) : "SSH agent";
+    try {
+      await this.opts.notifyEnrollment(userKey,
+        `保险箱已预填 ${inlineCode(label)} · ${detail}\n\n[打开录入页](${url})\n\n请核对用途和目标后填写密钥。链接仅供本人使用，5 分钟内可保存一次。`);
+    } catch {
+      this.entries.delete(token);
+      throw new VaultError("录入链接发送失败，请重试", 503);
+    }
+  }
+
+  preview(input: unknown): Preset {
+    const { token } = object(input, ["token", "preview"]);
+    const entry = this.entry(token);
+    if (!entry.preset) throw new VaultError("该链接没有预填信息", 404);
+    this.target(entry.userKey, entry.preset);
+    return entry.preset;
   }
 
   proxyCredential(userKey: string, scope: string, alias: string) {
@@ -88,22 +149,14 @@ export class VaultService {
   }
 
   async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"]; purpose?: "release"; scope?: "me" | "shared" }> {
-    const { token, name, kind, envName, value, replace, purpose, scope = kind === "http" ? "me" : undefined, upstream, inject, field } = object(input, ["token", "name", "kind", "envName", "value", "replace", "purpose", "scope", "upstream", "inject", "field"]);
-    this.prune();
-    const entry = typeof token === "string" ? this.entries.get(token) : undefined;
-    if (typeof token !== "string" || !entry || entry.expiresAt <= this.now()) throw new VaultError("录入链接已失效，请在 Catman 重新申请", 404);
-    if (entry.saving) throw new VaultError("该链接正在保存凭据", 409);
+    const fields = object(input, ["token", "value", "replace", "purpose", ...ENROLL_FIELDS]);
+    const { token, value, replace, purpose } = fields;
+    if (typeof token !== "string") throw new VaultError("录入链接已失效，请在 Catman 重新申请", 404);
+    const entry = this.entry(token);
+    if (entry.preset) object(input, ["token", "value", "replace"]);
     if (replace !== undefined && typeof replace !== "boolean") throw new VaultError("替换参数无效");
-    const alias = credentialName(name);
-    const delivery = kind === "http" ? httpDelivery(upstream, inject, field) : vaultDelivery(kind, envName);
+    const { alias, delivery, scope } = this.target(entry.userKey, entry.preset ?? fields);
     const shared = scope === "shared";
-    if (delivery.kind === "http") {
-      if (scope !== "me" && !shared) throw new VaultError("请选择个人或全局共享");
-      if (shared && !this.opts.isAdmin?.(entry.userKey)) throw new VaultError("仅管理员可配置全局 HTTP 凭据", 403);
-      if (!shared && !this.opts.isAdmin?.(entry.userKey)) checkPersonalUpstream(new URL(delivery.upstream));
-    } else if (scope !== undefined || upstream !== undefined || inject !== undefined || field !== undefined) {
-      throw new VaultError("代理配置仅用于 HTTP 凭据");
-    }
     if (entry.releaseName && (purpose !== "release" || alias !== entry.releaseName)) throw new VaultError("这个链接只用于录入指定的发布专用凭据", 403);
     if (purpose !== undefined && purpose !== "release") throw new VaultError("凭据用途无效");
     if (purpose === "release" && (delivery.kind !== "ssh" || !this.opts.mayEnrollRelease?.(entry.userKey, alias))) {
@@ -120,7 +173,7 @@ export class VaultService {
       else label = purpose === "release" ? "自进化发布专用" : "SSH agent";
       void this.opts.notifyEnrollment?.(entry.userKey, `保险箱已保存凭据 ${inlineCode(alias)}，交付方式为 ${label}。`)
         .catch(() => console.error("[vault] 录入回执发送失败"));
-      return { name: alias, delivery, ...(kind === "http" ? { scope: shared ? "shared" as const : "me" as const } : {}), ...(purpose ? { purpose } : {}) };
+      return { name: alias, delivery, ...(scope ? { scope } : {}), ...(purpose ? { purpose } : {}) };
     } finally { entry.saving = false; }
   }
 

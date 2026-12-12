@@ -7,11 +7,25 @@ import { pathToFileURL } from "node:url";
 import { vaultDelivery, type VaultSecret } from "./vault-delivery.js";
 
 const USAGE = [
+  "catman-vault enroll ssh NAME",
+  "catman-vault enroll env NAME ENV_VAR",
+  "catman-vault enroll http me/NAME|shared/NAME BASE_URL [bearer|header FIELD|query FIELD]",
   "catman-vault proxy me/NAME|shared/NAME --base-url-env VAR [--api-key-env VAR] -- COMMAND [ARG …]",
   "catman-vault ask --auth-id ID --credential NAME [--auth-kind ssh|env] [--env-name NAME]",
   "catman-vault status --auth-id ID",
   "catman-vault use --auth-id ID --credential NAME [--credential NAME …] -- COMMAND [ARG …]",
 ].join("\n");
+
+function enrollmentArgs(args: string[]) {
+  const [kind, name, target, inject = "bearer", field] = args;
+  if (!name || args.length > 5) throw new Error(USAGE);
+  if (kind === "ssh" && args.length === 2) return { kind, name };
+  if (kind === "env" && target && args.length === 3) return { kind, name, envName: target };
+  const binding = /^(me|shared)\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$/.exec(name);
+  if (kind !== "http" || !binding || !target) throw new Error(USAGE);
+  if (inject === "bearer" ? field !== undefined : !["header", "query"].includes(inject) || !field) throw new Error(USAGE);
+  return { kind, scope: binding[1], name: binding[2], upstream: target, inject, field };
+}
 
 type Request = {
   verb: "ask" | "status" | "use"; authId: string; credentials: string[]; command: string[]; kind?: string; envName?: string;
@@ -150,21 +164,29 @@ async function main(argv: string[]): Promise<void> {
     process.exitCode = await runProxy(argv.slice(1), base, token);
     return;
   }
-  const { verb, authId, credentials, command, kind, envName } = parseVaultArgs(argv);
+  const request = argv[0] === "enroll"
+    ? { verb: "enroll" as const, body: enrollmentArgs(argv.slice(1)) }
+    : credentialRequest(parseVaultArgs(argv));
+  const { verb } = request;
   const response = await fetch(new URL(`/api/runtime/vault/${verb}`, base), {
     method: "POST", redirect: "error", cache: "no-store",
     headers: { "X-Catman-Runtime": token, "content-type": "application/json" },
-    body: JSON.stringify(verb === "use" ? { authId, credentials } : verb === "ask" ? { authId, credential: credentials[0], kind, envName } : { authId }),
+    body: JSON.stringify(request.body),
     signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
     const value = await response.json().catch(() => ({})) as { error?: string };
     throw new Error(value.error ?? `保险箱接口返回 ${response.status}`);
   }
-  if (verb === "use") {
+  if (request.verb === "use") {
     const secrets = await response.json() as VaultSecret[];
-    process.exitCode = await runWithVaultCredentials(secrets, command);
+    process.exitCode = await runWithVaultCredentials(secrets, request.command);
   } else console.log(JSON.stringify(await response.json()));
+}
+
+function credentialRequest({ verb, authId, credentials, command, kind, envName }: Request) {
+  const body = verb === "use" ? { authId, credentials } : verb === "ask" ? { authId, credential: credentials[0], kind, envName } : { authId };
+  return { verb, body, command };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

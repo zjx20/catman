@@ -81,6 +81,15 @@ export class ExecutionApi {
           const scope = { userKey: runtime.userKey, contextId: runtime.contextId };
           const verb = path.slice("/api/runtime/vault/".length);
           try {
+            if (verb === "enroll") {
+              const input = await body(req);
+              if (!runtimes.resolve(runtime.token)) throw new VaultError("运行环境已回收", 401);
+              const context = contexts.get(runtime.contextId);
+              if (context?.kind !== "chat" || context.userKey !== runtime.userKey) throw new VaultError("请在本人聊天中申请录入链接", 403);
+              await vault.sendPrefilledLink(runtime.userKey, input);
+              json(res, 200, { sent: true });
+              return true;
+            }
             if (verb === "proxy") {
               const { scope, name } = await body(req);
               vault.proxyCredential(runtime.userKey, scope, name);
@@ -88,7 +97,7 @@ export class ExecutionApi {
               return true;
             }
             if (verb !== "ask" && verb !== "status" && verb !== "use") {
-              json(res, 404, { error: "保险箱接口只提供 ask、status、use 和 proxy" }); return true;
+              json(res, 404, { error: "保险箱接口只提供 enroll、ask、status、use 和 proxy" }); return true;
             }
             const input = await body(req);
             if (verb === "ask") json(res, 200, vault.ask(scope, input));

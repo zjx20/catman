@@ -14,11 +14,14 @@ const PAGE = `<!doctype html>
 <script defer src="/vault/enroll.js"></script>
 <main>
 <h1>录入保险箱凭据</h1>
-<form id="enroll" method="post" autocomplete="off">
-  <label for="alias">凭据名</label>
-  <input id="alias" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\\-]{0,63}" placeholder="github">
-  <label for="kind">交付方式</label>
-  <select id="kind"><option value="ssh">SSH agent</option><option value="env">环境变量</option><option value="http">HTTP 代理</option></select>
+<form id="enroll" method="post" autocomplete="off" hidden>
+  <dl id="summary" hidden></dl>
+  <div id="details">
+    <label for="alias">凭据名</label>
+    <input id="alias" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\\-]{0,63}" placeholder="github">
+    <label for="kind">交付方式</label>
+    <select id="kind"><option value="ssh">SSH agent</option><option value="env">环境变量</option><option value="http">HTTP 代理</option></select>
+  </div>
   <div id="ssh-fields">
     <label for="ssh-value">粘贴 SSH 私钥（无口令）</label>
     <textarea id="ssh-value" rows="6" maxlength="32768" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
@@ -26,27 +29,31 @@ const PAGE = `<!doctype html>
     <input id="ssh-file" type="file">
   </div>
   <div id="env-fields" hidden>
-    <label for="env-name">环境变量名</label>
-    <input id="env-name" placeholder="DEPLOY_API_TOKEN" maxlength="128">
+    <div id="env-config">
+      <label for="env-name">环境变量名</label>
+      <input id="env-name" placeholder="DEPLOY_API_TOKEN" maxlength="128">
+    </div>
     <label for="value">凭据</label>
     <input id="value" type="password" maxlength="32768" autocomplete="new-password">
   </div>
   <div id="http-fields" hidden>
-    <label for="scope">使用范围</label>
-    <select id="scope"><option value="me">个人聊天和定时任务</option><option value="shared">全局共享（仅管理员可录入）</option></select>
-    <label for="upstream">上游 Base URL（可含固定路径）</label>
-    <input id="upstream" type="url" maxlength="2048" placeholder="https://api.example.com/v1/">
-    <label for="inject">密钥注入位置</label>
-    <select id="inject"><option value="bearer">Authorization: Bearer</option><option value="header">指定请求头</option><option value="query">指定查询参数</option></select>
-    <div id="field-row" hidden><label for="field">字段名</label><input id="field" maxlength="96"></div>
+    <div id="http-config">
+      <label for="scope">使用范围</label>
+      <select id="scope"><option value="me">个人聊天和定时任务</option><option value="shared">全局共享（仅管理员可录入）</option></select>
+      <label for="upstream">上游 Base URL（可含固定路径）</label>
+      <input id="upstream" type="url" maxlength="2048" placeholder="https://api.example.com/v1/">
+      <label for="inject">密钥注入位置</label>
+      <select id="inject"><option value="bearer">Authorization: Bearer</option><option value="header">指定请求头</option><option value="query">指定查询参数</option></select>
+      <div id="field-row" hidden><label for="field">字段名</label><input id="field" maxlength="96"></div>
+    </div>
     <label for="http-value">上游 API 密钥</label>
     <input id="http-value" type="password" maxlength="32768" autocomplete="new-password">
   </div>
-  <label class="replace"><input id="release" type="checkbox"> 自进化发布专用（须先配置绑定）</label>
-  <label class="replace"><input id="replace" type="checkbox"> 替换同名凭据</label>
+  <label class="replace" id="release-row"><input id="release" type="checkbox"> 自进化发布专用（须先配置绑定）</label>
+  <label class="replace" id="replace-row"><input id="replace" type="checkbox"> 替换同名凭据</label>
   <button id="submit" disabled>加密保存</button>
-  <noscript>此表单需要 JavaScript。</noscript>
 </form>
+<noscript>此表单需要 JavaScript。</noscript>
 <p id="result" role="status"></p>
 </main>
 </html>`;
@@ -54,6 +61,7 @@ const PAGE = `<!doctype html>
 const CSS = `
 :root { color-scheme: light dark; font: 16px system-ui,sans-serif; }
 body { margin: 0; }
+[hidden] { display: none !important; }
 main { max-width: 28rem; margin: 2rem auto; padding: 0 1.25rem; }
 h1 { font-size: 1.6rem; }
 label, input:not([type=checkbox]), textarea, select, button { display: block; }
@@ -61,13 +69,20 @@ label { margin: 1rem 0 .4rem; font-weight: 600; }
 input:not([type=checkbox]), textarea, select, button { box-sizing: border-box; max-width: 100%; width: 100%; padding: .6rem; font: inherit; }
 textarea { resize: vertical; font-family: monospace; }
 .replace { font-weight: 400; }
+#summary { border-block: 1px solid #8886; padding: 1rem 0; }
+#summary dt { font-size: .875rem; opacity: .8; }
+#summary dd { margin: .25rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
+#summary dd + dt { margin-top: .9rem; }
 button { margin-top: 1.4rem; }
 #result { overflow-wrap: anywhere; }
 `;
 
 const JS = `
 const get = id => document.getElementById(id);
-const [token, releaseName] = location.hash.slice(1).split("/");
+const [first, second] = location.hash.slice(1).split("/");
+const prefilled = first === "prefill";
+const token = prefilled ? second : first;
+const releaseName = prefilled ? undefined : second;
 history.replaceState(null, "", location.pathname);
 const form = get("enroll");
 const button = get("submit");
@@ -102,8 +117,59 @@ update();
 if (releaseName) get("release").disabled = true;
 kind.addEventListener("change", update);
 get("inject").onchange = update;
-if (/^[a-zA-Z0-9_-]{32}$/.test(token)) button.disabled = false;
-else result.textContent = "录入链接无效，请从 Catman 重新打开链接。";
+async function post(data) {
+  const response = await fetch(location.pathname, {
+    method: "POST", cache: "no-store", credentials: "omit",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    if (response.status === 409) get("replace-row").hidden = false;
+    throw new Error(payload.error);
+  }
+  return payload;
+}
+
+function showPreset(data) {
+  const summary = get("summary");
+  function row(label, text) {
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = text;
+    summary.append(term, detail);
+  }
+  kind.value = data.kind;
+  update();
+  get("replace").checked = false;
+  for (const id of ["details", "env-config", "http-config", "release-row", "replace-row"]) get(id).hidden = true;
+  for (const id of ["alias", "kind", "env-name", "scope", "upstream", "inject", "field", "release"]) get(id).disabled = true;
+  row("凭据名", data.scope ? data.scope + "/" + data.name : data.name);
+  if (data.kind === "http") {
+    row("使用范围", data.scope === "shared" ? "全局共享，所有用户均可调用" : "仅你的聊天和定时任务");
+    row("上游 Base URL", data.upstream);
+    row("密钥注入位置", data.inject === "bearer" ? "Authorization: Bearer" :
+      (data.inject === "header" ? "请求头 " : "查询参数 ") + data.field);
+  } else {
+    row("交付方式", data.kind === "env" ? "环境变量 " + data.envName : "SSH agent");
+  }
+  summary.hidden = false;
+}
+
+async function openForm() {
+  if (!/^[a-zA-Z0-9_-]{32}$/.test(token)) {
+    result.textContent = "录入链接无效，请从 Catman 重新打开链接。";
+    return;
+  }
+  if (prefilled) {
+    result.textContent = "正在读取预填信息…";
+    showPreset(await post({ token, preview: true }));
+    result.textContent = "";
+  }
+  form.hidden = false;
+  button.disabled = false;
+}
 
 async function readSshKey() {
   const pasted = get("ssh-value").value.trim();
@@ -118,23 +184,28 @@ async function readSshKey() {
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
+  if (button.disabled) return;
   button.disabled = true;
   result.textContent = "正在加密保存…";
   let saved = false;
   try {
     const mode = kind.value;
-    const response = await fetch(location.pathname, {
-      method: "POST", cache: "no-store", credentials: "omit",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        token, name: get("alias").value, kind: mode, replace: get("replace").checked,
-        ...(get("release").checked ? { purpose: "release" } : {}),
-        ...(mode === "http" ? { scope: get("scope").value, upstream: get("upstream").value, inject: get("inject").value,
-          field: get("inject").value === "bearer" ? undefined : get("field").value, value: get("http-value").value } : mode === "env" ? { envName: envName.value, value: value.value } : { value: await readSshKey() }),
-      }),
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error);
+    const secret = mode === "ssh" ? await readSshKey() : mode === "env" ? value.value : get("http-value").value;
+    const input = { token, value: secret };
+    if (!get("replace-row").hidden && get("replace").checked) input.replace = true;
+    if (!prefilled) {
+      input.name = get("alias").value;
+      input.kind = mode;
+      if (get("release").checked) input.purpose = "release";
+      if (mode === "env") input.envName = envName.value;
+      if (mode === "http") {
+        input.scope = get("scope").value;
+        input.upstream = get("upstream").value;
+        input.inject = get("inject").value;
+        if (input.inject !== "bearer") input.field = get("field").value;
+      }
+    }
+    const data = await post(input);
     saved = true;
     form.reset();
     form.hidden = true;
@@ -146,6 +217,8 @@ form.addEventListener("submit", async event => {
     if (!saved) button.disabled = false;
   }
 });
+
+openForm().catch(error => { result.textContent = error.message || "无法读取预填信息，请重新打开链接。"; });
 `;
 
 function reply(res: ServerResponse, status: number, type: string, body: string): void {
@@ -182,7 +255,13 @@ export function createVaultWeb(vault: VaultService): ReturnType<typeof createSer
     if (req.headers.origin !== vault.origin || req.headers["content-type"] !== "application/json") {
       return json(403, { error: "请从保险箱录入页提交" });
     }
-    try { json(201, await vault.enroll(await entryBody(req))); }
+    try {
+      const input = await entryBody(req);
+      if (input && typeof input === "object" && "preview" in input && input.preview === true) {
+        return json(200, vault.preview(input));
+      }
+      json(201, await vault.enroll(input));
+    }
     catch (error) {
       if (error instanceof VaultError) json(error.status, { error: error.message });
       else json(503, { error: "保险箱保存失败，请联系部署管理员" });

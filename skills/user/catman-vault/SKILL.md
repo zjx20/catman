@@ -1,11 +1,37 @@
 ---
 name: catman-vault
-description: Use a user's Catman vault credential for a Git push over SSH, an API token, or a command that needs several credentials, with user approval, or access a registered HTTP service through a runtime-scoped proxy.
+description: 在 Catman 保险箱预填录入或更新 SSH 私钥、环境变量、HTTP API 密钥。经用户审批使用凭据执行 Git 推送等命令，或通过运行环境的 HTTP 代理调用已登记的服务。
 ---
 
 # Catman 保险箱
 
-用 `/runtime/bin/catman-vault` 为已确定的任务申请凭据。用户通过 Catman 的 `/保险箱录入` 打开网页录入。聊天中只询问凭据名，不让用户粘贴密钥或令牌。
+用 `/runtime/bin/catman-vault` 为已确定的任务申请凭据。密钥、私钥和令牌只由用户在录入页填写，不在聊天里索取，也不要放进命令、URL 或预填字段。
+
+## 预填录入
+
+用户提出新增或更新凭据时，在本人聊天中用 `enroll` 预填。根据用户要求和可信配置确定凭据名、交付方式及目标地址，只询问缺少的非敏感信息。HTTP 默认用个人范围 `me/`。仅当管理员明确要让所有用户调用时，才用 `shared/`。
+
+SSH 私钥和环境变量示例
+
+```sh
+/runtime/bin/catman-vault enroll ssh github
+```
+
+```sh
+/runtime/bin/catman-vault enroll env deploy DEPLOY_API_TOKEN
+```
+
+HTTP 默认使用 Bearer。也可在地址后写 `header 字段名` 或 `query 参数名`。Base URL 须包含服务需要的固定路径，不能含账号密码、查询串或片段。
+
+```sh
+/runtime/bin/catman-vault enroll http me/images https://api.example.com/v1 header X-API-Key
+```
+
+```sh
+/runtime/bin/catman-vault enroll http shared/cnb https://browser.example.com
+```
+
+控制面向用户本人发送一次性链接。返回 `{"sent":true}` 只表示已发送。提醒用户核对页面显示的范围、地址和认证方式，5 分钟内填入密钥并保存。不要索取或转发链接。配置有误时重新预填，同名替换由用户在页面确认。用户自行填写可发 `/保险箱录入`，自进化发布专用 SSH 凭据仍走 `/设置发布密钥`。
 
 ## 申请、审批、执行
 
@@ -35,7 +61,7 @@ description: Use a user's Catman vault credential for a Git push over SSH, an AP
 
 ## HTTP 代理凭据
 
-通过 `/保险箱录入` 选择「HTTP 代理」，登记可信服务的上游 Base URL 和密钥注入方式。可以注入 Bearer、自定义请求头或查询参数。个人凭据使用 `me/名称`，供本人的聊天和 cron 使用，普通用户使用公网 HTTPS。管理员的个人绑定也可使用内网地址。管理员可以登记 `shared/名称` 供所有 worker 使用，也可以绑定内网服务。绑定授权访问填写的上游路径及其子路径，选择会妥善处理密钥的服务。
+个人凭据使用 `me/名称`，供本人的聊天和 cron 使用，普通用户使用公网 HTTPS。管理员的个人和共享绑定也可使用内网地址。绑定授权访问填写的上游路径及其子路径，选择会妥善处理密钥的服务。
 
 使用 `proxy` 启动客户端。它自动申请当前容器、当前绑定的票据，把配置放进子进程需要的变量。每次启动都可用同一调用名，无需 ask 或逐次审批。上游协议的版本前缀（如 `/v1`）按客户端的 Base URL 约定填在录入页。
 

@@ -159,7 +159,10 @@ async function main(): Promise<void> {
     mayEnrollRelease: (user, name) => releaseBinding?.owner === user && releaseBinding.credential === name && settings.isAdmin(user),
     origin: vaultConfig.origin,
     notify: (scope, text) => runtimes.notifyUser(scope.userKey, scope.contextId, text),
-    notifyEnrollment: async (userKey, text) => { await gatewayRef?.push(userKey, text, "announce"); },
+    notifyEnrollment: async (userKey, text) => {
+      if (!gatewayRef) throw new Error("渠道尚未启动");
+      await gatewayRef.push(userKey, text, "announce");
+    },
   });
   const vaultWeb = vault && createVaultWeb(vault);
   const execution = { contexts, runtimes, broker, ops, modelCatalog, vault };
