@@ -3,32 +3,17 @@ import { constants, closeSync, fstatSync, mkdirSync, openSync, readSync, readdir
 import { dirname, join } from "node:path";
 import { Decrypter, Encrypter, generateIdentity, identityToRecipient } from "age-encryption";
 import { tenantId } from "./contexts.js";
+import { vaultDelivery, VaultError, type HttpDelivery, type VaultDelivery, type VaultMetadata, type VaultSecret } from "./vault-delivery.js";
 
-export interface HttpDelivery { kind: "http"; upstream: string; inject: "bearer" | "header" | "query"; field?: string }
-export type VaultDelivery = HttpDelivery | { kind: "ssh" } | { kind: "env"; envName: string };
+export { vaultDelivery, VaultError, type HttpDelivery, type VaultDelivery, type VaultMetadata, type VaultSecret };
 export type VaultPurpose = "session" | "release" | "http" | "shared-http";
-export interface VaultMetadata { name: string; revision: string; delivery: VaultDelivery }
 interface StoredCredential extends VaultMetadata { ciphertext: string }
-export interface VaultSecret extends VaultMetadata { value: string }
-
-export class VaultError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); }
-}
 
 export function credentialName(value: unknown): string {
   if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value)) {
     throw new VaultError("凭据名须为 1–64 位字母、数字、连字符或下划线，并以字母或数字开头");
   }
   return value;
-}
-
-export function vaultDelivery(kind: unknown, envName: unknown): Exclude<VaultDelivery, HttpDelivery> {
-  if (kind === "ssh" && envName === undefined) return { kind };
-  if (kind === "env" && typeof envName === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/.test(envName)
-    && !/^(?:CATMAN_|SSH_AUTH_SOCK$|SSH_AGENT_PID$)/i.test(envName)) {
-    return { kind, envName };
-  }
-  throw new VaultError("交付方式须为 ssh，或 env 并提供有效的环境变量名");
 }
 
 export function httpDelivery(upstream: unknown, inject: unknown, field: unknown): HttpDelivery {

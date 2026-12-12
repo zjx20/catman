@@ -177,6 +177,11 @@ test("Docker 执行上下文端到端", { timeout: 240_000 }, async t => {
   const aPaths = contexts.paths(alice), bPaths = contexts.paths(bob);
   let sdkSessionId = "", sdkAgentIds: string[] = [];
 
+  await t.test("worker 只挂载编译产物时能启动保险箱 CLI", async () => {
+    const help = await docker(["exec", a.container, "catman-vault", "--help"]);
+    assert.match(help, /catman-vault use --auth-id/);
+  });
+
   const codexTestInstall = process.env.CATMAN_CODEX_TEST_INSTALL;
   await t.test("真实 Codex worker：原生 PAT broker、压缩请求和回收后续聊", { skip: !codexTestInstall }, async () => {
     cpSync(codexTestInstall!, codexInstall(root), { recursive: true, verbatimSymlinks: true });

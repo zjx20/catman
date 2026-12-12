@@ -4,7 +4,7 @@ import { constants } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { vaultDelivery, type VaultSecret } from "./vault-store.js";
+import { vaultDelivery, type VaultSecret } from "./vault-delivery.js";
 
 const USAGE = [
   "catman-vault proxy me/NAME|shared/NAME --base-url-env VAR [--api-key-env VAR] -- COMMAND [ARG …]",
