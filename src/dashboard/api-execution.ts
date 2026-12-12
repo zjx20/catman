@@ -46,7 +46,7 @@ export class ExecutionApi {
           if (!this.opts.runtimes.resolve(runtime.token)) throw new VaultError("运行环境已回收", 401);
           if (vault.proxyCredential(runtime.userKey, scope, name).revision !== binding.revision) throw new VaultError("凭据已更新，请重新请求", 409);
           if (scope === "me" && !this.opts.isAdmin(runtime.userKey) && trustedNetwork) throw new VaultError("代理权限已变更", 403);
-        });
+        }, scope === "me" ? proxyTicket(runtime, scope, name) : undefined);
       } catch (error) {
         if (res.headersSent) res.destroy();
         else json(res, error instanceof VaultError || error instanceof BrokerUpstreamError ? error.status : 502,

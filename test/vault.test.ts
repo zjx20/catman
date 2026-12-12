@@ -13,6 +13,7 @@ import { Decrypter } from "age-encryption";
 import { CapabilityBroker } from "../src/core/execution/broker.js";
 import { tenantId } from "../src/core/execution/contexts.js";
 import { parseVaultArgs, runWithVaultCredentials } from "../src/core/execution/vault-cli.js";
+import { VaultMcpSessions } from "../src/core/execution/vault-mcp.js";
 import { VaultStore } from "../src/core/execution/vault-store.js";
 import { VaultService } from "../src/core/execution/vault.js";
 import { TurnTokens } from "../src/core/turn-tokens.js";
@@ -702,4 +703,103 @@ test("固定出口模式使用部署指定代理，即使域名被 NO_PROXY 排�
     assert.equal((await call("/admin")).status, 502);
     assert.deepEqual(hits, ["issuer.example.invalid:443"]);
   } finally { await close(local); await close(proxy); await broker.close(); ex.cleanup(); f.clean(); }
+});
+
+test("个人 Bearer 的 MCP 句柄隔离并发客户端、运行环境、目标地址和密钥版本", async () => {
+  const f = fixture(), ex = executionFixture(), isAdmin = () => true;
+  const vault = new VaultService({ store: f.store, origin, notify() {}, isAdmin });
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), ex.runtimes, isAdmin);
+  const api = new ExecutionApi({ ...ex, vault, broker, turns: new TurnTokens(), isAdmin });
+  const seen: import("node:http").IncomingHttpHeaders[] = [];
+  let status = 200;
+  const upstream = createServer((req, res) => {
+    req.resume();
+    seen.push(req.headers);
+    res.statusCode = status;
+    if (!req.headers["mcp-session-id"]) res.setHeader("mcp-session-id", "upstream-" + seen.length);
+    res.setHeader("set-cookie", "private");
+    res.end("{}");
+  });
+  const control = createServer((req, res) => { void api.handle(req, res, new URL(req.url!, "http://localhost"), false); });
+  const endpoint = await listen(upstream), base = await listen(control);
+  const enroll = (scope: string, replace = false) => vault.enroll({
+    token: new URL(vault.entryLink(alice.userKey)).hash.slice(1), kind: "http", scope, name: "demo",
+    upstream: endpoint, inject: "bearer", value: "test-secret", replace,
+  });
+  async function client(token: string, scope = "me") {
+    const issued = await fetch(base + "/api/runtime/vault/proxy", { method: "POST",
+      headers: { "x-catman-runtime": token }, body: JSON.stringify({ scope, name: "demo" }) });
+    const { ticket, path } = await issued.json() as { ticket: string; path: string };
+    return (handle?: string, suffix = "mcp", extra: Record<string, string> = {}) =>
+      fetch(base + path + suffix, { method: "POST", body: "{}", headers: {
+        authorization: "Bearer " + ticket, "content-type": "application/json", "mcp-protocol-version": "2025-11-25",
+        "x-catman-vault-timeout": "600", ...(handle ? { "mcp-session-id": handle } : {}), ...extra,
+      } });
+  }
+  try {
+    await enroll("me"); await enroll("shared");
+    const r = await ex.runtimes.ensure(ex.contexts.chat(alice.userKey));
+    const chat = await client(r.token), shared = await client(r.token, "shared");
+    const cron = await client((await ex.runtimes.ensure(ex.contexts.cron(alice.userKey, "daily"))).token);
+    const first = await chat(), second = await chat();
+    const a = first.headers.get("mcp-session-id"), b = second.headers.get("mcp-session-id");
+    assert.ok(a && b && a !== b && !a.includes("upstream") && !b.includes("upstream"));
+    assert.equal(first.headers.get("set-cookie"), null);
+    assert.equal(seen[0]?.authorization, "Bearer test-secret");
+    assert.equal(seen[0]?.["x-catman-vault-timeout"], undefined);
+    assert.equal(seen[0]?.["mcp-protocol-version"], "2025-11-25");
+    assert.equal((await chat(a)).status, 200);
+    assert.equal((await chat(b)).status, 200);
+    assert.equal(seen[2]?.["mcp-session-id"], "upstream-1");
+    assert.equal(seen[3]?.["mcp-session-id"], "upstream-2");
+    assert.equal((await cron(a)).status, 404);
+    assert.equal((await chat("upstream-1")).status, 404);
+    assert.equal((await chat(a, "other/mcp")).status, 404);
+    assert.equal((await chat(a, "mcp", { "mcp-protocol-version": "invalid" })).status, 400);
+    for (const seconds of ["0", "601", "2.5"]) {
+      assert.equal((await chat(a, "mcp", { "x-catman-vault-timeout": seconds })).status, 400);
+    }
+    assert.equal(seen.length, 4);
+    for (const response of [await shared(a), await chat(a, "other")]) {
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("mcp-session-id"), null);
+    }
+    for (const h of seen.slice(4)) {
+      assert.equal(h["mcp-session-id"], undefined);
+      assert.equal(h["mcp-protocol-version"], undefined);
+    }
+    status = 404;
+    assert.equal((await chat(a)).status, 404);
+    status = 200;
+    assert.equal((await chat(a)).status, 404);
+    await enroll("me", true);
+    assert.equal((await chat(b)).status, 404);
+    assert.equal(seen.length, 7);
+  } finally { await close(control); await close(upstream); await broker.close(); ex.cleanup(); f.clean(); }
+});
+
+test("保险箱 MCP 会话有容量和空闲限制，拒绝异常响应和迟到的旧会话", t => {
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
+  const sessions = new VaultMcpSessions();
+  const begin = (handle?: string) => sessions.begin({ headers: { "mcp-session-id": handle } }, {},
+    "client", "one", new URL("https://example.invalid/mcp"));
+  assert.throws(() => begin()(200, "bad id"), /格式/);
+  assert.throws(() => begin()(200, "a".repeat(1025)), /格式/);
+  assert.throws(() => begin()(200, ["a", "b"]), /格式/);
+  const old = begin()(200, "old")!;
+  const late = begin(old);
+  begin(old)(404, undefined);
+  assert.equal(late(200, "old"), undefined);
+  assert.throws(() => begin(old), /过期/);
+  const first = begin()(200, "a")!;
+  const second = begin()(200, "b")!;
+  for (let i = 0; i < 511; i++) begin()(200, "id" + i);
+  assert.throws(() => begin(first), /过期/);
+  now += 45 * 60_000;
+  begin(second)(202, undefined);
+  now += 30 * 60_000;
+  assert.doesNotThrow(() => begin(second));
+  now += 30 * 60_000;
+  assert.throws(() => begin(second), /过期/);
 });

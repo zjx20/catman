@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Agent, EnvHttpProxyAgent, ProxyAgent, request, type Dispatcher } from "undici";
+import { VaultMcpSessions } from "./vault-mcp.js";
 import { checkPersonalUpstream, publicUpstreamAgent } from "./vault-http.js";
 import { VaultError, type VaultSecret } from "./vault-store.js";
 import { dirname, join } from "node:path";
@@ -44,6 +45,13 @@ function classifyUpstreamError(error: unknown): BrokerUpstreamError {
   return new BrokerUpstreamError(isTimeout ? 504 : 502, detail, error);
 }
 
+interface VaultForward {
+  validate: () => void;
+  jsonSecret?: { field: string; value: string };
+  mcp?: ReturnType<VaultMcpSessions["begin"]>;
+  timeoutMs?: number;
+}
+
 const NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const VAULT_REQUEST_HEADERS = [
   "content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta", "idempotency-key",
@@ -67,6 +75,7 @@ function injectJson(body: Buffer, field: string, value: string): Buffer {
 export class CapabilityBroker {
   readonly codex: CodexBroker;
   private tools: SharedTools;
+  private readonly vaultMcp = new VaultMcpSessions();
   private readonly sessions = new Map<string, string>();
   private readonly dispatcher = new EnvHttpProxyAgent({ noProxy: ["localhost", "127.0.0.1", process.env.NO_PROXY ?? process.env.no_proxy ?? ""].join(",") });
   private readonly outboundProxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY;
@@ -189,7 +198,7 @@ export class CapabilityBroker {
     await this.forward(req, res, target, headers, this.dispatcher, sessionKey);
   }
 
-  async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void): Promise<void> {
+  async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void, personalTicket?: string): Promise<void> {
     const { delivery, value: secret } = credential;
     if (delivery.kind !== "http") throw new VaultError("需要 HTTP 代理凭据");
     if (!["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"].includes(req.method ?? "")) throw new VaultError("请求方法无效", 405);
@@ -225,13 +234,27 @@ export class CapabilityBroker {
       if (!this.outboundProxy) throw new VaultError("未配置控制面出口代理", 503);
       dispatcher = this.fixedDispatcher ??= new ProxyAgent(this.outboundProxy);
     }
-    await this.forward(req, res, target, headers, dispatcher, undefined, validate,
-      json ? { field: delivery.field!, value: secret } : undefined);
+    const vault: VaultForward = { validate };
+    if (json) vault.jsonSecret = { field: delivery.field!, value: secret };
+    if (personalTicket && delivery.inject === "bearer" && req.method === "POST") {
+      if (target.pathname.endsWith("/mcp")) {
+        vault.mcp = this.vaultMcp.begin(req, headers, personalTicket, credential.revision, target);
+      }
+      // 同步生成可能超过默认的响应头超时。仅本次请求生效，不转发控制头。
+      const seconds = req.headers["x-catman-vault-timeout"];
+      if (seconds !== undefined) {
+        if (typeof seconds !== "string" || !/^[1-9]\d{0,2}$/.test(seconds) || Number(seconds) > 600) {
+          throw new VaultError("保险箱请求超时须为 1–600 秒");
+        }
+        vault.timeoutMs = Number(seconds) * 1000;
+      }
+    }
+    await this.forward(req, res, target, headers, dispatcher, undefined, vault);
   }
 
   private async forward(req: IncomingMessage, res: ServerResponse, target: URL, headers: Record<string, string | string[]>,
-    dispatcher: Dispatcher, sessionKey?: string, validateVault?: () => void,
-    jsonSecret?: { field: string; value: string }): Promise<void> {
+    dispatcher: Dispatcher, sessionKey?: string, vault?: VaultForward): Promise<void> {
+    const jsonSecret = vault?.jsonSecret;
     let clientDisconnected = false;
     const abort = new AbortController();
     req.once("aborted", () => { clientDisconnected = true; abort.abort(); });
@@ -252,7 +275,7 @@ export class CapabilityBroker {
       requestBody = Buffer.concat(chunks);
       if (jsonSecret) requestBody = injectJson(requestBody, jsonSecret.field, jsonSecret.value);
     }
-    validateVault?.();
+    vault?.validate();
     let response: Awaited<ReturnType<typeof request>>;
     try {
       response = await request(target, {
@@ -261,8 +284,8 @@ export class CapabilityBroker {
         headers,
         body: requestBody,
         signal: abort.signal,
-        headersTimeout: this.headersTimeoutMs,
-        bodyTimeout: this.bodyTimeoutMs,
+        headersTimeout: vault?.timeoutMs ?? this.headersTimeoutMs,
+        bodyTimeout: vault?.timeoutMs ?? this.bodyTimeoutMs,
       });
     } catch (error) {
       if (clientDisconnected) return;
@@ -271,7 +294,7 @@ export class CapabilityBroker {
     if (sessionKey && response.statusCode === 404) this.sessions.delete(sessionKey);
     if (sessionKey && typeof response.headers["mcp-session-id"] === "string") this.sessions.set(sessionKey, response.headers["mcp-session-id"]);
     const responseHeaders = Object.fromEntries(Object.entries(response.headers).filter(([k]) => !["set-cookie", "connection", "transfer-encoding", "mcp-session-id"].includes(k)));
-    if (validateVault) {
+    if (vault) {
       if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {
         response.body.on("error", () => {}).destroy();
         throw new VaultError("上游返回重定向，已停止转发", 502);
@@ -279,6 +302,16 @@ export class CapabilityBroker {
       // Serve application data without giving upstream content the dashboard origin's privileges.
       for (const key of Object.keys(responseHeaders)) {
         if (!VAULT_RESPONSE_HEADERS.has(key)) delete responseHeaders[key];
+      }
+      if (vault.mcp) {
+        try {
+          vault.validate();
+          const handle = vault.mcp(response.statusCode, response.headers["mcp-session-id"]);
+          if (handle) responseHeaders["mcp-session-id"] = handle;
+        } catch (error) {
+          response.body.on("error", () => {}).destroy();
+          throw error;
+        }
       }
       Object.assign(responseHeaders, { "cache-control": "no-store", "referrer-policy": "no-referrer",
         "content-security-policy": "sandbox; default-src 'none'", "x-content-type-options": "nosniff" });
