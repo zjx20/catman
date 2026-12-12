@@ -43,7 +43,7 @@ const PAGE = `<!doctype html>
       <label for="upstream">上游 Base URL（可含固定路径）</label>
       <input id="upstream" type="url" maxlength="2048" placeholder="https://api.example.com/v1/">
       <label for="inject">密钥注入位置</label>
-      <select id="inject"><option value="bearer">Authorization: Bearer</option><option value="header">指定请求头</option><option value="query">指定查询参数</option></select>
+      <select id="inject"><option value="bearer">Authorization: Bearer</option><option value="header">指定请求头</option><option value="query">指定查询参数</option><option value="json">JSON 顶层字段（仅 POST 到固定地址）</option><option value="json-proxy">JSON 顶层字段（固定 HTTPS 地址，强制出口代理，仅管理员）</option></select>
       <div id="field-row" hidden><label for="field">字段名</label><input id="field" maxlength="96"></div>
     </div>
     <label for="http-value">上游 API 密钥</label>
@@ -150,7 +150,7 @@ function showPreset(data) {
     row("使用范围", data.scope === "shared" ? "全局共享，所有用户均可调用" : "仅你的聊天和定时任务");
     row("上游 Base URL", data.upstream);
     row("密钥注入位置", data.inject === "bearer" ? "Authorization: Bearer" :
-      (data.inject === "header" ? "请求头 " : "查询参数 ") + data.field);
+      (data.inject === "header" ? "请求头 " : data.inject === "json-proxy" ? "固定地址 POST 经出口代理注入 JSON 字段 " : data.inject === "json" ? "固定地址 POST 的 JSON 顶层字段 " : "查询参数 ") + data.field);
   } else {
     row("交付方式", data.kind === "env" ? "环境变量 " + data.envName : "SSH agent");
   }

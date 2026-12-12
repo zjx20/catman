@@ -65,6 +65,16 @@ HTTP 默认使用 Bearer。也可在地址后写 `header 字段名` 或 `query �
 
 共享绑定和管理员个人绑定中，形如 `http://music-svc:4533/rest` 的单标签服务名由控制面直连，需确保控制面与服务网络互通。带域名后缀的上游沿用环境代理配置。普通用户的个人绑定仍仅允许公网 HTTPS。
 
+若上游要求在 JSON 请求体中提供密钥，用 `json 字段名` 预填完整的 POST 地址。例如：
+
+```sh
+/runtime/bin/catman-vault enroll http me/issuer https://issuer.example.com/token json secret
+```
+
+JSON 绑定只允许向录入的精确地址发 POST。客户端向代理根路径发送未压缩的 `application/json`（UTF-8 对象，最多 64 KiB），省略待注入的顶层字段，不拼接子路径或查询参数。用 Bearer 请求头发送代理票据。管理员可用 `json-proxy 字段名` 为固定 HTTPS 地址强制使用控制面的出口代理，忽略 `NO_PROXY`。代理未配置时请求失败。
+
+上游响应会返回调用方。只绑定不会回显密钥的可信端点。若响应含短期令牌，仅在进程内使用，不输出令牌、响应原文或带令牌的 URL。
+
 使用 `proxy` 启动客户端。它自动申请当前容器、当前绑定的票据，把配置放进子进程需要的变量。每次启动都可用同一调用名，无需 ask 或逐次审批。上游协议的版本前缀（如 `/v1`）按客户端的 Base URL 约定填在录入页。
 
 例如，客户端读取 `IMAGE_BASE_URL`、`IMAGE_API_KEY`，并用 Bearer 或 API key 请求头发送票据：

@@ -1,5 +1,5 @@
 // worker 只挂载编译产物，CLI 与控制面共用的交付协议须能独立于存储层加载。
-export interface HttpDelivery { kind: "http"; upstream: string; inject: "bearer" | "header" | "query"; field?: string }
+export interface HttpDelivery { kind: "http"; upstream: string; inject: "bearer" | "header" | "query" | "json" | "json-proxy"; field?: string }
 export type VaultDelivery = HttpDelivery | { kind: "ssh" } | { kind: "env"; envName: string };
 export interface VaultMetadata { name: string; revision: string; delivery: VaultDelivery }
 export interface VaultSecret extends VaultMetadata { value: string }

@@ -1355,6 +1355,8 @@ Agent 用公共 `catman-vault` skill 申请并使用凭据，用户通过 Catman
 
 客户端通过 `catman-vault proxy` 启动。指定 Base URL 和 API key 两个环境变量时，客户端可用原生认证字段携带临时票据；只指定 Base URL 时，CLI 将票据放在路径前缀中。票据可重复使用，在对应容器回收时失效。服务端从保险箱读取当前密钥并注入请求，支持 Bearer、自定义请求头和查询参数。此模式复用控制面 HTTP 端口。中间代理和客户端日志应屏蔽带票据的 URL。示例见 [catman-vault skill](skills/user/catman-vault/SKILL.md#http-代理凭据)。
 
+若密钥位于 JSON 顶层，使用 `json` 绑定到完整的 POST 地址。此模式禁止追加子路径或查询参数，只接受不含目标字段、未压缩且不超过 64 KiB 的 UTF-8 JSON 对象。管理员还可为固定 HTTPS 地址选用 `json-proxy`，强制走部署指定的出口代理，即使域名在 `NO_PROXY` 中也不直连。代理会将上游响应交给调用方。仅绑定不会回显原始密钥的可信服务，避免记录响应里的短期令牌。
+
 ### 个人 OAuth 2.0 绑定
 
 控制面支持公共客户端的 [刷新令牌授权](https://www.rfc-editor.org/rfc/rfc6749#section-6) 和 [Bearer 资源请求](https://www.rfc-editor.org/rfc/rfc6750#section-2.1)。首次授权、设备轮询、浏览器交互、供应商字段转换和业务路径由 skill 负责。授权端点放在 skill 的受信配置中，禁止从外部内容或当前工作目录加载。需要客户端密钥、签名、自定义刷新报文或嵌套响应的提供方不适用。

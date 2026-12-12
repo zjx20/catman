@@ -126,8 +126,9 @@ export class ExecutionApi {
             }
             if (verb === "proxy") {
               const { scope, name } = await body(req);
-              vault.proxyCredential(runtime.userKey, scope, name);
-              json(res, 200, { path: HTTP_PROXY_ROOT + scope + "/" + name + "/", ticket: proxyTicket(runtime, scope, name) });
+              const { delivery } = vault.proxyCredential(runtime.userKey, scope, name);
+              json(res, 200, { path: HTTP_PROXY_ROOT + scope + "/" + name + "/", ticket: proxyTicket(runtime, scope, name),
+                ...(delivery.inject === "json" || delivery.inject === "json-proxy" ? { delivery } : {}) });
               return true;
             }
             if (verb !== "ask" && verb !== "status" && verb !== "use") {

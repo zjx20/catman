@@ -106,6 +106,7 @@ export class VaultService {
     const delivery = httpDelivery(upstream, inject, field);
     if (scope !== "me" && scope !== "shared") throw new VaultError("请选择个人或全局共享");
     if (scope === "shared" && !this.opts.isAdmin?.(userKey)) throw new VaultError("仅管理员可配置全局 HTTP 凭据", 403);
+    if (delivery.inject === "json-proxy" && !this.opts.isAdmin?.(userKey)) throw new VaultError("仅管理员可以指定控制面出口代理", 403);
     if (scope === "me" && !this.opts.isAdmin?.(userKey)) checkPersonalUpstream(new URL(delivery.upstream));
     return { alias, delivery, scope } as const;
   }

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { Agent, EnvHttpProxyAgent, request, type Dispatcher } from "undici";
+import { Agent, EnvHttpProxyAgent, ProxyAgent, request, type Dispatcher } from "undici";
 import { checkPersonalUpstream, publicUpstreamAgent } from "./vault-http.js";
 import { VaultError, type VaultSecret } from "./vault-store.js";
 import { dirname, join } from "node:path";
@@ -54,12 +54,23 @@ const VAULT_RESPONSE_HEADERS = new Set([
   "x-browser-ms-used", "x-archive-sha256", "x-archive-bytes",
 ]);
 
+// JSON 注入只处理小型单对象。重建请求体，避免字符串替换、重复字段和解析错误泄露密钥。
+function injectJson(body: Buffer, field: string, value: string): Buffer {
+  try {
+    const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (!data || typeof data !== "object" || Array.isArray(data) || Object.hasOwn(data, field)) throw new Error();
+    return Buffer.from(JSON.stringify({ ...data, [field]: value }));
+  } catch { throw new VaultError("需要 UTF-8 JSON 对象，且不能提交由保险箱注入的字段"); }
+}
+
 /** Secrets stay in the control plane. A worker gets permission to invoke a named service. */
 export class CapabilityBroker {
   readonly codex: CodexBroker;
   private tools: SharedTools;
   private readonly sessions = new Map<string, string>();
   private readonly dispatcher = new EnvHttpProxyAgent({ noProxy: ["localhost", "127.0.0.1", process.env.NO_PROXY ?? process.env.no_proxy ?? ""].join(",") });
+  private readonly outboundProxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY;
+  private fixedDispatcher?: ProxyAgent;
   private readonly publicDispatcher = publicUpstreamAgent();
   private readonly serviceDispatcher = new Agent();
   private readonly headersTimeoutMs: number;
@@ -81,7 +92,7 @@ export class CapabilityBroker {
     });
   }
   configure(value: SharedTools): void { this.validate(value); writeJsonFileAtomic(this.path, value, 0o600); this.tools = structuredClone(value); }
-  async close(): Promise<void> { await Promise.all([this.dispatcher.close(), this.publicDispatcher.close(), this.serviceDispatcher.close(), this.codex.close()]); }
+  async close(): Promise<void> { await Promise.all([this.dispatcher.close(), this.fixedDispatcher?.close(), this.publicDispatcher.close(), this.serviceDispatcher.close(), this.codex.close()]); }
   describe() {
     const redact = (map: Record<string, SharedEndpoint>) => Object.fromEntries(Object.entries(map).map(([name, endpoint]) => [name, {
       url: endpoint.url, adminOnly: endpoint.adminOnly ?? false, methods: endpoint.methods,
@@ -184,8 +195,18 @@ export class CapabilityBroker {
     if (!["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"].includes(req.method ?? "")) throw new VaultError("请求方法无效", 405);
     const target = new URL(delivery.upstream);
     if (!trustedNetwork) checkPersonalUpstream(target);
-    target.pathname = target.pathname.replace(/\/$/, "") + "/" + suffix;
-    target.search = url.search;
+    const json = delivery.inject === "json" || delivery.inject === "json-proxy";
+    if (json) {
+      // 固定完整端点，不附加斜杠、子路径或查询参数。
+      if (req.method !== "POST") throw new VaultError("JSON 注入仅支持 POST", 405);
+      if (suffix || url.search) throw new VaultError("JSON 注入必须使用绑定的固定地址");
+      if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "") || req.headers["content-encoding"]) {
+        throw new VaultError("JSON 注入只接受未压缩的 application/json", 415);
+      }
+    } else {
+      target.pathname = target.pathname.replace(/\/$/, "") + "/" + suffix;
+      target.search = url.search;
+    }
     const headers: Record<string, string> = Object.create(null);
     for (const key of VAULT_REQUEST_HEADERS) {
       const value = req.headers[key];
@@ -193,16 +214,24 @@ export class CapabilityBroker {
     }
     if (delivery.inject === "query") target.searchParams.set(delivery.field!, secret);
     else if (delivery.inject === "header") headers[delivery.field!] = secret;
-    else headers.authorization = "Bearer " + secret;
+    else if (delivery.inject === "bearer") headers.authorization = "Bearer " + secret;
     // Docker 单标签服务名由本机网络解析，避免把内网请求送给外网代理。
     // 非管理员个人绑定始终使用带公网地址检查的 dispatcher。
-    const dispatcher = !trustedNetwork ? this.publicDispatcher
+    let dispatcher: Dispatcher = !trustedNetwork ? this.publicDispatcher
       : /^[a-z0-9][a-z0-9_-]*$/i.test(target.hostname) ? this.serviceDispatcher : this.dispatcher;
-    await this.forward(req, res, target, headers, dispatcher, undefined, validate);
+    // 只有管理员显式绑定的固定 HTTPS 端点可以忽略 NO_PROXY，调用方不能指定代理。
+    if (delivery.inject === "json-proxy") {
+      if (!trustedNetwork || target.protocol !== "https:") throw new VaultError("固定出口代理权限无效", 403);
+      if (!this.outboundProxy) throw new VaultError("未配置控制面出口代理", 503);
+      dispatcher = this.fixedDispatcher ??= new ProxyAgent(this.outboundProxy);
+    }
+    await this.forward(req, res, target, headers, dispatcher, undefined, validate,
+      json ? { field: delivery.field!, value: secret } : undefined);
   }
 
   private async forward(req: IncomingMessage, res: ServerResponse, target: URL, headers: Record<string, string | string[]>,
-    dispatcher: Dispatcher, sessionKey?: string, validateVault?: () => void): Promise<void> {
+    dispatcher: Dispatcher, sessionKey?: string, validateVault?: () => void,
+    jsonSecret?: { field: string; value: string }): Promise<void> {
     let clientDisconnected = false;
     const abort = new AbortController();
     req.once("aborted", () => { clientDisconnected = true; abort.abort(); });
@@ -217,10 +246,11 @@ export class CapabilityBroker {
       for await (const chunk of req) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.length;
-        if (total > 16 * 1024 * 1024) throw new VaultError("代理请求体过大", 413);
+        if (total > (jsonSecret ? 64 * 1024 : 16 * 1024 * 1024)) throw new VaultError("代理请求体过大", 413);
         chunks.push(buf);
       }
       requestBody = Buffer.concat(chunks);
+      if (jsonSecret) requestBody = injectJson(requestBody, jsonSecret.field, jsonSecret.value);
     }
     validateVault?.();
     let response: Awaited<ReturnType<typeof request>>;

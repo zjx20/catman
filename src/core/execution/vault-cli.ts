@@ -9,7 +9,7 @@ import { vaultDelivery, type VaultSecret } from "./vault-delivery.js";
 const USAGE = [
   "catman-vault enroll ssh NAME",
   "catman-vault enroll env NAME ENV_VAR",
-  "catman-vault enroll http me/NAME|shared/NAME BASE_URL [bearer|header FIELD|query FIELD]",
+  "catman-vault enroll http me/NAME|shared/NAME BASE_URL [bearer|header FIELD|query FIELD|json FIELD|json-proxy FIELD]",
   "catman-vault proxy me/NAME|shared/NAME --base-url-env VAR [--api-key-env VAR] -- COMMAND [ARG …]",
   "catman-vault ask --auth-id ID --credential NAME [--auth-kind ssh|env] [--env-name NAME]",
   "catman-vault status --auth-id ID",
@@ -23,7 +23,7 @@ function enrollmentArgs(args: string[]) {
   if (kind === "env" && target && args.length === 3) return { kind, name, envName: target };
   const binding = /^(me|shared)\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$/.exec(name);
   if (kind !== "http" || !binding || !target) throw new Error(USAGE);
-  if (inject === "bearer" ? field !== undefined : !["header", "query"].includes(inject) || !field) throw new Error(USAGE);
+  if (inject === "bearer" ? field !== undefined : !["header", "query", "json", "json-proxy"].includes(inject) || !field) throw new Error(USAGE);
   return { kind, scope: binding[1], name: binding[2], upstream: target, inject, field };
 }
 

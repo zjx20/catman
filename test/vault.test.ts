@@ -248,6 +248,11 @@ test("聊天 CLI 预填 HTTP 后仅向本人发链接，录入页展示固定配
     assert.equal((await post({ token, preview: true })).status, 404);
     assert.equal((await post({ token, value })).status, 404);
     assert.ok(!f.notices.join("").includes(value));
+    await cli(chat.token, "json-proxy", "secret");
+    const preset = prefilledLink(f.notices.at(-1)!);
+    const config = vault.preview({ token: preset.token, preview: true });
+    assert.deepEqual(config, { kind: "http", scope: "shared", name: "cf", upstream, inject: "json-proxy", field: "secret" });
+    assert.match(script, /固定地址 POST 经出口代理注入 JSON 字段/);
   } finally { await close(control); await close(web); await broker.close(); execution.cleanup(); f.clean(); }
 });
 
@@ -612,4 +617,89 @@ test("可信保险箱绑定直连单标签服务名，外部域名仍走环境�
     await close(server); await broker.close(); await close(upstream); await close(proxy);
     execution.cleanup(); f.clean();
   }
+});
+
+test("个人 JSON 绑定只向完整端点 POST，聊天和 cron 都能换取令牌，不转发票据或覆盖字段", async () => {
+  const f = fixture(), execution = executionFixture();
+  const isAdmin = (owner: string) => owner === alice.userKey;
+  const vault = new VaultService({ store: f.store, origin, notify() {}, isAdmin });
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), execution.runtimes, isAdmin);
+  const api = new ExecutionApi({ ...execution, vault, broker, turns: new TurnTokens(), isAdmin });
+  const calls: { url: string; headers: import("node:http").IncomingHttpHeaders; body: string }[] = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push({ url: req.url!, headers: req.headers, body: Buffer.concat(chunks).toString() });
+    res.end('{"access_token":"short"}');
+  });
+  const control = createServer((req, res) => { void api.handle(req, res, new URL(req.url!, "http://localhost"), false); });
+  const endpoint = await listen(upstream) + "/issue", base = await listen(control);
+  const value = 'fixture-密钥+"\\&';
+  const enroll = (owner: string, options: object) => vault.enroll({
+    token: new URL(vault.entryLink(owner)).hash.slice(1), kind: "http", scope: "me", name: "demo",
+    upstream: endpoint, inject: "json", field: "secret", value, ...options,
+  });
+  try {
+    await assert.rejects(enroll(alice.userKey, { field: "constructor" }), /JSON/);
+    await assert.rejects(enroll(alice.userKey, { inject: "json-proxy" }), /HTTPS/);
+    await assert.rejects(enroll(bob.userKey, { inject: "json-proxy", upstream: "https://example.invalid/" }), /管理员/);
+    await enroll(alice.userKey, {});
+    const chat = await execution.runtimes.ensure(execution.contexts.chat(alice.userKey));
+    const cron = await execution.runtimes.ensure(execution.contexts.cron(alice.userKey, "daily"));
+    for (const r of [chat, cron]) {
+      const issued = await fetch(base + "/api/runtime/vault/proxy", { method: "POST",
+        headers: { "x-catman-runtime": r.token }, body: JSON.stringify({ scope: "me", name: "demo" }) });
+      const config = await issued.json() as { ticket: string; path: string; delivery: object };
+      assert.deepEqual(config.delivery, { kind: "http", upstream: endpoint, inject: "json", field: "secret" });
+      const headers = { authorization: "Bearer " + config.ticket, "content-type": "application/json; charset=utf-8" };
+      const post = (body: string, path = "", extra: Record<string,string> = {}) =>
+        fetch(base + config.path + path, { method: "POST", headers: { ...headers, ...extra }, body });
+      const payload = { id: "fixture", refresh: false, nested: [1, true] };
+      const result = await post(JSON.stringify(payload));
+      assert.deepEqual(await result.json(), { access_token: "short" });
+      const call = calls.at(-1)!;
+      assert.equal(call.url, "/issue");
+      assert.equal(call.headers.authorization, undefined);
+      assert.equal(call.headers["x-catman-runtime"], undefined);
+      assert.deepEqual(JSON.parse(call.body), { ...payload, secret: value });
+      assert.equal(Number(call.headers["content-length"]), Buffer.byteLength(call.body));
+      const before = calls.length;
+      for (const bad of ["null", "[]", "1", "{", '{"secret":null}', '{"se\\u0063ret":"other"}']) {
+        const response = await post(bad);
+        assert.equal(response.status, 400);
+        assert.doesNotMatch(await response.text(), /fixture-|vp1\.|other/);
+      }
+      assert.equal((await post("{}", "other")).status, 400);
+      assert.equal((await post("{}", "?extra=1")).status, 400);
+      assert.equal((await post("{}", "", { "content-type": "text/plain" })).status, 415);
+      assert.equal((await post("{}", "", { "content-encoding": "gzip" })).status, 415);
+      assert.equal((await post("x".repeat(65537))).status, 413);
+      assert.equal((await fetch(base + config.path, { headers })).status, 405);
+      assert.equal(calls.length, before);
+    }
+  } finally { await close(control); await close(upstream); await broker.close(); execution.cleanup(); f.clean(); }
+});
+
+test("固定出口模式使用部署指定代理，即使域名被 NO_PROXY 排除，降权后拒绝", async t => {
+  const f = fixture(), ex = executionFixture();
+  const hits: string[] = [];
+  const proxy = createServer();
+  proxy.on("connect", (req, socket) => { hits.push(req.url!); socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+  const uri = await listen(proxy), old = process.env;
+  process.env = { ...old, HTTPS_PROXY: uri, https_proxy: uri, NO_PROXY: ".example.invalid", no_proxy: ".example.invalid" };
+  t.after(() => { process.env = old; });
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), ex.runtimes, () => false);
+  const delivery = { kind: "http", upstream: "https://issuer.example.invalid/token", inject: "json-proxy", field: "key" } as const;
+  const local = createServer((req, res) => {
+    void broker.vaultProxy(req, res, new URL("http://localhost/"), "", { name: "test", value: "fixture", revision: "one", delivery },
+      req.url === "/admin", () => {}).catch(e => { res.statusCode = e.status || 502; res.end(); });
+  });
+  try {
+    const endpoint = await listen(local);
+    const call = (path: string) => fetch(endpoint + path, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    assert.equal((await call("/ordinary")).status, 403);
+    assert.equal(hits.length, 0);
+    assert.equal((await call("/admin")).status, 502);
+    assert.deepEqual(hits, ["issuer.example.invalid:443"]);
+  } finally { await close(local); await close(proxy); await broker.close(); ex.cleanup(); f.clean(); }
 });

@@ -22,9 +22,11 @@ export function httpDelivery(upstream: unknown, inject: unknown, field: unknown)
     throw new VaultError("请填写固定 HTTP(S) 上游地址，不含凭据、查询串或片段");
   }
   if (inject === "bearer") return { kind: "http", upstream: url.href, inject };
-  if ((inject !== "header" && inject !== "query") || typeof field !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(field)) {
+  if ((inject !== "header" && inject !== "query" && inject !== "json" && inject !== "json-proxy") || typeof field !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(field)) {
     throw new VaultError("请指定注入位置和有效字段名");
   }
+  if (inject === "json-proxy" && url.protocol !== "https:") throw new VaultError("固定出口代理需要 HTTPS 上游");
+  if ((inject === "json" || inject === "json-proxy") && ["__proto__", "constructor", "prototype"].includes(field)) throw new VaultError("请指定安全的 JSON 字段名");
   if (inject === "header" && /^(?:host|connection|content-length|transfer-encoding|upgrade|expect|te|trailer|forwarded|via|proxy-.*|x-forwarded-.*|x-catman-.*|__proto__|constructor)$/i.test(field)) {
     throw new VaultError("该请求头用于连接或路由，不能注入凭据");
   }
@@ -98,7 +100,7 @@ export class VaultStore {
       throw new VaultError("凭据须为非空文本且不超过 32 KiB");
     }
     if ((delivery.kind === "http") !== (purpose === "http" || purpose === "shared-http" || purpose === "oauth")) throw new VaultError("HTTP 凭据须独立保存");
-    if (delivery.kind === "http" && delivery.inject !== "query" && /[^\x20-\x7e]/.test(value)) throw new VaultError("HTTP 请求头凭据须为可打印 ASCII 字符");
+    if (delivery.kind === "http" && (delivery.inject === "header" || delivery.inject === "bearer") && /[^\x20-\x7e]/.test(value)) throw new VaultError("HTTP 请求头凭据须为可打印 ASCII 字符");
     if (delivery.kind === "ssh") {
       if (!/^-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----\r?\n/.test(value)) throw new VaultError("请上传受 ssh-add 支持的 SSH 私钥");
       value = value.replace(/\r\n/g, "\n").replace(/\n*$/, "\n");
