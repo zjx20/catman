@@ -77,6 +77,37 @@ export class ExecutionApi {
         if (path.startsWith("/api/runtime/vault/")) {
           res.setHeader("cache-control", "no-store");
           const vault = this.opts.vault;
+          if (vault && (path === "/api/runtime/vault/agentmail" || path.startsWith("/api/runtime/vault/agentmail/"))) {
+            const check = () => {
+              if (runtimes.resolve(runtime.token)?.contextId !== runtime.contextId) throw new VaultError("运行环境已回收", 401);
+            };
+            try {
+              const mail = vault.agentMail;
+              const owner = runtime.userKey;
+              const suffix = path.slice("/api/runtime/vault/agentmail/".length);
+              if (!suffix && req.method === "POST") {
+                const chat = contexts.get(runtime.contextId, owner)?.kind === "chat";
+                const result = await mail.manage(owner, await body(req), chat, check);
+                check();
+                json(res, 200, result);
+              } else {
+                if (!/^(?:me|aliases\/[A-Za-z0-9_-]+\/(?:messages|events\/wait|files\/upload|dir\/trash\/messages\/permanent)(?:\/[A-Za-z0-9_-]+)*)$/.test(suffix)
+                  || !["GET", "POST", "DELETE"].includes(req.method ?? "")) throw new VaultError("邮箱接口无效", 404);
+                const secret = await mail.access(owner, header(req, "x-agentmail-account"), check);
+                res.setHeader("x-agentmail-revision", secret.revision);
+                await this.opts.broker.vaultProxy(req, res, url, suffix, secret, false, () => {
+                  check();
+                  mail.validate(owner, secret.revision);
+                });
+              }
+            } catch (error) {
+              if (res.headersSent) res.destroy();
+              else if (error instanceof VaultError) json(res, error.status, { error: error.message });
+              else if (error instanceof SyntaxError) json(res, 400, { error: "邮箱请求无效" });
+              else json(res, error instanceof BrokerUpstreamError ? error.status : 503, { error: "邮箱服务暂不可用" });
+            }
+            return true;
+          }
           if (!vault || req.method !== "POST") { json(res, 404, { error: "保险箱接口不可用" }); return true; }
           const scope = { userKey: runtime.userKey, contextId: runtime.contextId };
           const verb = path.slice("/api/runtime/vault/".length);

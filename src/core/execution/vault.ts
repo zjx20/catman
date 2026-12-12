@@ -1,3 +1,4 @@
+import { AgentMailVault } from "./vault-agentmail.js";
 import { randomBytes } from "node:crypto";
 import { checkPersonalUpstream } from "./vault-http.js";
 import { canonicalOf } from "../commands.js";
@@ -36,6 +37,7 @@ function object(value: unknown, allowed: readonly string[]): Record<string, unkn
 }
 
 export class VaultService {
+  readonly agentMail: AgentMailVault;
   private readonly groups = new Map<string, Group>();
   private readonly entries = new Map<string, Entry>();
   private readonly claiming = new Set<Grant>();
@@ -49,7 +51,7 @@ export class VaultService {
     isAdmin?: (userKey: string) => boolean;
     mayEnrollRelease?: (userKey: string, name: string) => boolean;
     now?: () => number;
-  }) { this.now = opts.now ?? Date.now; }
+  }) { this.now = opts.now ?? Date.now; this.agentMail = new AgentMailVault(opts.store); }
 
   get origin(): string { return this.opts.origin; }
 

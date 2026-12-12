@@ -1355,6 +1355,12 @@ Agent 用公共 `catman-vault` skill 申请并使用凭据，用户通过 Catman
 
 客户端通过 `catman-vault proxy` 启动。指定 Base URL 和 API key 两个环境变量时，客户端可用原生认证字段携带临时票据；只指定 Base URL 时，CLI 将票据放在路径前缀中。票据可重复使用，在对应容器回收时失效。服务端从保险箱读取当前密钥并注入请求，支持 Bearer、自定义请求头和查询参数。此模式复用控制面 HTTP 端口。中间代理和客户端日志应屏蔽带票据的 URL。示例见 [catman-vault skill](skills/user/catman-vault/SKILL.md#http-代理凭据)。
 
+### Agent Mail 个人 OAuth
+
+公共 `agentmail` 脚本优先使用显式的 `AGENTMAIL_ACCESS_TOKEN`。没有这个变量时，Catman 用本人的运行环境身份访问 `/api/runtime/vault/agentmail`。每人一份独立的加密记录，和普通 HTTP、共享凭据、一次性交付隔离。聊天和定时任务可以使用本人的授权。导入和退出限本人聊天，导入不会覆盖已有记录。仅在本人同意后用新版 `agentmail migrate --yes` 迁移已有登录。迁移前请等当前邮箱任务结束，迁移会在保险箱回读成功后移除原文件。
+
+首次登录时，脚本在内存中接收 OAuth 响应并导入保险箱。日常请求由控制面注入访问令牌，目标限定为 `https://api.agent.qq.com/v1`。控制面按用户串行向 `https://auth.agent.qq.com/oauth/token` 续期，保存轮换后的刷新令牌。不要记录请求正文、授权头或登录轮询链接。个人保险箱保护存储和账号隔离，已授权的本人运行环境仍有操作本人邮箱的能力。
+
 ### 自进化发布后的推送
 
 首次部署时，先配置保险箱 HTTPS 录入入口和独立私钥目录，再为控制面设置 `CATMAN_RELEASE_VAULT_PUSH`。它是一个 JSON 对象：
