@@ -38,7 +38,7 @@
 
 ## 准备
 
-凭据放 `/user/cnb/browser.env`，chmod 600。`webgrab cnb` 自动读取，不把 token 写进命令参数。
+直连时导出 `CNB_BROWSER_URL` 和 `CNB_BROWSER_TOKEN`。未提供令牌时，Catman 使用 `shared/cnb` 代理。令牌不写进命令参数。
 本参考中的动作都通过入口执行：
 
 ```bash
@@ -409,7 +409,7 @@ P '{
 
 | 现象 | 含义 | 做什么 |
 | --- | --- | --- |
-| `401 UNAUTHORIZED` | 令牌缺失或不对 | 检查 owner 的 `/user/cnb/browser.env`；由入口自动带 token |
+| `401 UNAUTHORIZED` | 令牌缺失或不对 | 检查 `CNB_BROWSER_TOKEN` 或 `shared/cnb` 的 Bearer 凭据 |
 | `403` + `gateway policy:` | 撞上上面那张表 | 换做法，别重试 |
 | `503 WORKSPACE_STARTING` | 空间正在拉起，`stage` 是当前阶段 | 等十几秒重试，直到成功。冷启动一百多秒是正常的 |
 | `503 WORKSPACE_UNREACHABLE` | 空间中途没了 | 直接重试；网关会自动重新发现或拉起 |

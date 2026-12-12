@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { Decrypter } from "age-encryption";
 import { CapabilityBroker } from "../src/core/execution/broker.js";
@@ -295,6 +296,78 @@ test("CLI 保留字面命令参数，失败的 SSH 准备不执行命令", async
   assert.throws(() => parseVaultArgs(["use", "--auth-id", "task", "--credential", "first", "script"]), /catman-vault/);
   await assert.rejects(runWithVaultCredentials([{ name: "bad", revision: "test", delivery: { kind: "ssh" }, value: "invalid" }],
     [process.execPath, "-e", "process.exit(91)"]), /无法加载 SSH 私钥/);
+});
+
+test("webgrab 缺少密钥时通过共享保险箱转发 CNB、Cloudflare 和 Jina", async () => {
+  const f = fixture(), execution = executionFixture();
+  const isAdmin = (user: string) => user === alice.userKey;
+  const vault = new VaultService({ store: f.store, origin, notify() {}, isAdmin });
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), execution.runtimes, isAdmin);
+  const api = new ExecutionApi({ ...execution, vault, broker, turns: new TurnTokens(), isAdmin });
+  const requests: { url: string; headers: import("node:http").IncomingHttpHeaders; body: string }[] = [];
+  const upstream = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push({ url: req.url!, headers: req.headers, body });
+    if (req.url === "/jina/") return res.end("article");
+    if (req.url?.startsWith("/cf/browser-run/")) { res.writeHead(404); return res.end(); }
+    if (req.url?.startsWith("/cf/")) res.setHeader("x-browser-ms-used", "27");
+    if (req.method === "GET" && req.url?.endsWith("/archive")) {
+      res.writeHead(200, { "x-archive-sha256": "deadbeef", "x-archive-bytes": "7" });
+      return res.end("archive");
+    }
+    res.end('{"success":true,"result":"ok"}');
+  });
+  let issued = 0;
+  const control = createServer((req, res) => {
+    if (req.url === "/api/runtime/vault/proxy") issued++;
+    void api.handle(req, res, new URL(req.url!, "http://localhost"), false);
+  });
+  const endpoint = await listen(upstream), base = await listen(control);
+  try {
+    const runtime = await execution.runtimes.ensure(execution.contexts.chat(bob.userKey));
+    const run = (...args: string[]) => promisify(execFile)(process.execPath,
+      [join(process.cwd(), "skills/user/webgrab/webgrab.mjs"), ...args], {
+        cwd: f.root, env: { PATH: process.env.PATH, CATMAN_API_BASE: base, CATMAN_RUNTIME_TOKEN: runtime.token,
+          CNB_BROWSER_URL: "http://127.0.0.1:1", CF_BROWSER_ACCOUNT_ID: "ignored", CNB_BROWSER_TOKEN: " ",
+          http_proxy: "http://127.0.0.1:1", NO_PROXY: "" },
+      });
+    await assert.rejects(run("cnb", "status"), /shared\/cnb.*404/);
+    for (const name of ["cnb", "cf", "jina"]) {
+      await vault.enroll({ token: new URL(vault.entryLink(alice.userKey)).hash.slice(1),
+        kind: "http", scope: "shared", name, upstream: endpoint + "/" + name, inject: "bearer", value: name + "-secret" });
+    }
+    const target = "https://example.com/path?a=%2F&b=你好#fragment";
+    const jina = await run("jina", target);
+    assert.match(jina.stdout, /article/);
+    const reader = requests.at(-1)!;
+    assert.equal(reader.url, "/jina/");
+    assert.equal(new URLSearchParams(reader.body).get("url"), target);
+    assert.equal(reader.headers["x-engine"], "browser");
+    assert.equal(reader.headers["x-no-cache"], "true");
+    const cf = await run("cf", "markdown", target);
+    assert.match(cf.stderr, /browser-ms-used 27/);
+    assert.deepEqual(requests.slice(-2).map(r => r.url), [
+      "/cf/browser-run/markdown?browser=kitesurf", "/cf/browser-rendering/markdown?browser=kitesurf",
+    ]);
+    assert.equal(JSON.parse(requests.at(-1)!.body).url, target);
+    const archive = await run("cnb", "profile", "export", "work", "--out", "work.tar.gz");
+    assert.match(archive.stderr, /sha256=deadbeef  7 bytes/);
+    await run("cnb", "profile", "import", "work", "--in", "work.tar.gz", "--sha256", "deadbeef");
+    const upload = requests.at(-1)!;
+    assert.equal(upload.url, "/cnb/profiles/work/archive");
+    assert.equal(upload.headers["x-archive-sha256"], "deadbeef");
+    assert.equal(upload.body, "archive");
+    assert.equal(issued, 5, "每条命令只申请一次，包括 CF 路径回退");
+    for (const { url, headers } of requests) {
+      assert.equal(headers.authorization, "Bearer " + url.split("/")[1] + "-secret");
+      assert.equal(headers["x-catman-runtime"], undefined);
+    }
+    for (const { stdout, stderr } of [jina, cf, archive]) {
+      assert.doesNotMatch(stdout + stderr, /-secret|vp1\./);
+      assert.ok(!(stdout + stderr).includes(runtime.token));
+    }
+  } finally { await close(control); await close(upstream); await broker.close(); execution.cleanup(); f.clean(); }
 });
 
 test("HTTP 代理范围、SDK 请求头和仅 Base URL 模式，密钥轮换及运行环境回收", async () => {

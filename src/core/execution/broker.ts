@@ -45,6 +45,14 @@ function classifyUpstreamError(error: unknown): BrokerUpstreamError {
 }
 
 const NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+const VAULT_REQUEST_HEADERS = [
+  "content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta", "idempotency-key",
+  "x-engine", "x-no-cache", "x-archive-sha256",
+];
+const VAULT_RESPONSE_HEADERS = new Set([
+  "content-type", "content-encoding", "content-length", "retry-after",
+  "x-browser-ms-used", "x-archive-sha256", "x-archive-bytes",
+]);
 
 /** Secrets stay in the control plane. A worker gets permission to invoke a named service. */
 export class CapabilityBroker {
@@ -178,7 +186,7 @@ export class CapabilityBroker {
     target.pathname = target.pathname.replace(/\/$/, "") + "/" + suffix;
     target.search = url.search;
     const headers: Record<string, string> = Object.create(null);
-    for (const key of ["content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta", "idempotency-key"]) {
+    for (const key of VAULT_REQUEST_HEADERS) {
       const value = req.headers[key];
       if (typeof value === "string") headers[key] = value;
     }
@@ -235,7 +243,7 @@ export class CapabilityBroker {
       }
       // Serve application data without giving upstream content the dashboard origin's privileges.
       for (const key of Object.keys(responseHeaders)) {
-        if (!["content-type", "content-encoding", "content-length", "retry-after"].includes(key)) delete responseHeaders[key];
+        if (!VAULT_RESPONSE_HEADERS.has(key)) delete responseHeaders[key];
       }
       Object.assign(responseHeaders, { "cache-control": "no-store", "referrer-policy": "no-referrer",
         "content-security-policy": "sandbox; default-src 'none'", "x-content-type-options": "nosniff" });

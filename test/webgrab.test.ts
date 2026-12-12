@@ -33,14 +33,80 @@ async function fixture(t: TestContext) {
   const run = (args: string[], env: NodeJS.ProcessEnv = {}) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [script, ...args], { cwd, env: { ...process.env,
       HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "",
+      CATMAN_API_BASE: "", CATMAN_RUNTIME_TOKEN: "", JINA_API_KEY: "", CF_BROWSER_ACCOUNT_ID: "", CF_BROWSER_API_TOKEN: "",
       CNB_BROWSER_URL: "http://127.0.0.1:1", CNB_BROWSER_TOKEN: "local-test-only", ...env,
     } });
     let stdout = "", stderr = "";
     child.stdout.on("data", d => { stdout += d; }); child.stderr.on("data", d => { stderr += d; });
-    child.on("error", reject); child.on("exit", code => resolve({ code, stdout, stderr }));
+    child.on("error", reject); child.on("close", code => resolve({ code, stdout, stderr }));
   });
   return { cwd, run };
 }
+
+test("webgrab：直连密钥优先，独立运行无需 Catman，缺少配套配置时不借用共享身份", async t => {
+  const f = await fixture(t);
+  const fake = join(f.cwd, "curl");
+  writeFileSync(fake, '#!/bin/sh\ncat > request\nprintf \'{"result":"ok"}\'\n', { mode: 0o755 });
+  const standalone = { PATH: `${f.cwd}:${process.env.PATH}` };
+  const runtime = { ...standalone, CATMAN_API_BASE: "http://127.0.0.1:1", CATMAN_RUNTIME_TOKEN: "test-runtime" };
+  const env = { CF_BROWSER_API_TOKEN: "cf-direct", CF_BROWSER_ACCOUNT_ID: "account", JINA_API_KEY: "jina-direct" };
+  const request = () => readFileSync(join(f.cwd, "request"), "utf8");
+  const target = "https://example.com/?q=a&b=c#fragment";
+  for (const mode of [standalone, runtime]) {
+    const config = { ...mode, ...env };
+    const cf = await f.run(["cf", "markdown", target], config);
+    assert.equal(cf.code, 0, cf.stderr);
+    assert.ok(request().includes("https://api.cloudflare.com/client/v4/accounts/account/browser-run/markdown?browser=kitesurf"));
+    assert.match(request(), /Authorization: Bearer cf-direct/);
+    const jina = await f.run(["jina", target], config);
+    assert.equal(jina.code, 0, jina.stderr);
+    assert.ok(request().includes("https://r.jina.ai/" + encodeURIComponent(target)));
+    assert.match(request(), /Authorization: Bearer jina-direct/);
+    const cnb = await f.run(["cnb", "status"], config);
+    assert.equal(cnb.code, 0, cnb.stderr);
+    assert.match(request(), /Authorization: Bearer local-test-only/);
+    assert.doesNotMatch(cf.stdout + jina.stdout + cnb.stdout, /cf-direct|jina-direct|local-test-only|test-runtime/);
+  }
+  const anonymous = await f.run(["jina", target], standalone);
+  assert.equal(anonymous.code, 0, anonymous.stderr);
+  assert.doesNotMatch(request(), /Authorization|X-Catman-Runtime/);
+  rmSync(join(f.cwd, "request"));
+  const partial = await f.run(["cf", "markdown", target], { ...runtime, CF_BROWSER_API_TOKEN: "cf-direct" });
+  assert.notEqual(partial.code, 0);
+  assert.match(partial.stderr, /CF_BROWSER_ACCOUNT_ID/);
+  const missingUrl = await f.run(["cnb", "status"], { ...runtime, CNB_BROWSER_URL: "" });
+  assert.notEqual(missingUrl.code, 0);
+  assert.match(missingUrl.stderr, /CNB_BROWSER_URL/);
+  const dry = await f.run(["cf", "markdown", target, "--dry-run"], runtime);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.stdout, /shared\/cf\/browser-run\/markdown/);
+  assert.throws(() => readFileSync(join(f.cwd, "request")), /ENOENT/);
+});
+
+test("webgrab：Jina 未登记共享绑定时允许匿名阅读，鉴权失败时报告错误", async t => {
+  const f = await fixture(t);
+  const env = { PATH: `${f.cwd}:${process.env.PATH}`, CATMAN_API_BASE: "http://127.0.0.1:1", CATMAN_RUNTIME_TOKEN: "test-runtime" };
+  writeFileSync(join(f.cwd, "curl"), `#!/bin/sh
+cat > request
+if grep -q '/api/runtime/vault/proxy' request; then
+  headers=$(grep '^dump-header = ' request | cut -d '"' -f 2)
+  printf 'HTTP/1.1 %s\\r\\n' "$ISSUE_STATUS" > "$headers"
+else
+  printf 'anonymous reader'
+fi
+`, { mode: 0o755 });
+  const args = ["jina", "https://example.com"];
+  const missing = await f.run(args, { ...env, ISSUE_STATUS: "404" });
+  assert.equal(missing.code, 0, missing.stderr);
+  assert.match(missing.stdout, /anonymous reader/);
+  const direct = readFileSync(join(f.cwd, "request"), "utf8");
+  assert.ok(direct.includes("https://r.jina.ai/"));
+  assert.doesNotMatch(direct, /test-runtime|Authorization/);
+  const denied = await f.run(args, { ...env, ISSUE_STATUS: "401" });
+  assert.notEqual(denied.code, 0);
+  assert.match(denied.stderr, /shared\/jina.*401/);
+  assert.doesNotMatch(denied.stdout + denied.stderr, /test-runtime|anonymous reader/);
+});
 
 test("webgrab：输出父目录缺失时在联网前失败，成功文件保存在 cwd", async t => {
   const f = await fixture(t);

@@ -20,12 +20,13 @@ body = body.replaceAll('curl -s -H "$AUTH" "$CNB_BROWSER_URL/screenshot/browser?
 body = body.replaceAll('curl -s -H "$AUTH" "$CNB_BROWSER_URL/screenshot/desktop?whLargest=512" -o desktop.png', '"$WG" cnb shot --desktop --out desktop.png')
 body = body.replaceAll('curl -s -H "$AUTH" "$CNB_BROWSER_URL/gw/status"', '"$WG" cnb status --timeout 15')
 body = body.replaceAll('curl -s -H "$AUTH" "$CNB_BROWSER_URL/state"', '"$WG" cnb do \'{"action":"get_page_info"}\' --timeout 15')
-body = body.replaceAll('检查 `$AUTH` 拼写；`/healthz` 之外都要带', '检查 owner 的 `/user/cnb/browser.env`；入口自动带 token')
+body = body.replaceAll('检查 `$AUTH` 拼写；`/healthz` 之外都要带', '检查 `CNB_BROWSER_TOKEN` 或 `shared/cnb` 的 Bearer 凭据')
 body = body.replace(/"wait_until":\s*"networkidle"/g, '"wait_until":"domcontentloaded"')
 if (body.includes('$AUTH')) throw new Error('上游出现新的凭据使用方式，请人工检查')
 const header = `> webgrab 的 cnb 动作参考。通道选择、超时与停止条件以 SKILL.md 为准。
 
-凭据放 /user/cnb/browser.env（chmod 600），由入口读取。动作 timeout 使用秒，导航默认 30 秒、不重试。
+直连时导出 CNB_BROWSER_URL 和 CNB_BROWSER_TOKEN。未提供令牌时，Catman 使用 shared/cnb 代理。
+动作 timeout 使用秒，导航默认 30 秒、不重试。
 冷启动也受命令总超时约束，不无限循环直到 ready。
 
 \`\`\`bash

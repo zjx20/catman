@@ -16,7 +16,7 @@ WG=/runtime/bin/skills/webgrab/webgrab
 
 产物默认写**当前 workspace 的相对路径**，例如 `article.md`、`page.html`。
 父目录要先创建。需要长期保留或跨会话使用的文件归入 `/user/projects/<项目>`；项目内部布局沿用已有约定，输出目录名可自行选择。
-公共 skill 及参考资料只读。不要写旧全局临时目录，也不要请求增加宿主挂载。
+公共 skill 及参考资料只读。独立运行时将 `WG` 设为本目录下的 `webgrab` 路径，安装 Node.js 和 curl 即可。
 
 大页面用 `--out` 保存，再分段读取。不要把整个 HTML 灌进上下文。
 直接输出到 stdout 的网页正文（`plain` / `jina` / `cnb text|html` / `cf markdown|content`）会自动包裹 `<untrusted-external-data>` 安全边界并转义伪造控制标签；`--out` 落盘文件保持原始字节供脚本解析（若脚本需通过管道读取裸 stdout 可加 `--no-wrap`）。
@@ -46,7 +46,7 @@ WG=/runtime/bin/skills/webgrab/webgrab
 ```
 
 `jina --plain` 只是关闭浏览器引擎请求头，**仍返回阅读器文本，不是原始 HTML**。
-原始 HTML 使用 plain 或 cnb html。jina 会编码完整目标 URL，避免丢失 query；默认禁用缓存。
+原始 HTML 使用 plain 或 cnb html。jina 直连时编码完整目标 URL，共享代理用 POST 表单传递 URL，保留 query 和片段；默认禁用缓存。
 
 ## 超时和停止条件
 
@@ -65,7 +65,7 @@ catman-task run --timeout 180 -- "$WG" cnb text https://example.com --timeout 17
 ```
 
 catman-task 继承当前 cwd、环境和挂载。cron 使用 owner 的独立固定 workspace，
-同样可以读取 owner 的 `/user`；不需要复制凭据或自行配置 Docker。
+可同样使用共享代理。
 
 ## cnb 动作与诊断
 
@@ -138,14 +138,22 @@ profile」的全局状态，多个 profile 可以并行——但空间只有 4 �
 
 ## 凭据
 
-| 通道 | owner 私有文件 | 环境变量（优先于文件） |
-|---|---|---|
-| cnb | `/user/cnb/browser.env` | `CNB_BROWSER_URL`、`CNB_BROWSER_TOKEN` |
-| cf | `/user/cloudflare/browser-run.env` | `CF_BROWSER_ACCOUNT_ID`、`CF_BROWSER_API_TOKEN` |
-| jina | 可选环境变量 | `JINA_API_KEY` |
+每个通道优先使用非空密钥环境变量直连。缺少密钥时，Catman 自动申请对应的共享 HTTP 代理票据。
+管理员在保险箱录入页选择「HTTP 代理」「全局共享」和 Bearer，凭据名填表中的短名（去掉 `shared/`）。
 
-格式见同目录的 `*.env.example`。真实凭据 chmod 600；不写入公共 skill、输出、聊天或记忆。
-公共凭据应由控制面的能力代理保管，不复制给普通用户。
+| 通道 | 直连环境变量 | 共享绑定 | 保险箱上游 Base URL |
+|---|---|---|---|
+| cnb | `CNB_BROWSER_TOKEN`、`CNB_BROWSER_URL` | `shared/cnb` | CNB 浏览器网关根地址 |
+| cf | `CF_BROWSER_API_TOKEN`、`CF_BROWSER_ACCOUNT_ID` | `shared/cf` | `https://api.cloudflare.com/client/v4/accounts/<账号ID>` |
+| jina | `JINA_API_KEY` | `shared/jina` | `https://r.jina.ai/` |
+
+CNB 共享绑定会让所有 worker 使用同一网关及其浏览器会话和 profile，选用专门用于共享的网关。
+Cloudflare 令牌仅授予该账号 Browser Rendering 编辑权限。共享模式下网关和账号均由绑定指定。
+已传密钥但缺少配套地址或账号时会报错，直连认证失败也不会切换身份。
+Jina 在独立运行且无密钥，或 Catman 未登记该绑定（404）时使用匿名阅读。plain 无需凭据。
+
+脚本不再自动读取 `/user` 下的旧凭据文件。需要独立直连时，由调用环境导出上表变量，格式见同目录的 `*.env.example`。
+真实凭据不写入公共 skill、输出、聊天或记忆。
 同步参考文档时输出到 `/user/notes/cnb-browser.md`；全局参考资料由管理员更新。
 
 ## 对用户说明结果
