@@ -6,7 +6,7 @@ import { tenantId } from "./contexts.js";
 import { vaultDelivery, VaultError, type HttpDelivery, type VaultDelivery, type VaultMetadata, type VaultSecret } from "./vault-delivery.js";
 
 export { vaultDelivery, VaultError, type HttpDelivery, type VaultDelivery, type VaultMetadata, type VaultSecret };
-export type VaultPurpose = "session" | "release" | "http" | "shared-http" | "agentmail";
+export type VaultPurpose = "session" | "release" | "http" | "shared-http" | "oauth";
 interface StoredCredential extends VaultMetadata { ciphertext: string }
 
 export function credentialName(value: unknown): string {
@@ -97,7 +97,7 @@ export class VaultStore {
     if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 32 * 1024 || value.includes("\0")) {
       throw new VaultError("凭据须为非空文本且不超过 32 KiB");
     }
-    if ((delivery.kind === "http") !== (purpose === "http" || purpose === "shared-http" || purpose === "agentmail")) throw new VaultError("HTTP 凭据须独立保存");
+    if ((delivery.kind === "http") !== (purpose === "http" || purpose === "shared-http" || purpose === "oauth")) throw new VaultError("HTTP 凭据须独立保存");
     if (delivery.kind === "http" && delivery.inject !== "query" && /[^\x20-\x7e]/.test(value)) throw new VaultError("HTTP 请求头凭据须为可打印 ASCII 字符");
     if (delivery.kind === "ssh") {
       if (!/^-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----\r?\n/.test(value)) throw new VaultError("请上传受 ssh-add 支持的 SSH 私钥");
@@ -105,7 +105,7 @@ export class VaultStore {
     }
     // 已轮换的 refresh_token 必须落盘，不能因为同一用户正在录入另一份密钥而丢失。
     while (this.saving.has(userKey)) {
-      if (purpose !== "agentmail" || !replace) throw new VaultError("此账户正在保存凭据，请稍后重试", 409);
+      if (purpose !== "oauth" || !replace) throw new VaultError("此账户正在保存凭据，请稍后重试", 409);
       await this.saving.get(userKey);
     }
     let unlock!: () => void;
@@ -129,9 +129,9 @@ export class VaultStore {
     } finally { this.saving.delete(userKey); unlock(); }
   }
 
-  removeAgentMail(userKey: string, revision: string): void {
-    if (this.metadata(userKey, "agentmail", "agentmail")?.revision !== revision) throw new VaultError("邮箱授权已变更", 409);
-    rmSync(this.location(userKey, "agentmail", "agentmail"));
+  removeOAuth(userKey: string, name: string, revision: string): void {
+    if (this.metadata(userKey, name, "oauth")?.revision !== revision) throw new VaultError("OAuth 授权已变更", 409);
+    rmSync(this.location(userKey, name, "oauth"));
   }
 
   async decrypt(userKey: string, record: VaultMetadata, purpose: VaultPurpose = "session"): Promise<VaultSecret> {
@@ -153,6 +153,6 @@ export class VaultStore {
 
 
 function existsVault(root: string, userKey: string): boolean {
-  try { return readdirSync(join(root, tenantId(userKey))).some(name => ["release", "http", "shared-http", "agentmail"].includes(name) || name.endsWith(".json")); }
+  try { return readdirSync(join(root, tenantId(userKey)), { withFileTypes: true }).some(entry => entry.isDirectory() || entry.name.endsWith(".json")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }

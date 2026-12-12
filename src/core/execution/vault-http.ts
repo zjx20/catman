@@ -37,9 +37,13 @@ export function proxyCaller(req: IncomingMessage, url: URL, runtimes: RuntimeMan
     if (value.includes(ticket) && (native?.inject !== "query" || native.field !== key)) throw new VaultError("查询串重复携带票据");
   }
   const suffix = parts.join("/");
+  checkProxyPath(req, suffix);
+  return { runtime, scope, name, suffix, native };
+}
+
+export function checkProxyPath(req: IncomingMessage, suffix: string): void {
   const rawPath = (req.url ?? "").split("?")[0]!;
   if (/\\|%2e|%2f|%5c|%25|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath) || suffix.startsWith("/")) throw new VaultError("上游路径无效");
-  return { runtime, scope, name, suffix, native };
 }
 
 // Private bindings can be created by any user. Enforce the destination on the

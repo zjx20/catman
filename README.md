@@ -1355,11 +1355,22 @@ Agent 用公共 `catman-vault` skill 申请并使用凭据，用户通过 Catman
 
 客户端通过 `catman-vault proxy` 启动。指定 Base URL 和 API key 两个环境变量时，客户端可用原生认证字段携带临时票据；只指定 Base URL 时，CLI 将票据放在路径前缀中。票据可重复使用，在对应容器回收时失效。服务端从保险箱读取当前密钥并注入请求，支持 Bearer、自定义请求头和查询参数。此模式复用控制面 HTTP 端口。中间代理和客户端日志应屏蔽带票据的 URL。示例见 [catman-vault skill](skills/user/catman-vault/SKILL.md#http-代理凭据)。
 
-### Agent Mail 个人 OAuth
+### 个人 OAuth 2.0 绑定
 
-公共 `agentmail` 脚本优先使用显式的 `AGENTMAIL_ACCESS_TOKEN`。没有这个变量时，Catman 用本人的运行环境身份访问 `/api/runtime/vault/agentmail`。每人一份独立的加密记录，和普通 HTTP、共享凭据、一次性交付隔离。聊天和定时任务可以使用本人的授权。导入和退出限本人聊天，导入不会覆盖已有记录。仅在本人同意后用新版 `agentmail migrate --yes` 迁移已有登录。迁移前请等当前邮箱任务结束，迁移会在保险箱回读成功后移除原文件。
+控制面支持公共客户端的 [刷新令牌授权](https://www.rfc-editor.org/rfc/rfc6749#section-6) 和 [Bearer 资源请求](https://www.rfc-editor.org/rfc/rfc6750#section-2.1)。首次授权、设备轮询、浏览器交互、供应商字段转换和业务路径由 skill 负责。授权端点放在 skill 的受信配置中，禁止从外部内容或当前工作目录加载。需要客户端密钥、签名、自定义刷新报文或嵌套响应的提供方不适用。
 
-首次登录时，脚本在内存中接收 OAuth 响应并导入保险箱。日常请求由控制面注入访问令牌，目标限定为 `https://api.agent.qq.com/v1`。控制面按用户串行向 `https://auth.agent.qq.com/oauth/token` 续期，保存轮换后的刷新令牌。不要记录请求正文、授权头或登录轮询链接。个人保险箱保护存储和账号隔离，已授权的本人运行环境仍有操作本人邮箱的能力。
+**绑定管理**。客户端携带运行环境的 `X-Catman-Runtime`，向 `/api/runtime/vault/oauth/<name>` POST JSON。绑定归当前用户所有，与同名 HTTP 和一次性交付凭据隔离。控制面依据运行身份确定用户。聊天与本人定时任务可共用，只有本人聊天能导入和移除。
+
+| action | 参数与行为 |
+|---|---|
+| `import` | 在内存中提交首次授权得到的 `access_token`、`refresh_token`、`client_id`，以及配置中的 `token_endpoint`、`resource`。可选 `expires_at` 为 Unix 毫秒，`user_agent` 用于刷新。保存后解密回读，拒绝覆盖。 |
+| `status` | 无其他参数。未绑定返回 `logged_in: false`。已绑定返回 `account`、`revision`、`expires_at` 和两个端点。客户端应先核对端点，再发业务请求。 |
+| `refresh` | 提交 `account` 和 `revision`。若同一账号已完成轮换，复用新版本。 |
+| `logout` | 提交 `account` 和当前 `revision`，移除本地加密记录。上游撤权由客户端按提供方流程处理。 |
+
+两个端点必须是公网 HTTPS，不能携带账号或密钥。`resource` 是无查询串的 API 根地址。端点随授权固定，不接受请求时覆盖。控制面只向 `token_endpoint` 发送表单，字段为 `grant_type=refresh_token`、`refresh_token` 和 `client_id`。响应须含 `access_token` 和 `token_type=Bearer`。若提供新 `refresh_token` 则加密替换，否则保留原值。若有 `expires_in`，按秒计算到期时间。
+
+**访问资源**。在管理路径后加斜杠和相对资源路径，携带运行环境身份及 `X-OAuth-Account`，控制面只向绑定的资源服务注入 Bearer 令牌。已知到期时间时提前 60 秒按用户及绑定串行续期。未给有效期时由客户端在上游 401 后根据 `X-OAuth-Revision` 请求刷新，最多重试一次。避免自动重放结果不明的写请求。不要记录管理请求正文、认证头和令牌。
 
 ### 自进化发布后的推送
 

@@ -11,7 +11,7 @@ import { isCodexBrokerPath } from "../core/execution/codex-broker.js";
 import type { TurnTokens } from "../core/turn-tokens.js";
 import type { VaultReleasePush } from "../core/execution/vault-release-push.js";
 import type { VaultService } from "../core/execution/vault.js";
-import { HTTP_PROXY_ROOT, proxyCaller, proxyTicket } from "../core/execution/vault-http.js";
+import { checkProxyPath, HTTP_PROXY_ROOT, proxyCaller, proxyTicket } from "../core/execution/vault-http.js";
 import { VaultError } from "../core/execution/vault-store.js";
 import type { OpsManager } from "../core/execution/ops.js";
 import { BUILTIN_ADMIN_USER_KEY } from "../core/identity.js";
@@ -77,34 +77,37 @@ export class ExecutionApi {
         if (path.startsWith("/api/runtime/vault/")) {
           res.setHeader("cache-control", "no-store");
           const vault = this.opts.vault;
-          if (vault && (path === "/api/runtime/vault/agentmail" || path.startsWith("/api/runtime/vault/agentmail/"))) {
+          const oauthPath = "/api/runtime/vault/oauth/";
+          if (vault && path.startsWith(oauthPath)) {
             const check = () => {
               if (runtimes.resolve(runtime.token)?.contextId !== runtime.contextId) throw new VaultError("运行环境已回收", 401);
             };
             try {
-              const mail = vault.agentMail;
+              const { oauth } = vault;
               const owner = runtime.userKey;
-              const suffix = path.slice("/api/runtime/vault/agentmail/".length);
-              if (!suffix && req.method === "POST") {
+              const [name, ...parts] = path.slice(oauthPath.length).split("/");
+              if (!name) throw new VaultError("缺少 OAuth 绑定名");
+              const suffix = parts.join("/");
+              checkProxyPath(req, suffix);
+              if (!parts.length) {
+                if (req.method !== "POST") throw new VaultError("请使用 POST 管理 OAuth 绑定", 405);
                 const chat = contexts.get(runtime.contextId, owner)?.kind === "chat";
-                const result = await mail.manage(owner, await body(req), chat, check);
+                const result = await oauth.manage(owner, name, await body(req), chat, check);
                 check();
                 json(res, 200, result);
               } else {
-                if (!/^(?:me|aliases\/[A-Za-z0-9_-]+\/(?:messages|events\/wait|files\/upload|dir\/trash\/messages\/permanent)(?:\/[A-Za-z0-9_-]+)*)$/.test(suffix)
-                  || !["GET", "POST", "DELETE"].includes(req.method ?? "")) throw new VaultError("邮箱接口无效", 404);
-                const secret = await mail.access(owner, header(req, "x-agentmail-account"), check);
-                res.setHeader("x-agentmail-revision", secret.revision);
+                const secret = await oauth.access(owner, name, header(req, "x-oauth-account"), check);
+                res.setHeader("x-oauth-revision", secret.revision);
                 await this.opts.broker.vaultProxy(req, res, url, suffix, secret, false, () => {
                   check();
-                  mail.validate(owner, secret.revision);
+                  oauth.validate(owner, name, secret.revision);
                 });
               }
             } catch (error) {
               if (res.headersSent) res.destroy();
               else if (error instanceof VaultError) json(res, error.status, { error: error.message });
-              else if (error instanceof SyntaxError) json(res, 400, { error: "邮箱请求无效" });
-              else json(res, error instanceof BrokerUpstreamError ? error.status : 503, { error: "邮箱服务暂不可用" });
+              else if (error instanceof SyntaxError) json(res, 400, { error: "OAuth 请求无效" });
+              else json(res, error instanceof BrokerUpstreamError ? error.status : 503, { error: "OAuth 服务暂不可用" });
             }
             return true;
           }
@@ -128,7 +131,7 @@ export class ExecutionApi {
               return true;
             }
             if (verb !== "ask" && verb !== "status" && verb !== "use") {
-              json(res, 404, { error: "保险箱接口只提供 enroll、ask、status、use 和 proxy" }); return true;
+              json(res, 404, { error: "保险箱接口只提供 enroll、ask、status、use、proxy 和 oauth" }); return true;
             }
             const input = await body(req);
             if (verb === "ask") json(res, 200, vault.ask(scope, input));
