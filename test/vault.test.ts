@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -572,4 +573,43 @@ test("HTTP 代理范围、SDK 请求头和仅 Base URL 模式，密钥轮换及�
     assert.equal((await call("list", { "X-API-Key": ticket })).status, 401);
     assert.equal(requests.length, count);
   } finally { await close(apiServer); await close(upstream); await broker.close(); execution.cleanup(); f.clean(); }
+});
+
+test("可信保险箱绑定直连单标签服务名，外部域名仍走环境代理", async t => {
+  const f = fixture(), execution = executionFixture();
+  const hits: string[] = [];
+  const upstream = createServer((req, res) => {
+    hits.push(req.url!);
+    res.end("local music");
+  });
+  let proxied = 0;
+  const proxy = createServer((_req, res) => { proxied++; res.writeHead(502); res.end(); });
+  proxy.on("connect", (_req, socket) => { proxied++; socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+  const local = await listen(upstream), external = await listen(proxy);
+  const old = process.env;
+  process.env = { ...old, HTTP_PROXY: external, http_proxy: external, NO_PROXY: "", no_proxy: "" };
+  t.after(() => { process.env = old; });
+  const lookup = dns.lookup;
+  t.mock.method(dns, "lookup", (host: string, ...args: unknown[]) =>
+    Reflect.apply(lookup, dns, [host === "music-svc" ? "127.0.0.1" : host, ...args]));
+  const broker = new CapabilityBroker(join(f.root, "tools.json"), execution.runtimes, () => false);
+  const server = createServer((req, res) => {
+    const hostname = req.url === "/local" ? "music-svc" : "external.invalid";
+    const delivery = { kind: "http", upstream: local.replace("127.0.0.1", hostname) + "/rest", inject: "query", field: "p" } as const;
+    void broker.vaultProxy(req, res, new URL("http://localhost/?u=reader"), "ping.view",
+      { delivery, value: "fixture", name: "music", revision: "test" }, true, () => {})
+      .catch(() => { res.writeHead(502); res.end(); });
+  });
+  try {
+    const base = await listen(server);
+    assert.equal(await (await fetch(base + "/local")).text(), "local music");
+    assert.deepEqual(hits, ["/rest/ping.view?u=reader&p=fixture"]);
+    assert.equal(proxied, 0);
+    assert.equal((await fetch(base + "/external")).status, 502);
+    assert.ok(proxied > 0);
+    assert.equal(hits.length, 1);
+  } finally {
+    await close(server); await broker.close(); await close(upstream); await close(proxy);
+    execution.cleanup(); f.clean();
+  }
 });

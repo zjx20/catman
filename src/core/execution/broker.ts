@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { EnvHttpProxyAgent, request, type Dispatcher } from "undici";
+import { Agent, EnvHttpProxyAgent, request, type Dispatcher } from "undici";
 import { checkPersonalUpstream, publicUpstreamAgent } from "./vault-http.js";
 import { VaultError, type VaultSecret } from "./vault-store.js";
 import { dirname, join } from "node:path";
@@ -61,6 +61,7 @@ export class CapabilityBroker {
   private readonly sessions = new Map<string, string>();
   private readonly dispatcher = new EnvHttpProxyAgent({ noProxy: ["localhost", "127.0.0.1", process.env.NO_PROXY ?? process.env.no_proxy ?? ""].join(",") });
   private readonly publicDispatcher = publicUpstreamAgent();
+  private readonly serviceDispatcher = new Agent();
   private readonly headersTimeoutMs: number;
   private readonly bodyTimeoutMs: number;
   constructor(
@@ -80,7 +81,7 @@ export class CapabilityBroker {
     });
   }
   configure(value: SharedTools): void { this.validate(value); writeJsonFileAtomic(this.path, value, 0o600); this.tools = structuredClone(value); }
-  async close(): Promise<void> { await Promise.all([this.dispatcher.close(), this.publicDispatcher.close(), this.codex.close()]); }
+  async close(): Promise<void> { await Promise.all([this.dispatcher.close(), this.publicDispatcher.close(), this.serviceDispatcher.close(), this.codex.close()]); }
   describe() {
     const redact = (map: Record<string, SharedEndpoint>) => Object.fromEntries(Object.entries(map).map(([name, endpoint]) => [name, {
       url: endpoint.url, adminOnly: endpoint.adminOnly ?? false, methods: endpoint.methods,
@@ -193,7 +194,11 @@ export class CapabilityBroker {
     if (delivery.inject === "query") target.searchParams.set(delivery.field!, secret);
     else if (delivery.inject === "header") headers[delivery.field!] = secret;
     else headers.authorization = "Bearer " + secret;
-    await this.forward(req, res, target, headers, trustedNetwork ? this.dispatcher : this.publicDispatcher, undefined, validate);
+    // Docker 单标签服务名由本机网络解析，避免把内网请求送给外网代理。
+    // 非管理员个人绑定始终使用带公网地址检查的 dispatcher。
+    const dispatcher = !trustedNetwork ? this.publicDispatcher
+      : /^[a-z0-9][a-z0-9_-]*$/i.test(target.hostname) ? this.serviceDispatcher : this.dispatcher;
+    await this.forward(req, res, target, headers, dispatcher, undefined, validate);
   }
 
   private async forward(req: IncomingMessage, res: ServerResponse, target: URL, headers: Record<string, string | string[]>,
