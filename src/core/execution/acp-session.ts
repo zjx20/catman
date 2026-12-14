@@ -1071,17 +1071,48 @@ export class AcpSession {
   }
 }
 
+// 先订阅退出，再启动握手，避免错过握手失败或关闭时同步触发的退出事件。
+function watchProbeExit(proc: AcpDuplexStreams): (timeoutMs: number) => Promise<void> {
+  const exited = new Promise<void>(resolve => {
+    proc.onExit(() => resolve());
+    proc.onError(error => {
+      // spawn 失败没有子进程，也不会有 exit；发送信号失败等其他错误不代表进程已退出。
+      if ((error as NodeJS.ErrnoException).syscall?.startsWith("spawn")) resolve();
+    });
+  });
+  return async timeoutMs => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([exited, new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          console.warn(`[model-catalog] ACP 探测进程退出超时(${timeoutMs}ms)，发送 SIGKILL`);
+          proc.kill("SIGKILL");
+          // 强杀也是异步的，继续等 exit，但不能让异常进程阻塞整轮刷新。
+          timer = setTimeout(() => {
+            console.warn("[model-catalog] ACP 探测进程仍未确认退出，停止等待");
+            resolve();
+          }, 1000);
+        }, timeoutMs);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 /**
  * 零 Token 探测 ACP 子进程声明的模型列表：仅执行 `initialize` -> `session/new` -> `session/close`，
  * 不发送 `session/prompt`，不消耗任何模型推理额度。
  */
 export async function discoverAcpModels(
   spawner: AcpProcessSpawner,
-  opts: { cwd: string; timeoutMs?: number },
+  opts: { cwd: string; timeoutMs?: number; exitTimeoutMs?: number },
 ): Promise<Array<{ id: string; name?: string; description?: string }>> {
   const timeoutMs = opts.timeoutMs ?? 10_000;
   let discovered: Array<{ id: string; name?: string; description?: string }> = [];
-  const session = new AcpSession(spawner, {
+  const proc = spawner();
+  const waitForExit = watchProbeExit(proc);
+  const session = new AcpSession(() => proc, {
     cwd: opts.cwd,
     idleMs: 20,
     logLabel: "model-probe",
@@ -1103,5 +1134,6 @@ export async function discoverAcpModels(
   } finally {
     if (timer) clearTimeout(timer);
     session.close();
+    await waitForExit(opts.exitTimeoutMs ?? 5000);
   }
 }

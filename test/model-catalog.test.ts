@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, promises as fs, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type Config, type HarnessId } from "../src/config.js";
@@ -77,6 +77,84 @@ class FakeGatewayAgent {
     return { text: `ok:${opts.harness}:${opts.model ?? "default"}:${prompt}`, sessionId: sid, isError: false, turns: 1 };
   }
 }
+
+// 模拟 agy 在关闭 stdin 后仍要写最后一份状态。子进程不读测试进程的凭据。
+function probeCommand(mode: "flush" | "ignore" | "fail", marker: string): string[] {
+  return [process.execPath, "-e", `
+    const fs = require("node:fs");
+    const rl = require("node:readline").createInterface({ input: process.stdin });
+    const mode = process.argv[1];
+    if (mode !== "fail") setInterval(() => {}, 1000);
+    process.once("SIGTERM", () => {
+      if (mode !== "flush") return;
+      setTimeout(() => {
+        fs.writeFileSync("last-state", "flushed");
+        fs.writeFileSync(process.argv[2], process.cwd());
+        process.exit(0);
+      }, 40);
+    });
+    rl.on("line", line => {
+      const { id, method } = JSON.parse(line);
+      if (method === "initialize" && mode === "fail") process.exit(17);
+      const result = method === "initialize" ? { protocolVersion: 1 } : {
+        sessionId: "exit-probe",
+        configOptions: [{ id: "model", type: "select", options: [{ value: "gemini-exit-probe", name: "Probe" }] }]
+      };
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+    });
+  `, mode, marker];
+}
+
+test("ACP 模型探测等到子进程退场写盘完成才返回，忽略 SIGTERM 时有界强杀", { timeout: 15_000 }, async () => {
+  await withTempDir(async dir => {
+    for (const mode of ["flush", "ignore"] as const) {
+      const proc = spawnAcpSubprocess(probeCommand(mode, join(dir, "marker")), { cwd: dir, env: {} });
+      let exit: string | number | null | undefined;
+      proc.onExit((code, signal) => { exit = signal ?? code; });
+      try {
+        const models = await discoverAcpModels(() => proc, { cwd: dir, exitTimeoutMs: mode === "ignore" ? 100 : 3000 });
+        assert.equal(models[0]?.id, "gemini-exit-probe");
+        assert.equal(exit, mode === "ignore" ? "SIGKILL" : 0);
+        if (mode === "flush") assert.equal(readFileSync(join(dir, "last-state"), "utf8"), "flushed");
+      } finally { if (exit === undefined) proc.kill("SIGKILL"); }
+    }
+  });
+});
+
+test("agy 退出写盘后清理失败只告警，保留模型缓存和原始探测错误", async t => {
+  await withTempDir(async dir => {
+    const marker = join(dir, "marker");
+    const cachePath = join(dir, "catalog.json");
+    const warnings: string[] = [];
+    t.mock.method(console, "warn", (msg: string) => warnings.push(msg));
+    const cleanup: string[] = [];
+    t.mock.method(fs, "rm", async (path: string) => {
+      cleanup.push(path);
+      throw Object.assign(new Error("ENOTEMPTY"), { code: "ENOTEMPTY" });
+    });
+    try {
+      for (const mode of ["flush", "fail"] as const) {
+        const catalog = new ModelCatalog({
+          config: { ...baseConfig(dir), harness: "agy", acpCommand: probeCommand(mode, marker) },
+          env: () => ({}), cachePath, checkAvailability: () => ({ available: true }),
+        });
+        await catalog.refresh("agy");
+        const entry = catalog.entryOf("agy");
+        assert.equal(entry.source, mode === "flush" ? "discovered" : "cached");
+        assert.ok(entry.models.some(m => m.id === "gemini-exit-probe"));
+        if (mode === "flush") {
+          assert.equal(cleanup[0], readFileSync(marker, "utf8"));
+          assert.ok(existsSync(join(cleanup[0]!, "last-state")));
+        }
+      }
+      assert.equal(warnings.filter(w => /agy.*清理.*ENOTEMPTY/.test(w)).length, 2);
+      assert.equal(warnings.filter(w => /探测跳过/.test(w)).length, 1);
+      assert.ok(warnings.some(w => /探测跳过.*退出码 17/.test(w)));
+    } finally {
+      for (const path of cleanup) rmSync(path, { recursive: true, force: true });
+    }
+  });
+});
 
 test("零 Token 动态发现：Claude SDK supportedModels + 自定义 /v1/models 与 ACP configOptions 均不触发任何对话计费请求", async () => {
   await withTempDir(async (dir) => {

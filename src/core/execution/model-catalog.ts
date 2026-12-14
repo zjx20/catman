@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, mkdirSync, realpathSync, promises as fs, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -786,7 +786,12 @@ export class ModelCatalog {
       }
       return await this.discoverGenericAcpModels(sandbox);
     } finally {
-      rmSync(sandbox, { recursive: true, force: true });
+      // 清理失败不能覆盖已发现的模型或原始探测异常。
+      try {
+        await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 });
+      } catch (error) {
+        console.warn(`[model-catalog] ${harness} 探测临时目录清理失败 (${sandbox}): ${String(error)}`);
+      }
     }
   }
 
