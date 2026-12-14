@@ -1,12 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { executionFixture } from "./helpers/execution.js";
 import { OpsManager } from "../src/core/execution/ops.js";
 import { parseOpsMounts } from "../src/core/execution/ops-config.js";
 import { installOpsConnection } from "../src/core/execution/ops-cli.js";
+import { CODEX_PROBE_PAT } from "../src/core/execution/codex-probe.js";
+import { loadConfig } from "../src/config.js";
+import { ContextStore } from "../src/core/execution/contexts.js";
+import { ExecutionArtifacts } from "../src/core/execution/artifacts.js";
 import { RuntimeManager } from "../src/core/execution/runtime.js";
 
 function fixture() {
@@ -19,6 +23,84 @@ function fixture() {
   const ops = new OpsManager(config, f.contexts, f.runtimes, options);
   return { ...f, config, ops, notices, opsOptions: options, demote: () => { admin = false; }, cleanup: () => { ops.close(); f.cleanup(); } };
 }
+
+test("守护人格 Compose 运维配置可独立覆盖，配置损坏不阻塞救援启动", () => {
+  const compose = readFileSync(new URL("../docker-compose.yml", import.meta.url), "utf8");
+  const rescue = compose.split("\n  catman-rescue:")[1]!.split("\n    volumes:")[0]!;
+  for (const key of ["ENABLED", "MOUNTS", "DOCKER_SOCKET", "IMAGE", "MEMORY", "MAX_ACTIVE"]) {
+    assert.ok(rescue.includes("CATMAN_OPS_" + key + ": ${CATMAN_RESCUE_OPS_" + key + ":-${CATMAN_OPS_" + key + ":-"), key);
+  }
+  const original = process.env;
+  try {
+    process.env = { CATMAN_PERSONA: "rescue", CATMAN_OPS_ENABLED: "true", CATMAN_OPS_MOUNTS: '["/srv"]' };
+    assert.equal(loadConfig().ops?.mounts[0]?.target, "/srv");
+    process.env.CATMAN_OPS_MOUNTS = '["/"]';
+    assert.equal(loadConfig().ops, undefined);
+    process.env.CATMAN_PERSONA = "primary";
+    assert.throws(() => loadConfig(), /受保护/);
+  } finally { process.env = original; }
+});
+
+test("守护人格只挂运维手册，独立授权并在切换引擎时回收，主人格授权不受影响", async t => {
+  const f = fixture();
+  const dataDir = join(f.config.mainDataDir, "rescue");
+  const config = {
+    ...f.config, dataDir, persona: "rescue" as const, apiBase: "http://catman-rescue:8788",
+    codexAccountApiBase: "https://catman-rescue:9789", codexModelApiBase: "http://catman-rescue:9788",
+    acpCommand: ["test-acp"],
+  };
+  // 模拟 Docker 只检查投影和启动参数，不执行这些占位程序。
+  const bin = join(config.mainDataDir, "harness/codex/node_modules/.bin");
+  mkdirSync(bin, { recursive: true });
+  for (const name of ["codex", "codex-acp"]) symlinkSync(process.execPath, join(bin, name));
+  const oldEnv = process.env;
+  process.env = { ...oldEnv, CATMAN_CODEX_PAT: CODEX_PROBE_PAT };
+  t.after(() => { process.env = oldEnv; });
+  const contexts = new ContextStore(dataDir);
+  const runtimes = new RuntimeManager(config, contexts, { ...f.options, disabledSkills: () => ["catman-ops"] });
+  const ops = new OpsManager(config, contexts, runtimes, f.opsOptions);
+  t.after(() => { ops.close(); runtimes.close(); f.cleanup(); });
+  const adminRoot = join(process.env.CATMAN_RELEASE_LINK!, "skills/admin");
+  for (const name of ["catman-ops", "other"]) {
+    mkdirSync(join(adminRoot, name), { recursive: true });
+    writeFileSync(join(adminRoot, name, "SKILL.md"), "---\nname: catman-ops\n---\n");
+  }
+  const primary = await f.runtimes.ensure(f.contexts.chat("admin"));
+  const first = await f.ops.request(primary, "主会话");
+  await f.ops.grant("admin", first.id);
+  const ctx = contexts.chat("admin");
+  let parent = await runtimes.ensure(ctx, "claude");
+  const run = f.calls.filter(c => c.args[0] === "run").at(-1)!;
+  assert.equal(run.env?.CATMAN_API_BASE, config.apiBase);
+  const target = "/runtime/skills/release-admin/catman-ops";
+  assert.deepEqual(run.args.filter(a => a.includes("/skills/admin")), [
+    `type=bind,src=/host/catman/releases/fixture/skills/admin/catman-ops,dst=${target},readonly`,
+  ]);
+  assert.ok(!run.args.some(a => a.split(",").includes("dst=/catman-src") || a.includes("docker.sock")));
+  const projection = new ExecutionArtifacts(dataDir).projection(ctx.id, parent.container.slice(-16));
+  for (const dir of ["skills", "cli-skills"]) assert.equal(readlinkSync(join(projection, dir, "catman-ops")), target);
+  await assert.rejects(ops.grant("admin", first.id), /没有属于/);
+  await assert.rejects(ops.connection(parent), /尚未/);
+  for (const harness of ["agy", "codex", "acp", "claude"] as const) {
+    const request = await ops.request(parent, "守护会话");
+    await assert.rejects(f.ops.grant("admin", request.id), /没有属于/);
+    await ops.grant("admin", request.id);
+    const connection = await ops.connection(parent);
+    assert.match(connection.description, /守护人格/);
+    assert.doesNotMatch(connection.description, /自进化源码拉取/);
+    const command = f.calls.find(c => c.args[0] === "run" && c.args.includes(request.container))!;
+    assert.ok(command.args.some(a => a.includes("src=/host/catman/rescue/tenants/")));
+    assert.ok(command.args.some(a => a.includes("src=/host/catman/rescue/execution/ops/")));
+    const replacement = await runtimes.ensure(ctx, harness);
+    assert.notEqual(replacement.container, parent.container);
+    assert.equal(ops.list("admin").length, 0);
+    assert.ok(!f.containers.has(request.container));
+    await assert.rejects(ops.connection(replacement), /尚未/);
+    assert.equal(replacement.harness, harness);
+    parent = replacement;
+  }
+  assert.equal((await f.ops.connection(primary)).id, first.id);
+});
 
 test("部署运维目录支持多个完整目录和只读映射，拒绝危险或重叠目标", () => {
   assert.deepEqual(parseOpsMounts('["/opt/services","/mnt/usb"]'), [{ source: "/opt/services", target: "/opt/services", readOnly: false }, { source: "/mnt/usb", target: "/mnt/usb", readOnly: false }]);

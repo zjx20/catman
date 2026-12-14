@@ -8,8 +8,12 @@ description: 管理员排查或维护宿主机程序、部署目录和 Docker �
 普通 Bash 在会话 worker 中，只能看到原有挂载。需要查看宿主部署目录、修改宿主文件、
 操作宿主 Docker 或为自进化制备取得宿主权限时，使用此流程。只处理 workspace 或个人文件无需申请。
 
+守护人格优先使用 `catman-rescue` 的固定诊断和恢复接口。需要额外宿主操作时，在守护人格会话内单独申请和授权。
+两个人格的授权互不通用。守护人格不拉取源码、不改代码、不制备，版本恢复仍走固定接口。
+
 ## 申请与等待
 
+若登录 shell 的 `PATH` 找不到 `catman-ops`，使用 `/runtime/bin/catman-ops`。
 先运行 `catman-ops status`。已有授权就复用；部署未启用时告诉用户需要配置，不要尝试其他提权通道。
 没有授权时运行 `catman-ops request '本次任务与需要查看或修改的资源'`。
 挂载目录和 Docker socket 由部署配置决定，申请不能增加路径或权限。
@@ -53,7 +57,7 @@ SCRIPT
 相对路径从共享 workspace 开始，worker 与运维容器里路径相同；脚本、备份与日志放在这里即可互见。
 默认镜像带 Bash、git、curl、SSH/SCP、网络排查工具、Docker CLI/Compose；自定义镜像以实际工具为准。
 
-## 拉取 catman 源码
+## 拉取 catman 源码（仅主人格）
 
 已获含 Docker socket 的授权后，运行 `catman-ops connect`，执行系统清单里的“自进化源码拉取”命令。
 系统按当前部署生成控制服务容器名、源码路径和 owner UID，命令通过 `docker exec` 在控制服务内从 origin 拉取。

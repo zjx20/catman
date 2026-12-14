@@ -231,7 +231,11 @@ export class RuntimeManager {
       mount(join(release, "package.json"), "/runtime/release/package.json", true);
       mount(projection, "/runtime/bin", true);
       for (const group of skillGroups) {
-        mount(group.sourceDir, group.containerDir, true);
+        if (group.mountEntriesOnly) {
+          for (const { dirName } of group.entries) mount(join(group.sourceDir, dirName), join(group.containerDir, dirName), true);
+        } else {
+          mount(group.sourceDir, group.containerDir, true);
+        }
       }
       for (const spec of harness.containerMounts({ config: this.config, paths: p, projectionDir: projection, releaseDir: release })) {
         // 先以控制面 uid 建好 HOME 下的子挂载父目录（目录挂载点连自身一并建好），避免 Docker daemon 以 root 创建只读目录导致容器内报 EACCES 或残留 root 空桩。

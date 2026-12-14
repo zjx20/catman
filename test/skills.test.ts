@@ -39,7 +39,7 @@ const PATHS = {
   courierDir: "/data/courier",
 };
 
-test("仓库分层内置 skill：webgrab 对主人格全体可见，catman-ops 仅进入主人格管理员列表，救援人格均不挂载", () => {
+test("仓库分层内置 skill：webgrab 对主人格全体可见，两个人格仅管理员获得 catman-ops", () => {
   withTempDir((dataDir) => {
     writeSkills(generatedSkillsDir(dataDir), { modelAllowlist: ["opus"] }, PATHS, "primary");
     const adminPool = discoverAvailableSkills({ dataDir, releaseDir: REPO_ROOT, isAdmin: true });
@@ -55,8 +55,9 @@ test("仓库分层内置 skill：webgrab 对主人格全体可见，catman-ops �
 
     writeSkills(generatedSkillsDir(dataDir), { modelAllowlist: ["opus"] }, PATHS, "rescue");
     const rescueGroups = resolveSkillGroups({ dataDir, releaseDir: REPO_ROOT, persona: "rescue", isAdmin: true });
-    assert.ok(rescueGroups.every((g) => g.id.startsWith("gen-")), "守护人格只挂 generated-skills 白名单分组");
-    assert.ok(!skillsFor("rescue", true, { onDisk: adminPool }).includes(OPS_SKILL));
+    assert.deepEqual(rescueGroups.filter(g => !g.id.startsWith("gen-")).flatMap(g => g.entries.map(e => e.dirName)), [OPS_SKILL]);
+    const rescueUser = resolveSkillGroups({ dataDir, releaseDir: REPO_ROOT, persona: "rescue", isAdmin: false });
+    assert.deepEqual(rescueUser.map(g => g.id), ["gen-user"]);
   });
 });
 
@@ -86,7 +87,7 @@ test("自进化和救援指引不得暴露宿主路径或凭据", () => {
 test("默认 skill 按人格和管理员身份隔离，救援与自进化互斥", () => {
   assert.deepEqual(skillsFor("primary", false), [USER_SKILL, CRON_SKILL]);
   assert.deepEqual(skillsFor("rescue", false), [USER_SKILL]);
-  assert.deepEqual(skillsFor("rescue", true), [USER_SKILL, ADMIN_SKILL, RESCUE_SKILL]);
+  assert.deepEqual(skillsFor("rescue", true), [USER_SKILL, ADMIN_SKILL, RESCUE_SKILL, OPS_SKILL]);
   const primary = skillsFor("primary", true);
   assert.ok(primary.includes(ADMIN_SKILL));
   assert.ok(primary.includes(EVOLVE_SKILL));
@@ -112,6 +113,7 @@ test("救援 skill 使用固定诊断和恢复接口", () => {
   assert.match(body, /api\/execution\/diagnostics/);
   assert.match(body, /api\/execution\/recover/);
   assert.match(body, /demote/);
+  assert.match(body, /catman-ops.*硬指令授权/);
   assert.doesNotMatch(body, /docker restart|docker logs/);
   assert.equal(body.includes(canonicalOf("publish")), false);
 });
@@ -191,8 +193,8 @@ test("磁盘读不到时退回硬编码名单 —— 一次 readdir 失败不该
 });
 
 test("守护人格是白名单:磁盘现状与 disabledSkills 都动不了它", () => {
-  const noisy = { onDisk: ["catman-mediacenter", EVOLVE_SKILL], disabled: [RESCUE_SKILL] };
-  assert.deepEqual(skillsFor("rescue", true, noisy), [USER_SKILL, ADMIN_SKILL, RESCUE_SKILL]);
+  const noisy = { onDisk: ["catman-mediacenter", EVOLVE_SKILL], disabled: [RESCUE_SKILL, OPS_SKILL] };
+  assert.deepEqual(skillsFor("rescue", true, noisy), [USER_SKILL, ADMIN_SKILL, RESCUE_SKILL, OPS_SKILL]);
   assert.deepEqual(skillsFor("rescue", false, noisy), [USER_SKILL]);
 });
 

@@ -26,7 +26,7 @@ test("worker 只挂当前上下文和 owner home，不给控制面、Docker 或�
 });
 test("只有管理员的运行环境挂载自进化源码", async () => {
   const f = executionFixture(true);
-  try { await f.runtimes.ensure(f.contexts.chat("admin")); assert.ok(f.calls.find(c => c.args[0] === "run")!.args.some(a => a.includes("dst=/catman-src"))); }
+  try { await f.runtimes.ensure(f.contexts.chat("admin")); assert.ok(f.calls.find(c => c.args[0] === "run")!.args.some(a => a.split(",").includes("dst=/catman-src"))); }
   finally { f.cleanup(); }
 });
 test("守护人格的上下文宿主路径保留 rescue 前缀，release 仍来自主数据根", async () => {
@@ -40,7 +40,7 @@ test("守护人格的上下文宿主路径保留 rescue 前缀，release 仍来�
     const mounts = f.calls.find(c => c.args[0] === "run")!.args.filter(arg => arg.startsWith("type=bind"));
     assert.ok(mounts.some(m => m.includes("src=/host/catman/rescue/tenants/")));
     assert.ok(mounts.some(m => m.includes("src=/host/catman/releases/fixture/dist")));
-    assert.ok(!mounts.some(m => m.includes("dst=/catman-src")));
+    assert.ok(!mounts.some(m => m.split(",").includes("dst=/catman-src")));
   } finally { f.cleanup(); }
 });
 test("同一上下文并发请求只建一个容器，重启认领保留原身份与期限", async () => {

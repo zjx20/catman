@@ -722,7 +722,7 @@ docker build --build-arg CATMAN_BASE_IMAGE=catman-env:1 \
   -t catman-ops:1 -f docker/Dockerfile.ops .
 ```
 
-在部署 `.env` 设置，定制 Compose 需要显式把这些环境变量传给主控制服务：
+在部署 `.env` 设置，定制 Compose 需要显式把这些环境变量传给要启用运维的控制服务：
 
 ```dotenv
 CATMAN_OPS_ENABLED=true
@@ -735,7 +735,13 @@ CATMAN_OPS_MAX_ACTIVE=1
 
 默认关闭，Docker socket 默认不挂载。`CATMAN_OPS_MOUNTS` 是 JSON 数组；字符串按宿主原路径可写挂载，也支持 `{"source":"/host/config","target":"/config","readOnly":true}`。源路径属于 Docker daemon 宿主，不要求控制服务能访问；不存在则授权启动失败，不自动创建空目录。目标不能覆盖系统目录、与其他目标嵌套或覆盖当前 workspace。软链接目标只有在额外挂载覆盖它时才可访问；`/opt/services` 与 `/mnt/usb` 同时挂载可覆盖常见的外置存储链接。
 
-内置 [`catman-ops` skill](skills/admin/catman-ops/SKILL.md) 的正文在仓库中维护，SSH 封装实现在 [`ops-cli.ts`](src/core/execution/ops-cli.ts)。它们随 Git 版本和 release 一起发布；worker 启动时直接从当前 release 的 `skills/admin/` 整目录只读挂载（仅提供给主人格管理员），不再复制到持久化数据目录。Skill 说明申请时机、等待用户硬指令、资源使用、连接方式与回收。授权成功后，系统直接回复容器镜像、实际目录映射及读写模式、Docker socket、共享 workspace、SSH 使用方式与回收规则，并把同一份清单送入原 agent 会话继续任务。运行 `catman-ops connect` 会将本次授权专属的 SSH 私钥、固定主机公钥与配置写入该 worker 的 `/tmp`，输出清单、封装工具用法、`ssh -F ... catman-ops` 登录命令和 `scp` 示例。私钥不进入工具输出、共享 credential、skill 或 workspace。
+标准 Compose 中，守护人格默认沿用上面的六项部署参数。把变量前缀 `CATMAN_OPS_` 换为 `CATMAN_RESCUE_OPS_` 可逐项覆盖。例如 `CATMAN_RESCUE_OPS_ENABLED=false` 单独关闭救援运维，`CATMAN_RESCUE_OPS_DOCKER_SOCKET=false` 关闭救援运维容器的 Docker 权限，`CATMAN_RESCUE_OPS_MOUNTS=[]` 清空额外挂载。挂载清单或数量限制解析失败时，守护人格停用运维并记录错误，仍启动看门狗和诊断服务。
+
+两个人格分别计算并发上限、保存授权记录。切到守护人格后，在该人格内用 `/运维` 查看状态，在发起申请的人格内批准。切换人格不会转移授权，切换引擎导致原 worker 回收时，附属运维环境一起回收。守护人格优先使用固定诊断和恢复接口，额外宿主操作才申请运维。
+
+已有部署需要同步 Compose 配置并重建 `catman-rescue`，同时按稳定面流程将含修复的版本钉为 `pinned`。只发布主人格不会更新守护人格。用新建的守护人格管理员 worker 验证手册和授权。
+
+内置 [`catman-ops` skill](skills/admin/catman-ops/SKILL.md) 的正文在仓库中维护，SSH 封装实现在 [`ops-cli.ts`](src/core/execution/ops-cli.ts)。它们随 Git 版本和 release 一起发布；主人格管理员 worker 只读挂载当前 release 的 `skills/admin/`，守护人格管理员 worker 只读挂载钉住版本的 `skills/admin/catman-ops/`。普通用户不挂载这两个目录。Skill 说明申请时机、等待用户硬指令、资源使用、连接方式与回收。授权成功后，系统直接回复容器镜像、实际目录映射及读写模式、Docker socket、共享 workspace、SSH 使用方式与回收规则，并把同一份清单送入原 agent 会话继续任务。运行 `catman-ops connect` 会将本次授权专属的 SSH 私钥、固定主机公钥与配置写入该 worker 的 `/tmp`，输出清单、封装工具用法、`ssh -F ... catman-ops` 登录命令和 `scp` 示例。私钥不进入工具输出、共享 credential、skill 或 workspace。
 
 自动操作用封装工具，不需要手写嵌套 SSH 命令：
 

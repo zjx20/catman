@@ -187,6 +187,24 @@ export interface Config {
   tz: string;
 }
 
+function loadOpsConfig(persona: Persona): Pick<Config, "ops"> {
+  if (!bool("CATMAN_OPS_ENABLED", false)) return {};
+  try {
+    return { ops: {
+      image: str("CATMAN_OPS_IMAGE", "catman-ops:1"),
+      mounts: parseOpsMounts(str("CATMAN_OPS_MOUNTS", "[]")),
+      dockerSocket: bool("CATMAN_OPS_DOCKER_SOCKET", false),
+      memory: str("CATMAN_OPS_MEMORY", "512m"),
+      maxActive: boundedNum("CATMAN_OPS_MAX_ACTIVE", 1, 1, 16),
+    } };
+  } catch (error) {
+    // loadConfig 先于看门狗启动。站点运维配置损坏时，守护人格仍须能诊断和恢复。
+    if (persona !== "rescue") throw error;
+    console.error("[rescue] 运维配置无效，已关闭临时运维环境。请检查挂载清单和数量限制。");
+    return {};
+  }
+}
+
 export function loadConfig(): Config {
   const dataDir = str("CATMAN_DATA_DIR", "/data");
   // 主 /data 默认就是 dataDir;只有守护人格会把两者分开(它自己写 /data/rescue,
@@ -275,13 +293,7 @@ export function loadConfig(): Config {
     runtimeIdleMs: boundedNum("CATMAN_RUNTIME_IDLE_MS", HOUR, 10 * 60_000, 7 * DAY),
     sessionMemoryLimit: str("CATMAN_SESSION_MEMORY", "700m"),
     sessionImage: str("CATMAN_SESSION_IMAGE", "catman-env:1"),
-    ...(bool("CATMAN_OPS_ENABLED", false) ? { ops: {
-      image: str("CATMAN_OPS_IMAGE", "catman-ops:1"),
-      mounts: parseOpsMounts(str("CATMAN_OPS_MOUNTS", "[]")),
-      dockerSocket: bool("CATMAN_OPS_DOCKER_SOCKET", false),
-      memory: str("CATMAN_OPS_MEMORY", "512m"),
-      maxActive: boundedNum("CATMAN_OPS_MAX_ACTIVE", 1, 1, 16),
-    } } : {}),
+    ...loadOpsConfig(persona),
     cgroupRoot: str("CATMAN_CGROUP_ROOT", "/sys/fs/cgroup/docker"),
   };
 }

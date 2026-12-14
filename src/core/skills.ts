@@ -82,7 +82,7 @@ export const ADMIN_SKILLS: readonly string[] = [USER_SKILL, CRON_SKILL, ADMIN_SK
 /**
  * 守护人格的 admin 回合可见的 skill。**这一支是白名单,不是兜底** —— 见 `skillsFor`。
  */
-export const RESCUE_SKILLS: readonly string[] = [USER_SKILL, ADMIN_SKILL, RESCUE_SKILL];
+export const RESCUE_SKILLS: readonly string[] = [USER_SKILL, ADMIN_SKILL, RESCUE_SKILL, OPS_SKILL];
 
 const SAFE_SKILL_DIR = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
@@ -389,6 +389,8 @@ GET $CATMAN_API_BASE/api/execution/diagnostics，请求头 X-Catman-Session: $CA
 
 确认需要恢复时 POST $CATMAN_API_BASE/api/execution/recover，JSON 为 {"action":"restart-primary"} 或 {"action":"demote"}。
 服务端只允许固定的恢复操作，通过固化 deployer 执行；不接受任意 Docker 命令或宿主路径。
+需要额外排查宿主时，按 ${OPS_SKILL} 手册在守护人格当前会话单独申请，等待用户硬指令授权。
+主人格的授权不能复用。运维权限不改变救援职责，不改代码、不制备、不改发布指针。
 恢复后报告原因和结果，提醒用户用 ${canonicalOf("primaryPersona")} 切回主人格。
 `;
 }
@@ -485,6 +487,8 @@ export interface SkillMountGroup {
   readonly tier: SkillTier;
   readonly sourceDir: string;
   readonly containerDir: string;
+  /** 守护人格只挂钉住版本里的指定子目录，不能暴露整个管理员目录。 */
+  readonly mountEntriesOnly?: boolean;
   readonly entries: readonly SkillDirEntry[];
 }
 
@@ -492,7 +496,7 @@ export interface SkillMountGroup {
  * 按当前人格与管理员身份解析需要整目录只读挂载的 skill 分组。
  *
  * - 非管理员绝不挂载任何 `admin` 分组目录（物理级隔离）；
- * - 守护人格只挂载固定白名单所在的 `gen-*` 分组，不继承 `release` 或 `shared` 磁盘现状；
+ * - 守护人格只挂载 `gen-*` 分组及管理员专用的固定运维手册；
  * - 顺序即同名优先级：`gen-*` > `release-*` > `shared-*`。
  */
 export function resolveSkillGroups(input: {
@@ -511,9 +515,18 @@ export function resolveSkillGroups(input: {
         ? [{ id: "gen-admin", kind: "builtin" as const, tier: "admin" as const, sourceDir: join(genRoot, "admin"), containerDir: "/runtime/skills/gen-admin" }]
         : []),
     ];
-    return candidates
+    const groups: SkillMountGroup[] = candidates
       .filter((c) => existsSync(c.sourceDir))
-      .map((c) => ({ ...c, entries: scanSkillEntries(c.sourceDir).filter((e) => allowed.has(e.canonicalName)) }));
+      .map((c) => ({ ...c, entries: scanSkillEntries(c.sourceDir).filter((e) => e.canonicalName !== OPS_SKILL && allowed.has(e.canonicalName)) }));
+    if (isAdmin && releaseDir) {
+      const sourceDir = join(releaseDir, "skills", "admin");
+      const entries = scanSkillEntries(sourceDir).filter(e => e.dirName === OPS_SKILL && e.canonicalName === OPS_SKILL);
+      if (entries.length) groups.push({
+        id: "release-admin", kind: "builtin", tier: "admin", sourceDir,
+        containerDir: "/runtime/skills/release-admin", mountEntriesOnly: true, entries,
+      });
+    }
+    return groups;
   }
 
   const sharedRoot = sharedSkillsDir(dataDir);

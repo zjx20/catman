@@ -216,6 +216,7 @@ class FakeAgent {
 }
 
 interface BuildOpts {
+  persona?: GatewayOptions["persona"];
   quota?: GatewayOptions["quota"];
   execution?: import("../src/core/gateway.js").GatewayOptions["execution"];
   failSend?: boolean;
@@ -321,6 +322,7 @@ function build(now: () => number, opts: BuildOpts = {}) {
   });
   const turns = new TurnTokens();
   const gw = new Gateway({
+    persona: opts.persona,
     ...(opts.execution ? { execution: opts.execution } : {}),
     ...(opts.releasePush ? { releasePush: opts.releasePush } : {}),
     channel,
@@ -369,11 +371,11 @@ test.after(() => {
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
 });
 
-test("运维只有用户硬指令授权，清单自动续接原会话；重复授权不重复启动回合", async () => {
+for (const persona of ["primary", "rescue"] as const) test(`${persona} 运维只有用户硬指令授权，清单自动续接原会话；重复授权不重复启动回合`, async () => {
   const f = executionFixture(true);
-  const config = { ...f.config, ops: { image: "catman-ops:test", mounts: [{ source: "/opt/services", target: "/opt/services", readOnly: false }], dockerSocket: true, memory: "256m", maxActive: 1 } };
+  const config = { ...f.config, persona, ops: { image: "catman-ops:test", mounts: [{ source: "/opt/services", target: "/opt/services", readOnly: false }], dockerSocket: true, memory: "256m", maxActive: 1 } };
   const ops = new OpsManager(config, f.contexts, f.runtimes, { isAdmin: user => user === U1, notify: (user, context, text) => f.runtimes.notifyUser(user, context, text) });
-  const h = build(Date.now, { settings: { adminUserKeys: [U1] }, execution: { contexts: f.contexts, runtimes: f.runtimes, ops } });
+  const h = build(Date.now, { persona, settings: { adminUserKeys: [U1] }, execution: { contexts: f.contexts, runtimes: f.runtimes, ops } });
   try {
     await h.channel.receive(U1, "检查服务");
     const context = f.contexts.all(U1)[0]!;
@@ -386,6 +388,7 @@ test("运维只有用户硬指令授权，清单自动续接原会话；重复�
     await waitUntil(() => h.agent.calls.length === 2 && !h.turns.foregroundFor(U1), "授权后续接");
     const continuation = h.agent.calls[1]!;
     assert.equal(continuation.resume, h.agent.calls[0]!.resume ?? "sess-1");
+    assert.match(continuation.prompt, persona === "rescue" ? /守护人格/ : /主人格/);
     assert.match(continuation.prompt, /\/opt\/services/); assert.match(continuation.prompt, /docker.sock/); assert.match(continuation.prompt, /catman-ops connect/);
     const delivered = f.runtimes.pending(context.id).find(e => e.text.includes("已授权")); assert.equal(delivered?.delivered, true);
     await h.channel.receive(U1, `/授权 ${request.id}`);
