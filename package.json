@@ -4,7 +4,8 @@
   "description": "Personal Claude assistant on OpenWrt Docker with WeChat (iLink) gateway",
   "main": "index.js",
   "scripts": {
-    "test": "node --import tsx --test ${CATMAN_TEST_FLAGS:-} test/**/*.test.ts",
+    "test": "node --import tsx --test ${CATMAN_TEST_FLAGS:-} test/**/*.test.ts ${CATMAN_CODEX_TEST_INSTALL:+test/codex-native.integration.ts}",
+    "test:codex": "node --import tsx --test test/codex-native.integration.ts",
     "test:docker": "npm run build && node --import tsx --test test/docker/*.integration.ts",
     "build": "tsc",
     "start": "node dist/src/index.js",

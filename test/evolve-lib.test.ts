@@ -152,55 +152,22 @@ test("并发制备不能清理仍被使用的目录;TERM 清理,SIGKILL 残骸�
   } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("指针:pointer_set 换指向,pointer_sha 读得回来", () => {
+test("指针切换拒绝无效目标，残留临时链接不影响下一次切换", () => {
   withDir((dir) => {
     makeRelease(dir, "aaa111");
     makeRelease(dir, "bbb222");
-    inLib(dir, `pointer_set current aaa111`);
-    assert.equal(inLib(dir, `pointer_sha current`), "aaa111");
-    inLib(dir, `pointer_set current bbb222`);
-    assert.equal(inLib(dir, `pointer_sha current`), "bbb222");
-  });
-});
-
-test("指针:目标不存在时拒绝设置 —— 宁可不动,也不能把 current 指向空气", () => {
-  withDir((dir) => {
-    makeRelease(dir, "aaa111");
-    inLib(dir, `pointer_set current aaa111`);
+    assert.equal(inLib(dir, "pointer_set current aaa111; pointer_sha current"), "aaa111");
     assert.throws(() => inLib(dir, `pointer_set current 不存在的sha`));
     assert.equal(inLib(dir, `pointer_sha current`), "aaa111", "失败后原指向不变");
-  });
-});
-
-test("指针:换链接可从任意断点重跑 —— 残留的 .tmp 不能让下一次部署卡住", () => {
-  // deployer 可能在 ln 与 mv 之间被杀(软路由 OOM 是常态)。那时容器已经停了,
-  // 若下一次因为 EEXIST 失败就没人拉起它 —— 这是"永久下线"的一条现实路径。
-  withDir((dir) => {
-    makeRelease(dir, "aaa111");
     symlinkSync("aaa111", join(dir, "current.tmp")); // 模拟上次死在半路
-    inLib(dir, `pointer_set current aaa111`);
-    assert.equal(inLib(dir, `pointer_sha current`), "aaa111");
+    assert.equal(inLib(dir, "pointer_set current bbb222; pointer_sha current"), "bbb222");
   });
 });
 
-test("已验证清单:新的置顶,顺序即回滚顺序", () => {
+test("已验证清单按最近一次部署去重，只保留最新的三个版本", () => {
   withDir((dir) => {
-    inLib(dir, `history_push old1; history_push mid2; history_push new3`);
-    assert.deepEqual(inLib(dir, `history_shas`).split("\n"), ["new3", "mid2", "old1"]);
-  });
-});
-
-test("已验证清单:同一个 sha 重复部署不会占两格", () => {
-  withDir((dir) => {
-    inLib(dir, `history_push a; history_push b; history_push a`);
-    assert.deepEqual(inLib(dir, `history_shas`).split("\n"), ["a", "b"]);
-  });
-});
-
-test("已验证清单:超出保留数的被挤掉,保留的是最新几个", () => {
-  withDir((dir) => {
-    inLib(dir, `export CATMAN_KEEP_VERIFIED=3; history_push a; history_push b; history_push c; history_push d`);
-    assert.deepEqual(inLib(dir, `history_shas`).split("\n"), ["d", "c", "b"]);
+    const history = inLib(dir, "KEEP_VERIFIED=3; for sha in a b c b d; do history_push $sha; done; history_shas");
+    assert.deepEqual(history.split("\n"), ["d", "b", "c"]);
   });
 });
 
@@ -215,33 +182,13 @@ test("已验证清单:文件损坏时读出空清单而不是崩 —— 崩了�
   });
 });
 
-test("release 校验:完整的通过", () => {
-  withDir((dir) => {
-    makeRelease(dir, "good111");
-    assert.equal(inLib(dir, `release_verify good111 && echo OK`), "OK");
-  });
-});
-
-test("release 校验:dist 被改过就拒绝 —— git 对 dist 全盲,清单是唯一的门", () => {
+test("release 校验只接受完整内容，篡改 dist 后拒绝且不污染回滚目标的 stdout", () => {
   withDir((dir) => {
     makeRelease(dir, "patched1");
-    // 模拟"热补丁":直接改 dist 里的字节。git status 对此一无所知(dist 在 .gitignore 里),
-    // 所以如果没有内容清单,一个被手工改过的 release 会被当成"已验证"记进回滚目标。
+    assert.equal(inLib(dir, "release_verify patched1 && echo OK"), "OK");
     writeFileSync(join(dir, "patched1", "dist", "src", "index.js"), "// 偷偷改过\n");
-    assert.equal(inLib(dir, `release_verify patched1 && echo OK || echo REJECT`), "REJECT");
-  });
-});
-
-test("release 校验:失败时 stdout 必须一个字都不出 —— 否则回滚会切到一个垃圾路径", () => {
-  // pick_rollback_target 在命令替换里调 release_verify,再把选中的 sha 打到 stdout。
-  // 校验失败时若有任何东西漏到 stdout(`sha256sum -c` 默认就把不匹配的文件名打在
-  // 那里),它就会混进被捕获的 sha,`revert_to` 拿到的是一个不存在的目录 ——
-  // 回滚这个最后防线自己失效,而且是静默的。
-  withDir((dir) => {
-    makeRelease(dir, "tamper1");
-    writeFileSync(join(dir, "tamper1", "dist", "src", "index.js"), "// 偷偷改过\n");
-    const out = inLib(dir, `release_verify tamper1 2>/dev/null || true`);
-    assert.equal(out, "", `校验失败时 stdout 该是空的,实际是:${out}`);
+    // pick_rollback_target 用命令替换取 sha，校验失败时多打印文件名会破坏回滚。
+    assert.equal(inLib(dir, "release_verify patched1 && echo OK || echo REJECT"), "REJECT");
   });
 });
 
@@ -366,33 +313,26 @@ test("git 属主放行:一次可以放行多个仓库(init 要同时碰源仓库
 /** release 目录一律以 40 位十六进制命名(prepare 用的是 `git rev-parse` 的输出)。 */
 const SHA = (c: string) => c.repeat(40);
 
-test("GC:指针不是 release —— 绝不能顺着 current/stable/pinned 把目标掏空", () => {
-  // 带尾斜杠的 glob 会把**指向目录的符号链接**一并列出来,而它们的名字当然不在
-  // 保留集里;`rm -rf current/` 于是跟着链接进去删内容,链接本身完好无损 ——
-  // 日志上只有一句"GC 清理 release current",而 current 与回滚目标同时变成空目录。
+test("GC 只清理无人引用的 release，保留指针目标、历史版本和非 release 目录", () => {
   withDir((dir) => {
-    const [a, b] = [SHA("a"), SHA("b")];
-    makeRelease(dir, a);
-    makeRelease(dir, b);
-    inLib(dir, `history_push ${a}`);
-    inLib(dir, `pointer_set current ${a}; pointer_set stable ${a}; pointer_set pinned ${b}`);
-    inLib(dir, `release_gc`);
-
-    assert.ok(existsSync(join(dir, a, "VERSION")), "current/stable 指着的 release 被掏空了");
-    assert.ok(existsSync(join(dir, b, "VERSION")), "pinned 指着的 release 被掏空了");
-    assert.equal(inLib(dir, `pointer_sha current`), a, "指针本身也得还在");
-    assert.equal(inLib(dir, `pointer_sha pinned`), b);
-  });
-});
-
-test("GC:清单与指针都不认的才删", () => {
-  withDir((dir) => {
-    const [a, c] = [SHA("a"), SHA("c")];
-    makeRelease(dir, a);
-    makeRelease(dir, c);
-    inLib(dir, `history_push ${a}; pointer_set current ${a}; release_gc`);
-    assert.ok(existsSync(join(dir, a)), "清单里的要留");
-    assert.ok(!existsSync(join(dir, c)), "谁都不认的该删,否则磁盘会被历史版本吃光");
+    const current = SHA("a"), pinned = SHA("b"), unused = SHA("c"), history = SHA("d");
+    for (const sha of [current, pinned, unused, history]) makeRelease(dir, sha);
+    const tmp = current + ".tmp";
+    mkdirSync(join(dir, tmp));
+    mkdirSync(join(dir, "manual"));
+    inLib(dir, [
+      "history_push " + history,
+      "pointer_set current " + current,
+      "pointer_set stable " + current,
+      "pointer_set pinned " + pinned,
+      "release_gc",
+    ].join("; "));
+    for (const sha of [current, pinned, history]) assert.ok(existsSync(join(dir, sha, "VERSION")), sha);
+    assert.equal(inLib(dir, "pointer_sha current"), current);
+    assert.equal(inLib(dir, "pointer_sha pinned"), pinned);
+    assert.ok(!existsSync(join(dir, unused)));
+    assert.ok(existsSync(join(dir, tmp)));
+    assert.ok(existsSync(join(dir, "manual")));
   });
 });
 
@@ -436,22 +376,8 @@ test("GC:Docker 不可读时跳过清理 —— 宁可漏删,不可错删", () =
   });
 });
 
-test("GC:名字不像 release 的一概不碰 —— 宁可漏删,不可错删", () => {
-  // 第二道闸。制备中途留下的 `<sha>.tmp`、人手工放进来的东西,都不该被 GC 处置:
-  // 漏删只是占点磁盘(人看得见),错删的却是出事时唯一能回退的东西。
-  withDir((dir) => {
-    const a = SHA("a");
-    makeRelease(dir, a);
-    makeRelease(dir, `${a.slice(0, 39)}.tmp`);
-    mkdirSync(join(dir, "某个手工放进来的目录"), { recursive: true });
-    inLib(dir, `history_push ${a}; pointer_set current ${a}; release_gc`);
-    assert.ok(existsSync(join(dir, `${a.slice(0, 39)}.tmp`)), "制备中途的 .tmp 不该被动");
-    assert.ok(existsSync(join(dir, "某个手工放进来的目录")), "不认识的目录不该被动");
-  });
-});
-
 /**
- * 制备残骸的清理。GC 明确不碰 `<sha>.tmp`(上一个用例),所以清它的责任全在
+ * 制备残骸的清理。GC 不碰 <sha>.tmp，所以清它的责任全在
  * `rm_release_tmp` 身上 —— 而它清不掉的后果不是占磁盘,是**下一次制备跑不起来**:
  * prepare 的第一行就是删这个目录,删不掉就 `set -e` 当场退出。
  */
@@ -594,21 +520,13 @@ test("锁:被占着时拒绝第二次获取", () => {
   });
 });
 
-test("锁:心跳过期后可以接管 —— 否则一次 OOM 就把部署能力永久锁死", () => {
+test("锁:心跳过期或文件损坏后可以接管", () => {
   withDir((dir) => {
-    mkdirSync(dir, { recursive: true });
-    // 一把 1 小时前的锁(> 45 分钟的判死阈值)。
     const stale = Math.floor(Date.now() / 1000) - 3600;
-    writeFileSync(join(dir, ".deploy-lock"), JSON.stringify({ owner: "dead", heartbeat: stale }));
-    assert.equal(inLib(dir, `lock_acquire newone && echo OK`), "OK");
-  });
-});
-
-test("锁:读不懂的锁文件按已死处理 —— 一把读不懂的锁若能永久挡住部署,连回滚都做不了", () => {
-  withDir((dir) => {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, ".deploy-lock"), "{损坏");
-    assert.equal(inLib(dir, `lock_acquire newone && echo OK`), "OK");
+    for (const previous of [JSON.stringify({ owner: "dead", heartbeat: stale }), "{损坏"]) {
+      writeFileSync(join(dir, ".deploy-lock"), previous);
+      assert.equal(inLib(dir, "lock_acquire newone && echo OK"), "OK", previous);
+    }
   });
 });
 
@@ -692,51 +610,24 @@ test("固化环境:env 不存在时静默跳过 —— 源码树里跑就是这�
 // 这张分类表**必须住在固化侧**:它要是住在被自我进化改写的那棵树里,agent 只要
 // 顺手改一行 case 就能把 Tier 3 报成 Tier 1 —— 而人正是靠这份报告决定还欠什么。
 
-test("分级:部署机制、镜像、compose 一律 Tier 3 —— 它们改了也不会自动生效", () => {
-  withDir((dir) => {
-    for (const f of [
-      "scripts/evolve/deployer.sh",
-      "scripts/evolve/lib.sh",
-      "docker/Dockerfile",
-      "docker/entrypoint.sh",
-      "docker-compose.yml",
-      ".env",
-      ".env.example",
-    ]) {
-      assert.equal(inLib(dir, `tier_of "${f}"`), "3", f);
+test("发布分级区分部署文件、依赖、门禁和一般改动", () => {
+  const tiers = {
+    "3": ["scripts/evolve/deployer.sh", "scripts/evolve/lib.sh", "docker/Dockerfile", "docker/entrypoint.sh",
+      "docker-compose.yml", ".env", ".env.example"],
+    "2": ["package.json", "package-lock.json"],
+    "1star": ["src/dashboard/health.ts", "src/core/selfcheck.ts", "src/core/commands.ts", "src/core/deploy.ts",
+      "src/core/deploy-report.ts", "src/core/releases.ts", "src/core/version.ts", "test/health.test.ts",
+      "test/evolve-lib.test.ts", "test/entrypoint.test.ts", "test/selfcheck.test.ts", "test/deploy-report.test.ts"],
+    "1": ["src/core/gateway.ts", "src/core/session.ts", "README.md"],
+  };
+  withDir(dir => {
+    // 每级只加载一次 lib.sh，逐文件比对，避免为每个路径重启 Bash。
+    for (const [tier, files] of Object.entries(tiers)) {
+      const output = inLib(dir, files.map(file => 'tier_of "' + file + '"').join("; "));
+      const actual = output.split("\n");
+      assert.equal(actual.length, files.length, tier);
+      files.forEach((file, i) => assert.equal(actual[i], tier, file));
     }
-  });
-});
-
-test("分级:依赖变更是 Tier 2 —— 自动上线,但制备会真跑 npm ci", () => {
-  withDir((dir) => {
-    assert.equal(inLib(dir, `tier_of package.json`), "2");
-    assert.equal(inLib(dir, `tier_of package-lock.json`), "2");
-  });
-});
-
-test("分级:门禁本体是 Tier 1★ —— 改坏它的后果是「门失效」,而那看起来跟一切正常一样", () => {
-  withDir((dir) => {
-    for (const f of [
-      "src/dashboard/health.ts",
-      "src/core/selfcheck.ts",
-      "src/core/commands.ts",
-      "src/core/deploy.ts",
-      "src/core/releases.ts",
-      "test/health.test.ts",
-      "test/evolve-lib.test.ts",
-    ]) {
-      assert.equal(inLib(dir, `tier_of "${f}"`), "1star", f);
-    }
-  });
-});
-
-test("分级:gateway.ts 故意不是 1★ —— 它每周都在改,列进来点名就没意义了", () => {
-  withDir((dir) => {
-    // 守住排水语义的是 health 那份 golden 测试(它在表上),不是这个文件。
-    assert.equal(inLib(dir, `tier_of src/core/gateway.ts`), "1");
-    assert.equal(inLib(dir, `tier_of src/core/session.ts`), "1");
-    assert.equal(inLib(dir, `tier_of README.md`), "1");
   });
 });
 
@@ -867,15 +758,9 @@ test("分叉闸:分叉时拒绝,并逐条点名会被撤销的线上提交", () 
     );
     assert.match(out, /pull --ff-only/, "要给出怎么补");
     assert.match(out, /CATMAN_ALLOW_DIVERGE=1/, "也要给出确实想撤销时怎么办");
-  });
-});
-
-test("分叉闸:CATMAN_ALLOW_DIVERGE=1 放行,但仍然把要撤销的东西列出来", () => {
-  withDir((dir) => {
-    const { repo, b, c } = divergeRepo(dir);
-    const out = runDiverge(dir, repo, b, c, "CATMAN_ALLOW_DIVERGE=1");
-    assert.match(out, /退出码=0/);
-    assert.match(out, /B: 修了个要紧的 bug/, "放行不等于闭嘴 —— 撤销了什么仍然要说");
+    const allowed = runDiverge(dir, repo, b, c, "CATMAN_ALLOW_DIVERGE=1");
+    assert.match(allowed, /退出码=0/);
+    assert.match(allowed, /B: 修了个要紧的 bug/, "显式允许后仍要列出将被撤销的提交");
   });
 });
 
@@ -1103,27 +988,9 @@ test("降级目标:第 N 级 = 清单里第 N 个「不是 current 且校验得�
     // 清单(新→旧)= aaa111, bbb222, ccc333;current 是 aaa111,所以跳过它。
     assert.equal(inLib(dir, `pick_demote_target 1`), "bbb222");
     assert.equal(inLib(dir, `pick_demote_target 2`), "ccc333");
-  });
-});
-
-test("降级目标:校验不过的跳过但**不占级数**", () => {
-  // 占了级数的话,"第 2 级"会指向一个比预期更旧的版本 —— 而看门狗每级只退一次,
-  // 那一格就被永久跳过去了。
-  withDir((dir) => {
-    for (const sha of ["aaa111", "bbb222", "ccc333"]) makeRelease(dir, sha);
     writeFileSync(join(dir, "bbb222", "dist", "src", "index.js"), "// 被改过\n");
-    inLib(dir, `pointer_set current aaa111`);
-    inLib(dir, `history_push ccc333; history_push bbb222; history_push aaa111`);
     assert.equal(inLib(dir, `pick_demote_target 1`), "ccc333", "坏的那个不该占掉第 1 级");
-  });
-});
-
-test("降级目标:没有那么多级时返回空,由调用方报警而不是乱选", () => {
-  withDir((dir) => {
-    makeRelease(dir, "aaa111");
-    inLib(dir, `pointer_set current aaa111`);
-    inLib(dir, `history_push aaa111`);
-    assert.equal(inLib(dir, `pick_demote_target 1 || true`), "");
+    assert.equal(inLib(dir, "pick_demote_target 2 || true"), "", "没有第二个可用版本");
   });
 });
 

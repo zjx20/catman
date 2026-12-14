@@ -2,37 +2,20 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, get as httpGet, type Server } from "node:http";
+import { createServer, get as httpGet } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import { upgrade } from "undici";
 import { CODEX_ACCOUNT_PATH, CODEX_AUTH_PATH, CODEX_MODEL_PATH, CODEX_WHOAMI, CodexBroker } from "../src/core/execution/codex-broker.js";
-import { codexConfig, codexEnvironment, codexInstall, withLocalCodex } from "../src/core/execution/codex.js";
-import { AcpSession } from "../src/core/execution/acp-session.js";
-import { CODEX_PROBE_MODEL, CODEX_PROBE_PAT, startCodexProbeUpstream } from "../src/core/execution/codex-probe.js";
+import { codexConfig, codexEnvironment, codexInstall } from "../src/core/execution/codex.js";
 import { ExecutionArtifacts } from "../src/core/execution/artifacts.js";
 import { codexHarness } from "../src/core/execution/harness.js";
 import { ContextStore } from "../src/core/execution/contexts.js";
-import { checkCodexInstructions } from "../src/core/execution/instruction-check.js";
 import { RuntimeManager } from "../src/core/execution/runtime.js";
 import { executionFixture } from "./helpers/execution.js";
-
-async function listen(server: Server): Promise<string> {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  return `http://127.0.0.1:${address.port}`;
-}
-
-async function close(server: Server): Promise<void> {
-  await new Promise<void>(resolve => {
-    server.close(() => resolve());
-    server.closeAllConnections();
-  });
-}
+import { close, listen } from "./helpers/http.js";
 
 test("Codex 额度查询使用控制面的 PAT 和对应工作区，保留每个有效窗口", async () => {
   const seen: string[] = [];
@@ -254,53 +237,4 @@ test("Codex worker mounts only the pinned installation and receives a scoped PAT
   const stored = JSON.parse(readFileSync(join(config.dataDir, "execution", "contexts.json"), "utf8"));
   assert.equal(stored.contexts[0].harness, "acp");
   assert.equal(new ContextStore(config.dataDir).get(context.id)?.harness, "codex");
-});
-
-const testInstall = process.env.CATMAN_CODEX_TEST_INSTALL;
-test("native Codex PAT proxy delivers chat and cron instruction layers", { skip: !testInstall, timeout: 90_000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), "catman-codex-native-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const persona of ["primary", "rescue"] as const) {
-    await checkCodexInstructions(join(root, persona), persona, 40_000, testInstall!);
-  }
-});
-
-test("native Codex resumes the same session with its selected model and a new broker capability", { skip: !testInstall, timeout: 45_000 }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "catman-codex-resume-"));
-  const cwd = join(root, "work");
-  mkdirSync(cwd);
-  const requests: string[] = [];
-  const selected = "gpt-6.2-astra";
-  const upstream = startCodexProbeUpstream(request => requests.push(JSON.stringify(request)), [CODEX_PROBE_MODEL, selected]);
-  try {
-    const base = await listen(upstream);
-    let sessionId: string | undefined;
-    for (const marker of ["codex first turn marker", "codex resumed turn marker"]) {
-      await withLocalCodex(testInstall!, join(root, "sdk", ".codex"), {
-        model: selected, pat: () => CODEX_PROBE_PAT, upstream: { auth: base + "/auth", account: base + "/account", model: base + "/model" },
-      }, async spawn => {
-        const session = new AcpSession(() => spawn(cwd), {
-          cwd, resumeSessionId: sessionId, model: selected,
-          onClose: () => {}, stopAgent: async () => {},
-        });
-        try {
-          const notices: string[] = [];
-          const reply = await session.run({
-            prompt: marker, attachments: [], signal: AbortSignal.timeout(20_000),
-            onNotice: notice => notices.push(notice),
-          });
-          assert.equal(JSON.parse(requests.at(-1)!).model, selected);
-          assert.doesNotMatch(notices.join("\n"), /recorded with model.*resuming with/i);
-          assert.equal(reply.text, "ok");
-          if (sessionId) assert.equal(reply.sessionId, sessionId);
-          sessionId = reply.sessionId;
-        } finally { session.close(); }
-      });
-    }
-    assert.ok(sessionId);
-    assert.ok(requests.some(request => request.includes("codex first turn marker") && request.includes("codex resumed turn marker")));
-  } finally {
-    await close(upstream);
-    rmSync(root, { recursive: true, force: true });
-  }
 });

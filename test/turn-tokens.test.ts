@@ -11,12 +11,6 @@ test("mint → resolve → revoke 的生命周期", () => {
   assert.equal(t.resolve(turn.token)?.userKey, A);
   turn.revoke();
   assert.equal(t.resolve(turn.token), undefined, "回合结束后令牌立即失效");
-});
-
-test("revoke 幂等", () => {
-  const t = new TurnTokens();
-  const turn = t.mint(A);
-  turn.revoke();
   assert.doesNotThrow(() => turn.revoke());
 });
 
@@ -49,20 +43,6 @@ test("令牌足够长且每次不同", () => {
   assert.equal(tokens.size, 50);
 });
 
-test("foregroundFor 找到前台回合,供硬指令打标记/中断", () => {
-  const t = new TurnTokens();
-  assert.equal(t.foregroundFor(A), undefined);
-  const turn = t.mint(A);
-  const ctx = t.foregroundFor(A);
-  assert.equal(ctx, turn.ctx);
-
-  ctx!.detached = true;
-  assert.equal(turn.ctx.detached, true, "拿到的是同一个对象,标记能传回回合");
-
-  turn.revoke();
-  assert.equal(t.foregroundFor(A), undefined);
-});
-
 test("progress 快照:初始为零,时钟可注入", () => {
   // /状态 与心跳日志都读这份快照 —— 它是回合卡住时唯一还答得出话的东西。
   let now = 5_000;
@@ -81,21 +61,21 @@ test("progress 快照:初始为零,时钟可注入", () => {
   assert.equal(t.foregroundFor(A)?.progress.last, "🔧 Bash: npm test");
 });
 
-test("detached 与 abort 初始都是干净的", () => {
-  const t = new TurnTokens();
-  const turn = t.mint(A);
-  assert.equal(turn.ctx.detached, false);
-  assert.equal(turn.ctx.abort.signal.aborted, false);
-  turn.ctx.abort.abort();
-  assert.equal(t.foregroundFor(A)?.abort.signal.aborted, true);
-});
-
 test("一个用户可以有多个在飞回合;detached 的不再是前台", () => {
   // 切走会话不等于停掉它的回合,所以同一用户会同时有 1 个前台 + 若干后台。
   const t = new TurnTokens();
+  assert.equal(t.foregroundFor(A), undefined);
   const bg = t.mint(A);
-  bg.ctx.detached = true; // 被 /切换会话 切走,转后台继续跑
+  assert.equal(bg.ctx.detached, false);
+  const original = t.foregroundFor(A);
+  assert.equal(original, bg.ctx);
+  original.detached = true;
+  assert.equal(bg.ctx.detached, true);
   const fg = t.mint(A);
+  assert.equal(fg.ctx.abort.signal.aborted, false);
+  fg.ctx.abort.abort();
+  assert.equal(t.foregroundFor(A)?.abort.signal.aborted, true);
+  assert.equal(bg.ctx.abort.signal.aborted, false);
 
   assert.equal(t.foregroundFor(A), fg.ctx, "前台是那个没被切走的");
   assert.equal(t.allFor(A).length, 2, "后台那个仍然在飞");

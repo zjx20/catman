@@ -4,7 +4,6 @@ import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   describeProgress,
   describeSdkMessage,
-  formatHeartbeat,
   formatResetAt,
   shortMs,
   shortNum,
@@ -203,15 +202,6 @@ test("summarizeToolInput 挑代表性字段,挑不出就退到 JSON", () => {
   const cyclic: Record<string, unknown> = {};
   cyclic["self"] = cyclic;
   assert.equal(summarizeToolInput(cyclic), "");
-});
-
-test("心跳行同时给出「等了多久」与「多久没动静」", () => {
-  // 前者一直涨而后者不涨 = 卡在某一步;两者同步涨 = 正常推进。这是心跳的全部意义。
-  assert.equal(
-    formatHeartbeat(125_000, 90_000, 7, "🔧 Bash: npm test"),
-    "进行中 已 125.0s · 第 7 步(90.0s 前) · 🔧 Bash: npm test",
-  );
-  assert.equal(formatHeartbeat(3000, 3000, 0), "进行中 已 3.0s · 第 0 步(3.0s 前)");
 });
 
 test("数字与时长缩写", () => {

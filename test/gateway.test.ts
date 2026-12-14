@@ -619,6 +619,7 @@ test("完整回合:准入 → decide → 回执 → agent → record → send", 
   await channel.receive(U1, "你好");
   assert.equal(agent.calls.length, 1);
   assert.equal(agent.calls[0]!.resume, undefined); // 新会话
+  assert.equal(agent.calls[0]!.attachments, undefined);
   assert.deepEqual(afterGreeting(channel.sent), [
     { userKey: U1, text: ACK_TEXT, kind: "ack" },
     { userKey: U1, text: "echo:你好", kind: "body" },
@@ -1448,12 +1449,6 @@ test("greeting:首条消息先推指引再回答,第二条不再推", async () =
 
   await channel.receive(U1, "第二条");
   assert.equal(channel.sent.filter((m) => m.text.startsWith("你好,我是 catman。")).length, 1);
-});
-
-test("greeting:指引里列全了硬指令,它是唯一的发现入口", async () => {
-  const t = 1_000_000;
-  const { channel } = build(() => t);
-  await channel.receive(U1, "你好");
   const g = channel.sent[0]!.text;
   for (const cmd of ["/帮助", "/状态", "/新会话", "/取消", "/继续", "/切换会话"]) {
     assert.ok(g.includes(cmd), `指引里缺了 ${cmd}`);
@@ -2010,74 +2005,24 @@ test("并发上限可运行时调整", async () => {
 
 // --- 管理员权限的下放 ---
 
-test("管理员和普通回合都不获得控制面原始令牌", async () => {
-  const t = 1_000_000;
-  process.env.CATMAN_ADMIN_TOKEN = "secret-token";
-  try {
-    const { channel, agent } = build(() => t);
-    await channel.receive(U1, "普通用户");
-    await channel.receive(BUILTIN_ADMIN_USER_KEY, "管理员");
-
-    assert.equal(agent.calls[0]!.env?.["CATMAN_ADMIN_TOKEN"], undefined, "普通回合不得拿到管理员令牌");
-    assert.equal(agent.calls[1]!.env?.["CATMAN_ADMIN_TOKEN"], undefined);
-    // 回合令牌两边都有,且各不相同。
-    assert.ok(agent.calls[0]!.env?.["CATMAN_SESSION_TOKEN"]);
-    assert.notEqual(
-      agent.calls[0]!.env?.["CATMAN_SESSION_TOKEN"],
-      agent.calls[1]!.env?.["CATMAN_SESSION_TOKEN"],
-    );
-  } finally {
-    delete process.env.CATMAN_ADMIN_TOKEN;
-  }
-});
-
-test("IPC secret 一条例外都没有 —— 连管理员回合也拿不到", async () => {
-  // 拿到它 = 拿到信使的整个控制面(同容器同 uid,socket 就在 /data/ipc 下):
-  // 冒充任意 userKey 发消息并烧光他的预算、拉走并 ack 掉别人的消息、
-  // 走 /admin/* 删账号 —— 最后这条会把 persona-isolation 那道墙整个绕过去。
-  const t = 1_000_000;
-  process.env.CATMAN_IPC_SECRET = "ipc-secret-value";
-  process.env.CATMAN_ADMIN_TOKEN = "secret-token";
-  try {
-    const { channel, agent } = build(() => t);
-    await channel.receive(U1, "普通用户");
-    await channel.receive(BUILTIN_ADMIN_USER_KEY, "管理员");
-    assert.equal(agent.calls[0]!.env?.["CATMAN_IPC_SECRET"], undefined);
-    assert.equal(
-      agent.calls[1]!.env?.["CATMAN_IPC_SECRET"],
-      undefined,
-      "管理员令牌有「admin 回合加回」那一档,IPC secret 没有 —— 回合一次都不需要它",
-    );
-  } finally {
-    delete process.env.CATMAN_IPC_SECRET;
-    delete process.env.CATMAN_ADMIN_TOKEN;
-  }
-});
-
-test("admin skill 只对 admin 回合可见", async () => {
-  const t = 1_000_000;
-  const { channel, agent } = build(() => t);
+test("普通、内置管理员及提权回合只获得独立会话令牌，管理技能随权限变化", async t => {
+  const original = process.env;
+  t.after(() => { process.env = original; });
+  process.env = { ...original, CATMAN_ADMIN_TOKEN: "secret-token", CATMAN_IPC_SECRET: "ipc-secret-value" };
+  const { channel, agent, settings } = build(() => 1_000_000);
   await channel.receive(U1, "普通用户");
-  await channel.receive(BUILTIN_ADMIN_USER_KEY, "管理员");
-  assert.equal(agent.calls[0]!.skills?.includes(ADMIN_SKILL), false);
-  assert.equal(agent.calls[1]!.skills?.includes(ADMIN_SKILL), true);
-});
+  await channel.receive(BUILTIN_ADMIN_USER_KEY, "内置管理员");
+  settings.set({ adminUserKeys: [U1] });
+  await channel.receive(U1, "提权后的管理员");
 
-test("把普通用户列为管理员后,他的回合也拿到管理员能力", async () => {
-  const t = 1_000_000;
-  process.env.CATMAN_ADMIN_TOKEN = "secret-token";
-  try {
-    const { channel, agent, settings } = build(() => t);
-    await channel.receive(U1, "还不是管理员");
-    settings.set({ adminUserKeys: [U1] });
-    await channel.receive(U1, "现在是了");
-
-    assert.equal(agent.calls[0]!.env?.["CATMAN_ADMIN_TOKEN"], undefined);
-    assert.equal(agent.calls[1]!.env?.["CATMAN_ADMIN_TOKEN"], undefined);
-    assert.equal(agent.calls[1]!.skills?.includes(ADMIN_SKILL), true);
-  } finally {
-    delete process.env.CATMAN_ADMIN_TOKEN;
-  }
+  assert.deepEqual(agent.calls.map(call => call.skills?.includes(ADMIN_SKILL)), [false, true, true]);
+  const tokens = agent.calls.map(({ env }) => {
+    assert.equal(env?.CATMAN_ADMIN_TOKEN, undefined);
+    assert.equal(env?.CATMAN_IPC_SECRET, undefined);
+    assert.ok(env?.CATMAN_SESSION_TOKEN);
+    return env.CATMAN_SESSION_TOKEN;
+  });
+  assert.equal(new Set(tokens).size, 3);
 });
 
 test("/api/me/session/reset:回合转后台,当前会话归档,产出不写回 current", async () => {
@@ -2119,36 +2064,13 @@ function fakeImage(): Attachment {
   };
 }
 
-test("图片附件透传到 Agent,不在网关里被丢掉", async () => {
+test("图文、纯图片和带硬指令的图片都完整交给 Agent", async () => {
   const { channel, agent } = build(() => 1_000_000);
   const img = fakeImage();
-  await channel.receive(U1, "这是什么?", [img]);
-  assert.equal(agent.calls.length, 1);
-  assert.deepEqual(agent.calls[0]!.attachments, [img]);
-  assert.equal(agent.calls[0]!.prompt, "这是什么?");
-});
-
-test("只发图不发字也照常起一个回合", async () => {
-  // 老实现里空文本会被 `if (!text) return` 丢掉 —— 用户视角就是"发了没反应"。
-  const { channel, agent } = build(() => 1_000_000);
-  await channel.receive(U1, "", [fakeImage()]);
-  assert.equal(agent.calls.length, 1, "纯图片消息应当触发回合");
-  assert.equal(agent.calls[0]!.prompt, "");
-  assert.equal(agent.calls[0]!.attachments?.length, 1);
-});
-
-test("纯文本回合不带 attachments —— 调用形状与从前完全一致", async () => {
-  const { channel, agent } = build(() => 1_000_000);
-  await channel.receive(U1, "只有文字");
-  assert.equal(agent.calls[0]!.attachments, undefined);
-});
-
-test("带图时不按硬指令解析:图片不会被指令分支吞掉", async () => {
-  // 「/状态 + 一张图」显然不是想看状态。硬指令要求整条消息只有指令本身。
-  const { channel, agent } = build(() => 1_000_000);
-  await channel.receive(U1, "/状态", [fakeImage()]);
-  assert.equal(agent.calls.length, 1, "应当走 LLM 而不是 immediate 指令");
-  assert.equal(agent.calls[0]!.attachments?.length, 1);
+  const prompts = ["这是什么?", "", "/状态"];
+  for (const prompt of prompts) await channel.receive(U1, prompt, [img]);
+  assert.deepEqual(agent.calls.map(c => c.prompt), prompts);
+  for (const call of agent.calls) assert.deepEqual(call.attachments, [img], call.prompt);
 });
 
 test("带图的回合跑着时,后面的话追加进去而不是另起一轮", async () => {
@@ -2886,26 +2808,16 @@ const REPORT: DeployReport = {
   requestedBy: U1,
 };
 
-test("非管理员的 /回滚 不生效,而且当它不是指令 —— 连「你没权限」都不说", async () => {
+test("非管理员的部署指令按普通文本处理，不泄露管理入口", async () => {
   const t = 1_000_000;
   const deploy = new FakeDeploy();
   deploy.history = [{ sha: "a", verifiedAt: "t2" }, { sha: "b", verifiedAt: "t1" }];
   const { channel, agent } = build(() => t, { deploy });
-
-  await channel.receive(U1, "/回滚");
-  assert.deepEqual(deploy.rollbackRequests, [], "普通用户不该能触发回滚");
-  // 当它不是指令 → 照常走 LLM(未知斜杠文本本来就是这个待遇)。这样既用不了、
-  // 也看不出这条指令存在 —— 回一句"你没权限"本身就是在告诉他有这么个东西。
-  assert.equal(agent.calls.length, 1);
-  assert.equal(agent.calls[0]!.prompt, "/回滚");
-});
-
-test("非管理员的 /升级状态 同样当作普通文本", async () => {
-  const t = 1_000_000;
-  const deploy = new FakeDeploy();
-  const { channel, agent } = build(() => t, { deploy });
-  await channel.receive(U1, "/升级状态");
-  assert.equal(agent.calls.length, 1, "走了 LLM,没走硬指令分支");
+  const prompts = ["/回滚", "/升级状态", "/发布 a1b2c3d"];
+  for (const prompt of prompts) await channel.receive(U1, prompt);
+  assert.deepEqual(agent.calls.map(call => call.prompt), prompts);
+  assert.deepEqual(deploy.rollbackRequests, []);
+  assert.deepEqual(deploy.deployRequests, []);
 });
 
 test("管理员的 /回滚 请求回滚,并把发起人传下去", async () => {
@@ -2919,18 +2831,6 @@ test("管理员的 /回滚 请求回滚,并把发起人传下去", async () => {
   assert.equal(agent.calls.length, 0, "硬指令不进 LLM");
 });
 
-test("起不动 deployer 时必须明说版本没变 —— 用户以为回滚在跑,实际什么都没发生", async () => {
-  const t = 1_000_000;
-  const deploy = new FakeDeploy();
-  deploy.rollbackError = new Error("no such file");
-  const { channel } = build(() => t, { deploy, settings: { adminUserKeys: [U1] } });
-
-  await channel.receive(U1, "/回滚");
-  const last = afterGreeting(channel.sent).at(-1)!;
-  assert.match(last.text, /no such file/);
-  assert.match(last.text, /没有任何变化/);
-});
-
 test("信使执行的指令到了人格这儿一律当它不是指令 —— 那说明信使版本比人格老", () => {
   // /救援 /主人格 /绑定 正常情况下压根到不了人格:信使在消息进人格之前就消化掉了。
   // 真到了,说明跑着的那份 pinned 信使还不认识这条指令(它是人工 bless 的,可以比
@@ -2941,15 +2841,6 @@ test("信使执行的指令到了人格这儿一律当它不是指令 —— 那
     assert.equal(agent.calls.length, 1, "该照常走 LLM");
     assert.equal(agent.calls[0]!.prompt, "/救援");
   })();
-});
-
-test("非管理员的 /发布 同样当它不是指令 —— 一次部署把所有人都换了版本", async () => {
-  const deploy = new FakeDeploy();
-  const { channel, agent } = build(() => 1_000_000, { deploy });
-
-  await channel.receive(U1, "/发布 a1b2c3d");
-  assert.deepEqual(deploy.deployRequests, []);
-  assert.equal(agent.calls.length, 1, "照常走 LLM,不透露这条指令存在");
 });
 
 test("管理员的 /发布 把那几位原样交给部署层 —— 网关不做任何解释", async () => {
@@ -2966,28 +2857,22 @@ test("管理员的 /发布 把那几位原样交给部署层 —— 网关不做
   assert.equal(agent.calls.length, 0, "硬指令不进 LLM");
 });
 
-test("起不动 deployer 时 /发布 也要明说版本没变", async () => {
+test("部署器启动失败或未配置时，发布和回滚均须明确告知", async () => {
+  const settings = { adminUserKeys: [U1] };
   const deploy = new FakeDeploy();
-  deploy.deployError = new Error("no such file");
-  const { channel } = build(() => 1_000_000, { deploy, settings: { adminUserKeys: [U1] } });
-
-  await channel.receive(U1, "/发布 a1b2c3d");
-  const last = afterGreeting(channel.sent).at(-1)!;
-  assert.match(last.text, /no such file/);
-  assert.match(last.text, /没有任何变化/);
-});
-
-test("没配部署机制时 /发布 明说没配", async () => {
-  const { channel } = build(() => 1_000_000, { settings: { adminUserKeys: [U1] } });
-  await channel.receive(U1, "/发布 a1b2c3d");
-  assert.match(afterGreeting(channel.sent).at(-1)!.text, /没有配自进化/);
-});
-
-test("没配部署机制时 /回滚 明说没配,而不是假装成功", async () => {
-  const t = 1_000_000;
-  const { channel } = build(() => t, { settings: { adminUserKeys: [U1] } });
-  await channel.receive(U1, "/回滚");
-  assert.match(afterGreeting(channel.sent).at(-1)!.text, /没有配自进化/);
+  deploy.rollbackError = deploy.deployError = new Error("no such file");
+  const broken = build(() => 1_000_000, { deploy, settings });
+  const missing = build(() => 1_000_000, { settings });
+  for (const cmd of ["/发布 a1b2c3d", "/回滚"]) {
+    const start = broken.channel.sent.length;
+    await broken.channel.receive(U1, cmd);
+    const text = broken.channel.sent.slice(start).at(-1)?.text ?? "";
+    assert.match(text, /no such file/, cmd);
+    assert.match(text, /没有任何变化/, cmd);
+    const before = missing.channel.sent.length;
+    await missing.channel.receive(U1, cmd);
+    assert.match(missing.channel.sent.slice(before).at(-1)?.text ?? "", /没有配自进化/, cmd);
+  }
 });
 
 test("/升级状态 列出可回退版本与上次部署结果", async () => {

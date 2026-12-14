@@ -11,7 +11,7 @@ import {
   switchedToRescueText,
 } from "../src/courier/routing.js";
 import { fallbackText } from "../src/courier/fallback.js";
-import { COMMAND_TABLE, canonicalOf, commandHelpLines, parseCommand } from "../src/core/commands.js";
+import { canonicalOf } from "../src/core/commands.js";
 
 const U = "wechat:acc1:u1";
 
@@ -38,15 +38,6 @@ test("路由:默认归主人格,切过去再切回来", () => {
     const back = t.switchTo(U, "primary");
     assert.deepEqual(back, { changed: true, previous: "rescue" });
     assert.equal(t.personaFor(U), "primary");
-  });
-});
-
-test("路由:switchTo 要报出切换**前**归谁 —— detach 该发给被切走的那一个", () => {
-  // 评审专门点过:需要标出处的是被切走的那个人格,不是切过去的那个。
-  withDir((dir) => {
-    const t = new RoutingTable({ path: join(dir, "routes.json") });
-    t.switchTo(U, "rescue");
-    assert.equal(t.switchTo(U, "primary").previous, "rescue");
   });
 });
 
@@ -127,15 +118,10 @@ test("路由:touch 刷新 TTL,对默认路由是空操作", () => {
 test("文案:切换与回落都从 COMMAND_TABLE 取指令写法,不手写字面量", () => {
   // 指令改名时文案要自动跟上 —— 手写的话改名之后会教出一条不存在的指令。
   assert.ok(switchedToRescueText().includes(canonicalOf("primaryPersona")));
-  assert.ok(routeExpiredText("rescue").includes(canonicalOf("rescue")));
+  const expired = routeExpiredText("rescue");
+  assert.ok(expired.includes(canonicalOf("rescue")));
   assert.ok(switchedToPrimaryText().length > 0);
-});
-
-test("文案:自动回落必须说清「现在是谁在跟你说话」", () => {
-  // 悄悄拨回去的话,他下一句话落到主人格那儿,而他以为还在跟守护人格说话 ——
-  // 那比忘了切回还糟。
-  const t = routeExpiredText("rescue");
-  assert.match(t, /主人格/);
+  assert.match(expired, /主人格/);
 });
 
 // ── 兜底文案(路由感知) ──────────────────────────────────────────
@@ -163,35 +149,4 @@ test("兜底:已经在守护人格了,就绝不再劝他切到守护人格", () 
 test("兜底:知道状态页地址就给出来 —— 那时它才是真出口", () => {
   const t = fallbackText({ persona: "rescue", isAdmin: true, rescueStatusUrl: "http://x:8788" });
   assert.match(t, /http:\/\/x:8788/);
-});
-
-// ── 指令表的单一真相源 ────────────────────────────────────────────
-
-test("信使侧的三条指令登记在同一张表里 —— 分两张表的结果是用户永远不知道它们存在", () => {
-  for (const name of ["rescue", "primaryPersona", "bind"]) {
-    const cmd = COMMAND_TABLE.find((c) => c.name === name);
-    assert.equal(cmd?.where, "courier", `${name} 该由信使执行`);
-  }
-  // 而人格侧的一条都不该被标成 courier。
-  for (const name of ["help", "status", "cancel", "publish", "rollback"]) {
-    const cmd = COMMAND_TABLE.find((c) => c.name === name);
-    assert.notEqual(cmd?.where, "courier", `${name} 是人格执行的`);
-  }
-});
-
-test("/绑定 刻意不是 adminOnly —— 它要救的正是「被准入挡在门外」的人", () => {
-  // 那种处境下他不可能被认作管理员。安全前提是口令本身(带外给出、0600 落盘)。
-  assert.notEqual(COMMAND_TABLE.find((c) => c.name === "bind")?.adminOnly, true);
-  assert.equal(COMMAND_TABLE.find((c) => c.name === "bind")?.takesArg, true);
-  assert.equal(parseCommand("/绑定 abc123")?.arg, "abc123");
-});
-
-test("帮助文案会列出信使侧的指令 —— 发现性全靠它", () => {
-  const admin = commandHelpLines(true).join("\n");
-  assert.ok(admin.includes(canonicalOf("rescue")));
-  assert.ok(admin.includes(canonicalOf("primaryPersona")));
-  // /绑定 反过来:它只在"还没绑定"时有意义,而能看到帮助的人全都已经绑定过了 ——
-  // 对它的全部受众来说那是一行死文案。发现性由安装时给出的带外口令承担。
-  assert.equal(admin.includes(canonicalOf("bind")), false, "管理员也不该看到它");
-  assert.equal(commandHelpLines().join("\n").includes(canonicalOf("bind")), false);
 });

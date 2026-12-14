@@ -1,6 +1,6 @@
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, utimesSync } from "node:fs";
+import { rmSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -13,11 +13,18 @@ import {
   cleanupOldSessionsAcross,
 } from "../src/core/transcript.js";
 
+const dirs = new Set<string>();
+afterEach(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  dirs.clear();
+});
+
 /** 造一个 CLAUDE_CONFIG_DIR/projects/<proj>/<id>.jsonl 结构。 */
 const PROJ = "-data-workspace";
 
 function fixture(): { configDir: string; writeSession: (id: string, lines: unknown[]) => string } {
   const configDir = mkdtempSync(join(tmpdir(), "catman-tc-"));
+  dirs.add(configDir);
   const proj = join(configDir, "projects", PROJ);
   mkdirSync(proj, { recursive: true });
   return {
@@ -212,6 +219,7 @@ const DAY = 24 * 60 * 60 * 1000;
 /** 造多个用户各自的 project 目录。 */
 function multiFixture() {
   const configDir = mkdtempSync(join(tmpdir(), "catman-tc-multi-"));
+  dirs.add(configDir);
   return {
     configDir,
     writeSession(projectDir: string, id: string, content: string, mtimeMs?: number): string {
@@ -256,23 +264,14 @@ test("cleanupOldSessionsAcross 清理各用户的过期会话", () => {
   const old1 = writeSession(SCOPES[0]!.projectDir, "old1", "旧", Date.now() - 40 * DAY);
   const old2 = writeSession(SCOPES[1]!.projectDir, "old2", "旧", Date.now() - 40 * DAY);
   const fresh = writeSession(SCOPES[1]!.projectDir, "fresh", "新");
+  // scope 由 workspace 目录精确算出,不含它 —— 必须原封不动。
+  const outsider = writeSession("-Users-x-real-project", "important", "别删我", Date.now() - 40 * DAY);
 
   const deleted = cleanupOldSessionsAcross(configDir, SCOPES, 30 * DAY);
   assert.deepEqual(deleted.sort(), ["old1", "old2"]);
   assert.equal(existsSync(old1), false);
   assert.equal(existsSync(old2), false);
   assert.equal(existsSync(fresh), true);
-});
-
-test("跨目录清理仍绝不触碰 scope 之外的 project(多用户版安全约束)", () => {
-  const { configDir, writeSession } = multiFixture();
-  writeSession(SCOPES[0]!.projectDir, "old1", "旧", Date.now() - 40 * DAY);
-  // 同一个 projects/ 下另一个与 catman 无关的项目,同样是 40 天前的旧会话。
-  // scope 由 workspace 目录精确算出,不含它 —— 必须原封不动。
-  const outsider = writeSession("-Users-x-real-project", "important", "别删我", Date.now() - 40 * DAY);
-
-  const deleted = cleanupOldSessionsAcross(configDir, SCOPES, 30 * DAY);
-  assert.deepEqual(deleted, ["old1"]);
   assert.equal(existsSync(outsider), true);
 });
 

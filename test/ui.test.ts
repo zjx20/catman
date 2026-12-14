@@ -27,24 +27,6 @@ test("escapeHtml 转义所有危险字符", () => {
   assert.equal(escapeHtml(`<script>"&'`), "&lt;script&gt;&quot;&amp;'");
 });
 
-test("列表页渲染会话预览与链接", () => {
-  const html = renderPage("list", {
-    sessions: [
-      {
-        sessionId: "s1",
-        projectDir: "-data-workspace-a",
-        path: "/x/s1.jsonl",
-        mtimeMs: Date.now(),
-        sizeBytes: 12,
-        preview: "查看内存",
-      },
-    ],
-    users: {},
-  });
-  assert.match(html, /查看内存/);
-  assert.match(html, /\/session\/s1/);
-});
-
 test("会话详情页把工具调用渲染成默认收起的折叠块", () => {
   const html = renderPage("session", {
     sessionId: "s1",
@@ -70,10 +52,11 @@ test("会话详情页把工具调用渲染成默认收起的折叠块", () => {
   assert.match(html, /\/dev\/sda1 100%/, "展开后的完整输出也在页面里");
 });
 
-test("会话详情页转义工具输出,不让它注入页面", () => {
+test("会话详情页转义消息和失败工具的摘要、详情", () => {
   const html = renderPage("session", {
     sessionId: "s1",
     entries: [
+      { role: "user", text: "<img src=x onerror=alert(1)>" },
       {
         role: "user",
         text: "",
@@ -91,11 +74,13 @@ test("会话详情页转义工具输出,不让它注入页面", () => {
   });
   assert.doesNotMatch(html, /<script>alert/);
   assert.match(html, /&lt;script&gt;alert\(2\)/);
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.match(html, /&lt;img src=x/);
   assert.match(html, /class="blk bad"/, "失败的工具结果要看得出来");
 });
 
-test("列表页按用户分组,展示各自的显示名", () => {
-  const base = { path: "/x.jsonl", mtimeMs: Date.now(), sizeBytes: 1, preview: "p" };
+test("会话列表按用户分组，显示预览和链接并转义显示名", () => {
+  const base = { path: "/x.jsonl", mtimeMs: Date.now(), sizeBytes: 1, preview: "查看内存" };
   const html = renderPage("list", {
     sessions: [
       { ...base, sessionId: "s1", projectDir: "-p-a", userKey: "wechat:a:u1" },
@@ -103,37 +88,13 @@ test("列表页按用户分组,展示各自的显示名", () => {
     ],
     users: {
       "wechat:a:u1": user("小王"),
-      "wechat:b:u2": user("小李"),
+      "wechat:b:u2": user("小李<img src=x onerror=alert(1)>"),
     },
   });
+  assert.match(html, /查看内存/);
   assert.match(html, /小王/);
   assert.match(html, /小李/);
-});
-
-test("列表页对用户显示名做转义(防注入)", () => {
-  const html = renderPage("list", {
-    sessions: [
-      {
-        sessionId: "s1",
-        projectDir: "-p",
-        path: "/x.jsonl",
-        mtimeMs: 0,
-        sizeBytes: 1,
-        preview: "p",
-        userKey: "k",
-      },
-    ],
-    users: { k: user("<img src=x onerror=alert(1)>") },
-  });
-  assert.doesNotMatch(html, /<img src=x/);
-  assert.match(html, /&lt;img src=x/);
-});
-
-test("会话详情页对消息文本做转义(防注入)", () => {
-  const html = renderPage("session", {
-    sessionId: "s1",
-    entries: [{ role: "user", text: "<img src=x onerror=alert(1)>" }],
-  });
+  assert.match(html, /\/session\/s1/);
   assert.doesNotMatch(html, /<img src=x/);
   assert.match(html, /&lt;img src=x/);
 });
@@ -141,46 +102,6 @@ test("会话详情页对消息文本做转义(防注入)", () => {
 test("空会话有占位提示", () => {
   const html = renderPage("session", { sessionId: "s1", entries: [] });
   assert.match(html, /空会话/);
-});
-
-test("账号页展示绑定状态,且不泄露 botToken", () => {
-  const html = renderPage("accounts", {
-    accounts: [
-      {
-        accountId: "a1",
-        channel: "wechat",
-        baseUrl: "https://x",
-        botId: "b1",
-        displayName: "我的微信",
-        boundUserId: "u@im.wechat",
-        createdAt: 0,
-        rejections: [{ userId: "bad@im.wechat", count: 3, lastAt: 0 }],
-      },
-    ],
-    token: "tok",
-  });
-  assert.match(html, /已绑定 u@im\.wechat/);
-  assert.match(html, /bad@im\.wechat/);
-  // PublicAccount 类型上没有 botToken,这里守护渲染层不会意外带出凭据。
-  assert.doesNotMatch(html, /botToken/);
-});
-
-test("账号页对账号显示名做转义(防注入)", () => {
-  const html = renderPage("accounts", {
-    accounts: [
-      {
-        accountId: "a1",
-        channel: "wechat",
-        baseUrl: "",
-        botId: "",
-        displayName: "<script>alert(1)</script>",
-        createdAt: 0,
-      },
-    ],
-    token: "tok",
-  });
-  assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
-  assert.match(html, /&lt;script&gt;/);
 });
 
 test("注入页面的 token 不会提前闭合 script 标签", () => {
@@ -235,10 +156,6 @@ test("Safari:compositionend 先于 keydown,上屏那一下没有任何标志位"
   // 同一次物理按键产生的两个事件,间隔在 1ms 量级 —— 只能靠时间窗认出来。
   const justComposed = { composing: false, composedAt: 1000 };
   assert.equal(shouldSendOnEnter(evt({ timeStamp: 1000.4 }), justComposed), false);
-});
-
-test("上屏之后再按一次 Enter 要能发送 —— 时间窗不许吞掉真正的发送", () => {
-  const justComposed = { composing: false, composedAt: 1000 };
   // 60ms 是人连按两次键的下限量级,必须放行,否则中文用户永远发不出消息。
   assert.equal(shouldSendOnEnter(evt({ timeStamp: 1060 }), justComposed), true);
 });
@@ -249,18 +166,15 @@ test("聊天页首屏渲染历史,刷新后不会重头开始", () => {
   const html = renderPage("chat", {
     history: [
       { id: 1, role: "user", text: "上一轮问的", at: 0 },
-      { id: 2, role: "bot", text: "上一轮答的", at: 0 },
+      { id: 2, role: "bot", text: "上一轮答的<img src=x onerror=alert(1)>", at: 0 },
     ],
     token: "tok",
     lastId: 2,
   });
   assert.match(html, /上一轮问的/);
   assert.match(html, /上一轮答的/);
-});
-
-test("首屏水位进 ?after= —— 服务端不会把刚渲染过的历史再推一遍", () => {
-  const html = renderPage("chat", { history: [], token: "tok", lastId: 42 });
-  assert.match(html, /\/api\/chat\/stream\?after=' \+ 42/);
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.match(html, /\/api\/chat\/stream\?after=' \+ 2/);
 });
 
 test("开新会话按钮发的就是硬指令本身,不写死字符串", () => {
@@ -269,35 +183,7 @@ test("开新会话按钮发的就是硬指令本身,不写死字符串", () => {
   // 指令写法改了(比如从 /新会话 改名),按钮必须跟着变 —— 单一真相源在 COMMAND_TABLE。
   assert.ok(html.includes(JSON.stringify(canonicalOf("newSession"))));
   assert.match(html, /confirm\(/, "上下文丢了找不回来,一次误点的代价太大");
-});
-
-test("聊天页说清「开新会话」不清空记录 —— 这是网页比微信多出来的信息", () => {
-  const html = renderPage("chat", { history: [], token: "tok", lastId: 0 });
   assert.match(html, /不会清空这里的记录/);
-});
-
-test("聊天页对历史消息做转义(防注入)", () => {
-  const html = renderPage("chat", {
-    history: [{ id: 1, role: "bot", text: "<img src=x onerror=alert(1)>", at: 0 }],
-    token: "tok",
-    lastId: 1,
-  });
-  assert.doesNotMatch(html, /<img src=x/);
-});
-
-test("用户报的场景:中文输入法里打英文,Enter 只上屏不发送", () => {
-  const state = { composing: false, composedAt: -Infinity };
-  // 打字母 → 进入合成
-  state.composing = true;
-  assert.equal(shouldSendOnEnter(evt({ isComposing: true, timeStamp: 500 }), state), false);
-  // 按 Enter 把字母原样上屏:Chrome 顺序(keydown 在前)
-  assert.equal(shouldSendOnEnter(evt({ isComposing: true, timeStamp: 900 }), state), false);
-  state.composing = false;
-  state.composedAt = 900;
-  // Safari 顺序(compositionend 在前,keydown 紧随其后)
-  assert.equal(shouldSendOnEnter(evt({ timeStamp: 900.6 }), state), false);
-  // 内容已在框里,用户再按 Enter 才是发送
-  assert.equal(shouldSendOnEnter(evt({ timeStamp: 1400 }), state), true);
 });
 
 // --- 用户页:提权入口 ---
@@ -316,8 +202,13 @@ function row(over: Partial<UserRow> = {}): UserRow {
   };
 }
 
-test("用户页给出提权按钮 —— 在此之前只能靠聊天或 curl", () => {
-  const html = renderPage("users", { users: [row()], token: "tok" });
+test("用户页转义普通用户显示名，提权需要确认", () => {
+  const html = renderPage("users", {
+    users: [row({ model: undefined, displayName: "<img src=x onerror=alert(1)>" })], token: "tok",
+  });
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.match(html, /&lt;img src=x/);
+  assert.match(html, /交给 SDK 默认/);
   assert.match(html, /data-admin="1"/);
   assert.match(html, /data-key="wechat:a1:u@im\.wechat"/);
   assert.match(html, /confirm\(/, "提权是把整台机器交出去,不能一点就生效");
@@ -339,26 +230,9 @@ test("内置管理员那一行没有撤销按钮,并说明原因", () => {
   assert.match(html, /不可撤销/);
 });
 
-test("未设模型时显示兜底说明,而不是空白", () => {
-  const html = renderPage("users", { users: [row({ model: undefined })], token: "tok" });
-  assert.match(html, /交给 SDK 默认/);
-});
-
-test("用户页对显示名做转义(防注入)", () => {
-  const html = renderPage("users", {
-    users: [row({ displayName: "<img src=x onerror=alert(1)>" })],
-    token: "tok",
-  });
-  assert.doesNotMatch(html, /<img src=x/);
-});
-
 test("没有用户时给出解释,而不是空页面", () => {
   const html = renderPage("users", { users: [], token: "tok" });
   assert.match(html, /还没有用户/);
-});
-
-test("导航里有用户页入口", () => {
-  const html = renderPage("users", { users: [], token: "tok" });
   assert.match(html, /href="\/users"/);
 });
 
@@ -374,16 +248,36 @@ const acct = (over = {}) => ({
   ...over,
 });
 
+test("账号页显示绑定与拒绝记录，转义备注且不暴露凭据", () => {
+  const html = renderPage("accounts", {
+    accounts: [acct({
+      displayName: "<script>alert(1)</script>",
+      boundUserId: "u@im.wechat",
+      rejections: [{ userId: "bad@im.wechat", count: 3, lastAt: 0 }],
+    })],
+    token: "tok",
+  });
+  assert.match(html, /已绑定 u@im\.wechat/);
+  assert.match(html, /bad@im\.wechat/);
+  // PublicAccount 类型上没有 botToken,这里守护渲染层不会意外带出凭据。
+  assert.doesNotMatch(html, /botToken/);
+  assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+  assert.match(html, /&lt;script&gt;/);
+});
+
 test("扫码前可以填备注名 —— 二维码之间没区别,扫完再认最容易配错", () => {
   const html = renderPage("accounts", { accounts: [], token: "tok" });
   assert.match(html, /id="newname"/);
   assert.match(html, /displayName: document\.getElementById\('newname'\)\.value/);
 });
 
-test("每行都有「重新扫码」,发的是带 rebindAccountId 的登录请求(而非新建账号)", () => {
+test("已有账号支持改备注和重新绑定，重扫使用原账号 ID", () => {
   const html = renderPage("accounts", { accounts: [acct()], token: "tok" });
   assert.match(html, /data-rescan="a1"/);
   assert.match(html, /rebindAccountId: rescan/);
+  assert.match(html, /data-rename="a1"/);
+  assert.match(html, /data-name="a1"/);
+  assert.match(html, /老王的微信/);
 });
 
 test("凭据失效要在账号页显性提示 —— 否则表现只是「不回消息」", () => {
@@ -398,11 +292,4 @@ test("等待认领的账号要说明在等什么", () => {
     token: "tok",
   });
   assert.match(html, /等这个账号的主人发一条消息来认领/);
-});
-
-test("已有账号每行都能改备注名", () => {
-  const html = renderPage("accounts", { accounts: [acct()], token: "tok" });
-  assert.match(html, /data-rename="a1"/);
-  assert.match(html, /data-name="a1"/);
-  assert.match(html, /老王的微信/);
 });

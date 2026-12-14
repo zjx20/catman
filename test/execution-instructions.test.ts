@@ -24,13 +24,12 @@ test("实际请求检查拒绝缺层、串租户、错误人格和伪造在 meta
   assert.throws(() => verifyInstructionRequest(undefined, fixture, "primary"), /未捕获/);
 });
 
-for (const persona of ["primary", "rescue"] as const) {
-  test(`真实 CLI 指令加载：${persona} 聊天/cron 三层指令与 owner/workspace 隔离`, { timeout: 20_000 }, async () => {
-    const root = mkdtempSync(join(tmpdir(), "catman-instructions-"));
-    try { await checkInstructions(root, persona, 15_000); }
-    finally { rmSync(root, { recursive: true, force: true }); }
-  });
-}
+// 主人格的真实聊天和 cron 请求由 selfcheck.test.ts 走默认部署入口验证。
+test("真实 CLI 指令加载：守护人格聊天/cron 三层指令与 owner/workspace 隔离", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "catman-instructions-"));
+  try { await checkInstructions(root, "rescue", 15_000); }
+  finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("真实 CLI 指令自检有硬超时，失败后退出而非等待本地端点", { timeout: 5000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "catman-instructions-"));

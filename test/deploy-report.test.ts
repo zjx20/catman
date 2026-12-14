@@ -26,14 +26,6 @@ const GOOD = {
   requestedBy: "wechat:acc:u1",
 };
 
-test("完整报告原样解析", () => {
-  const r = parseDeployReport(GOOD);
-  assert.equal(r?.id, "d-1");
-  assert.equal(r?.outcome, "deployed");
-  assert.equal(r?.sha, "abc1234567");
-  assert.equal(r?.requestedBy, "wechat:acc:u1");
-});
-
 // 下面几条守的是同一条纪律:**读不懂的报告等于没有报告**。
 // 一个能让 catman 起不来的报告文件,会把"部署失败"升级成"永久下线"。
 test("坏形状一律返回 undefined,绝不抛", () => {
@@ -237,6 +229,7 @@ test("报告是契约:golden 形状 —— 改字段名/删字段会在这里失
     revertedTo: "old",
     interruptedBackgroundTurns: 2,
   })!;
+  assert.deepEqual(r, { ...GOOD, revertedTo: "old", interruptedBackgroundTurns: 2 });
   assert.deepEqual(Object.keys(r).sort(), [
     "detail",
     "finishedAt",
@@ -304,50 +297,23 @@ async function withControl(
   }
 }
 
-test("/发布:命中唯一候选就起 deployer,并把发起人传下去", async () => {
+test("/发布:未制备、过短、不匹配和歧义均不启动 deployer，唯一匹配才提交", async () => {
   await withControl(async (ctl, spawned, releasesDir) => {
+    const request = (prefix: string) => ctl.requestDeploy(prefix, "wechat:a:u");
+    assert.match(await request("abcdef"), /先制备/);
     makePrepared(releasesDir, SHA_A, "evolve/copy");
-    const msg = await ctl.requestDeploy(SHA_A.slice(0, 7), "wechat:a:u");
+    assert.match(await request("aaa"), /至少/);
+    const missing = await request("ffffff");
+    assert.match(missing, /没有以/);
+    assert.match(missing, /aaaaaaa/);
+    makePrepared(releasesDir, SHA_B);
+    makePrepared(releasesDir, SHA_B2);
+    assert.match(await request("bbbbbb"), /多打几位/);
+    assert.deepEqual(spawned(), []);
+    const msg = await request(SHA_A.slice(0, 7));
     assert.match(msg, /已提交部署/);
     assert.match(msg, /evolve\/copy/, "要说清发的是哪次改动");
     assert.deepEqual(spawned(), [["deploy", SHA_A, "--requested-by", "wechat:a:u"]]);
-  });
-});
-
-test("/发布:前缀太短一律拒绝 —— 哪怕它其实只匹配一个", async () => {
-  await withControl(async (ctl, spawned, releasesDir) => {
-    makePrepared(releasesDir, SHA_A);
-    const msg = await ctl.requestDeploy("aaa", "wechat:a:u");
-    assert.match(msg, /至少/);
-    assert.deepEqual(spawned(), [], "拒绝就不该起 deployer");
-  });
-});
-
-test("/发布:没有这个版本时列出有哪些,人多半只是记错了几位", async () => {
-  await withControl(async (ctl, spawned, releasesDir) => {
-    makePrepared(releasesDir, SHA_A);
-    const msg = await ctl.requestDeploy("ffffff", "wechat:a:u");
-    assert.match(msg, /没有以/);
-    assert.match(msg, /aaaaaaa/, "要把候选摆出来");
-    assert.deepEqual(spawned(), []);
-  });
-});
-
-test("/发布:一个候选都没有时明说要先制备,而不是干说找不到", async () => {
-  await withControl(async (ctl, spawned) => {
-    const msg = await ctl.requestDeploy("abcdef", "wechat:a:u");
-    assert.match(msg, /先制备/);
-    assert.deepEqual(spawned(), []);
-  });
-});
-
-test("/发布:前缀有歧义时要求多打几位,绝不替人挑一个", async () => {
-  await withControl(async (ctl, spawned, releasesDir) => {
-    makePrepared(releasesDir, SHA_B);
-    makePrepared(releasesDir, SHA_B2);
-    const msg = await ctl.requestDeploy("bbbbbb", "wechat:a:u");
-    assert.match(msg, /多打几位/);
-    assert.deepEqual(spawned(), []);
   });
 });
 
@@ -387,19 +353,13 @@ function withScript(body: string, fn: (path: string) => Promise<void>): Promise<
   return fn(path).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 
-test("起 deployer:脚本当场 exit 1 必须抛出去,而不是当成起来了", async () => {
+test("起 deployer:当场退出须报告退出码和 stderr", async () => {
   await withScript('echo "部署机制还没固化" >&2\nexit 1', async (path) => {
     await assert.rejects(
       () => defaultSpawnRunner(path, ["deploy", "abc1234"]),
-      /退出码 1/,
+      /退出码 1.*部署机制还没固化/s,
       "非零退出被当成了成功 —— 用户会收到一句假的「已提交部署」",
     );
-  });
-});
-
-test("起 deployer:失败时把 stderr 带上,否则人只知道「没起来」查不出为什么", async () => {
-  await withScript('echo "宿主路径在容器内解不开" >&2\nexit 1', async (path) => {
-    await assert.rejects(() => defaultSpawnRunner(path, []), /宿主路径在容器内解不开/);
   });
 });
 
@@ -418,11 +378,12 @@ test("起 deployer:正常起来了就放手,不等它跑完", async () => {
   });
 });
 
-test("起 deployer:脚本一直跑着也不能卡住调用方", async () => {
-  // 窗口内没死就认为它越过了那些当场失败的检查。卡住的后果是整个网关停在这里。
-  await withScript("sleep 30", async (path) => {
-    await defaultSpawnRunner(path, []);
-  });
+test("起 deployer:启动窗口过后放手，晚到的失败交给部署报告", async t => {
+  // 推进控制面的等待窗口，子进程很快自行退出，避免遗留真实的 sleep 30。
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = defaultSpawnRunner("/bin/sh", ["-c", "exit 1"]);
+  t.mock.timers.tick(3_000);
+  await started;
 });
 
 test("起 deployer:脚本根本不存在时抛 spawn 错误", async () => {

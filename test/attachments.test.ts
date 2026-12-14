@@ -37,14 +37,6 @@ function blocksOf(prompt: string, attachments: readonly Attachment[]): Blocks {
   return content;
 }
 
-/** 断言某个 block 是图片并取出它的 source,顺带守护结构。 */
-function imageSourceOf(block: Blocks[number]): { media_type: string; data: string } {
-  assert.equal(block.type, "image");
-  const source = (block as { source: { type: string; media_type: string; data: string } }).source;
-  assert.equal(source.type, "base64");
-  return source;
-}
-
 // --- 格式嗅探 ---
 
 test("四种受支持格式都能从字节认出来", () => {
@@ -53,26 +45,13 @@ test("四种受支持格式都能从字节认出来", () => {
   }
 });
 
-test("认不出的格式返回 undefined,而不是猜一个", () => {
-  // BMP:是图片,但模型侧不收 —— 猜成 png 会让请求在模型侧报错。
-  assert.equal(sniffImageMediaType(Buffer.from([0x42, 0x4d, 1, 2, 3, 4, 5, 6, 7, 8])), undefined);
-  assert.equal(sniffImageMediaType(Buffer.from("这不是图片", "utf8")), undefined);
-  assert.equal(sniffImageMediaType(Buffer.alloc(0)), undefined);
-});
-
-test("嗅探不越界:长度不足的字节不会误判也不会抛错", () => {
-  // RIFF 头对但没到 12 字节 —— 只查前 4 字节的实现会误判成 webp。
-  assert.equal(sniffImageMediaType(Buffer.from([0x52, 0x49, 0x46, 0x46])), undefined);
-  assert.equal(sniffImageMediaType(Buffer.from([0x89, 0x50])), undefined);
-});
-
-test("RIFF 但不是 WEBP 的容器不算图片", () => {
-  // RIFF 也用于 wav/avi,只看 RIFF 会把音频当图片发给模型。
-  const wav = Buffer.concat([
-    Buffer.from([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0]),
-    Buffer.from("WAVE", "ascii"),
-  ]);
-  assert.equal(sniffImageMediaType(wav), undefined);
+test("拒绝未知格式、被截断的图片头和 RIFF 音频", () => {
+  for (const invalid of [
+    Buffer.alloc(0), Buffer.from("这不是图片"), Buffer.from("BM12345678"),
+    Buffer.from([0x89, 0x50]), Buffer.from("RIFF"), Buffer.from("RIFF0000WAVE"),
+  ]) {
+    assert.equal(sniffImageMediaType(invalid), undefined, invalid.toString("hex"));
+  }
 });
 
 // --- 附件构造与校验 ---
@@ -86,36 +65,22 @@ test("合格图片转成附件,base64 可原样还原", () => {
   assert.deepEqual(Buffer.from(result.attachment.data, "base64"), bytes);
 });
 
-test("超大图片被拒,理由里带上实际大小", () => {
-  const huge = Buffer.concat([sample("image/jpeg"), Buffer.alloc(LIMITS.maxImageBytes)]);
-  const result = toImageAttachment(huge, LIMITS);
-  assert.ok(!result.ok);
-  assert.equal(result.reject.reason, "too-large");
-  assert.match(describeReject(result.reject), /MB/);
-});
-
-test("大小检查在格式检查之前:超大的垃圾数据不会先被当成格式问题", () => {
-  // 顺序反了的话,用户拿到的提示是"格式不认识",与真实原因不符。
-  const result = toImageAttachment(Buffer.alloc(LIMITS.maxImageBytes + 1), LIMITS);
-  assert.ok(!result.ok);
-  assert.equal(result.reject.reason, "too-large");
-});
-
-test("拒绝理由都能说成人话", () => {
+test("大小限制来自配置，优先于格式检查，提示包含实际大小和上限", () => {
+  const bytes = sample("image/png", 2_000_000);
+  assert.ok(toImageAttachment(bytes, LIMITS).ok);
+  const tight = { ...LIMITS, maxImageBytes: 1_000_000 };
+  for (const data of [bytes, Buffer.alloc(2_000_000)]) {
+    const result = toImageAttachment(data, tight);
+    assert.ok(!result.ok);
+    assert.equal(result.reject.reason, "too-large");
+    const text = describeReject(result.reject);
+    assert.match(text, /2\.0MB/);
+    assert.match(text, /1\.0MB/);
+  }
   assert.ok(describeReject({ reason: "unsupported-format" }).length > 0);
-  const msg = describeReject({ reason: "too-large", bytes: 9_000_000, limit: LIMITS.maxImageBytes });
-  assert.ok(msg.includes("9.0MB"), msg);
 });
 
 // --- Agent 侧的消息组装 ---
-
-test("图片排在文字前面 —— 提问通常在指代图片", () => {
-  const att = toImageAttachment(sample("image/png"), LIMITS);
-  assert.ok(att.ok);
-  const content = blocksOf("这是什么?", [att.attachment]);
-  assert.equal(content[0]?.type, "image");
-  assert.equal(content[1]?.type, "text");
-});
 
 test("只发图不发字时不产生空 text block(模型侧会拒绝空块)", () => {
   const att = toImageAttachment(sample("image/gif"), LIMITS);
@@ -127,29 +92,18 @@ test("只发图不发字时不产生空 text block(模型侧会拒绝空块)", (
   }
 });
 
-test("组装出的 image block 结构与 SDK 的 base64 source 一致", () => {
-  const att = toImageAttachment(sample("image/webp"), LIMITS);
-  assert.ok(att.ok);
-  const content = blocksOf("看图", [att.attachment]);
-  assert.deepEqual(content[0], {
-    type: "image",
-    source: {
-      type: "base64",
-      media_type: "image/webp",
-      data: att.attachment.data,
-    },
+test("多图按原顺序生成 SDK base64 块，文字在最后", () => {
+  const images = ["image/png", "image/jpeg", "image/webp"].map(type => {
+    const result = toImageAttachment(sample(type), LIMITS);
+    assert.ok(result.ok, type);
+    return result.attachment;
   });
-});
-
-test("多张图按给定顺序内联", () => {
-  const a = toImageAttachment(sample("image/png", 8), LIMITS);
-  const b = toImageAttachment(sample("image/jpeg", 16), LIMITS);
-  assert.ok(a.ok && b.ok);
-  const content = blocksOf("对比这两张", [a.attachment, b.attachment]);
-  assert.equal(content.length, 3);
-  assert.equal(imageSourceOf(content[0]!).media_type, "image/png");
-  assert.equal(imageSourceOf(content[1]!).media_type, "image/jpeg");
-  assert.equal(content[2]?.type, "text");
+  assert.deepEqual(blocksOf("对比这些图", images), [
+    ...images.map(({ mediaType, data }) => ({
+      type: "image", source: { type: "base64", media_type: mediaType, data },
+    })),
+    { type: "text", text: "对比这些图" },
+  ]);
 });
 
 // --- iLink CDN:key 解析与下载解密 ---
@@ -219,25 +173,4 @@ test("CDN 返回非 2xx 时抛错,不把错误页当图片字节", async (t) => 
     () => fetchCdnMedia({ full_url: "https://cdn.example/x" }, {}),
     /403/,
   );
-});
-
-// --- 上限可配置 ---
-
-test("上限来自注入而非常量:调小之后同一张图就被拒", () => {
-  // 这是配置项存在的意义 —— 软路由和 x86 主机的内存余量差得远。
-  const bytes = sample("image/png", 500);
-  assert.ok(toImageAttachment(bytes, LIMITS).ok);
-
-  const tight: AttachmentLimits = { maxImageBytes: 100, maxImagesPerTurn: 4 };
-  const result = toImageAttachment(bytes, tight);
-  assert.ok(!result.ok);
-  assert.equal(result.reject.reason, "too-large");
-});
-
-test("拒收提示里的上限跟着配置走,不是写死的数字", () => {
-  const tight: AttachmentLimits = { maxImageBytes: 1_000_000, maxImagesPerTurn: 4 };
-  const result = toImageAttachment(Buffer.alloc(2_000_000), tight);
-  assert.ok(!result.ok);
-  // 提示说 1.0MB 而不是 schema 默认的 3.5MB,否则用户按提示压缩了还是发不进来。
-  assert.ok(describeReject(result.reject).includes("1.0MB"), describeReject(result.reject));
 });

@@ -3,7 +3,7 @@ import dns from "node:dns";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -20,6 +20,7 @@ import { TurnTokens } from "../src/core/turn-tokens.js";
 import { ExecutionApi } from "../src/dashboard/api-execution.js";
 import { createVaultWeb } from "../src/dashboard/vault-web.js";
 import { executionFixture } from "./helpers/execution.js";
+import { close, listen } from "./helpers/http.js";
 
 const alice = { userKey: "channel-a:account:alice", contextId: "chat-alice" };
 const bob = { userKey: "channel-b:account:bob", contextId: "chat-bob" };
@@ -38,19 +39,6 @@ function fixture() {
   const store = new VaultStore(data, keys);
   const service = () => new VaultService({ store, origin, now: () => now, notify: (_, text) => notices.push(text) });
   return { root, data, keys, store, notices, service, advance: (ms: number) => { now += ms; }, clean: () => rmSync(root, { recursive: true, force: true }) };
-}
-
-async function listen(server: Server): Promise<string> {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  return `http://127.0.0.1:${address.port}`;
-}
-
-async function close(server: Server): Promise<void> {
-  server.closeAllConnections();
-  await new Promise<void>(resolve => server.close(() => resolve()));
 }
 
 test("age 密文、在线私钥和用户隔离，重启保留凭据并丢弃审批", async () => {

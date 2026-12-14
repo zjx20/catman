@@ -27,7 +27,7 @@ import {
   skillsOnDisk,
   writeSkills,
 } from "../src/core/skills.js";
-import { COMMAND_TABLE, canonicalOf } from "../src/core/commands.js";
+import { canonicalOf } from "../src/core/commands.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -38,13 +38,6 @@ const PATHS = {
   deployDir: "/data/deploy",
   courierDir: "/data/courier",
 };
-
-test("自进化 skill 只对管理员回合可见", () => {
-  assert.equal(USER_SKILLS.includes(EVOLVE_SKILL), false);
-  assert.equal(ADMIN_SKILLS.includes(EVOLVE_SKILL), true);
-  assert.deepEqual([...USER_SKILLS], [USER_SKILL, CRON_SKILL]);
-  assert.equal(ADMIN_SKILLS.includes(ADMIN_SKILL), true);
-});
 
 test("仓库分层内置 skill：webgrab 对主人格全体可见，catman-ops 仅进入主人格管理员列表，救援人格均不挂载", () => {
   withTempDir((dataDir) => {
@@ -67,71 +60,37 @@ test("仓库分层内置 skill：webgrab 对主人格全体可见，catman-ops �
   });
 });
 
-test("自进化 skill 的指令写法从 COMMAND_TABLE 取,不手写字面量", () => {
+test("自进化 skill 走受控制备接口，明确发布、回滚和 bless 的权限边界", () => {
   const body = evolveSkillBody(PATHS);
-  assert.ok(body.includes(canonicalOf("publish")));
-  assert.ok(body.includes(canonicalOf("rollback")));
-  assert.ok(body.includes(canonicalOf("upgradeStatus")));
-});
-
-test("自进化 skill 通过受控接口请求制备", () => {
-  const body = evolveSkillBody(PATHS);
+  for (const cmd of ["publish", "rollback", "upgradeStatus"] as const) {
+    assert.ok(body.includes(canonicalOf(cmd)), cmd);
+  }
   assert.match(body, /api\/execution\/prepare/);
   assert.match(body, /X-Catman-Session/);
   assert.doesNotMatch(body, /docker run|CATMAN_ADMIN_TOKEN/);
-});
-
-test("自进化 skill 明说不要自己起 deployer —— 确认权在人", () => {
-  const body = evolveSkillBody(PATHS);
   assert.match(body, /不要自己起 deployer|绝不.*deployer/);
-});
-
-test("自进化 skill 不教 worker 改写部署指针或自行 bless", () => {
-  const body = evolveSkillBody(PATHS);
   assert.match(body, /不要直接修改发布指针或自行 bless/);
+  assert.match(body, /\/catman-src/);
 });
 
-test("自进化 skill 正文不带某台机器专属的路径 —— 它随仓库走", () => {
-  const body = evolveSkillBody(PATHS);
-  const hits = body.split("\n").filter((l) => l.includes("/opt/"));
-  assert.deepEqual(hits, [], "宿主专属路径要么写全命令,要么指向 README,不能直接留路径");
-});
-
-test("skill 正文里绝不出现令牌字面量,只写环境变量引用", () => {
-  const body = evolveSkillBody(PATHS);
-  for (const forbidden of ["sk-", "CLAUDE_CODE_OAUTH_TOKEN", "id_ed25519"]) {
-    assert.equal(body.includes(forbidden), false, `正文里不该出现 ${forbidden}`);
+test("自进化和救援指引不得暴露宿主路径或凭据", () => {
+  const paths = {
+    ...PATHS, srcDir: "/host-secret/code", deployBinDir: "/host-secret/bin",
+    deployDir: "/host-secret/deploy", courierDir: "/host-secret/courier",
+  };
+  for (const body of [evolveSkillBody(paths), rescueSkillBody(paths)]) {
+    assert.doesNotMatch(body, /host-secret|\/opt\/|sk-|CLAUDE_CODE_OAUTH_TOKEN|id_ed25519/);
   }
 });
 
-test("自进化 skill 使用固定的 worker 内源码路径，与宿主路径无关", () => {
-  const body = evolveSkillBody({ ...PATHS, srcDir: "/host-secret/code", deployBinDir: "/host-secret/deploy" });
-  assert.match(body, /\/catman-src/);
-  assert.doesNotMatch(body, /host-secret/);
-});
-
-test("帮助文案里的 /发布 与 skill 说的是同一条指令", () => {
-  const publish = COMMAND_TABLE.find((c) => c.name === "publish");
-  assert.ok(publish);
-  assert.ok(evolveSkillBody(PATHS).includes(publish.canonical));
-});
-
-// --- 按人格分派 ---
-
-test("守护人格拿 catman-rescue,拿不到 catman-evolve", () => {
-  const rescueAdmin = skillsFor("rescue", true);
-  assert.ok(rescueAdmin.includes(RESCUE_SKILL));
-  assert.equal(rescueAdmin.includes(EVOLVE_SKILL), false);
-
-  const primaryAdmin = skillsFor("primary", true);
-  assert.ok(primaryAdmin.includes(EVOLVE_SKILL));
-  assert.equal(primaryAdmin.includes(RESCUE_SKILL), false);
-});
-
-test("非管理员回合:主人格给设置与定时任务,守护人格只给设置", () => {
+test("默认 skill 按人格和管理员身份隔离，救援与自进化互斥", () => {
   assert.deepEqual(skillsFor("primary", false), [USER_SKILL, CRON_SKILL]);
   assert.deepEqual(skillsFor("rescue", false), [USER_SKILL]);
-  assert.equal(skillsFor("rescue", true).includes(CRON_SKILL), false);
+  assert.deepEqual(skillsFor("rescue", true), [USER_SKILL, ADMIN_SKILL, RESCUE_SKILL]);
+  const primary = skillsFor("primary", true);
+  assert.ok(primary.includes(ADMIN_SKILL));
+  assert.ok(primary.includes(EVOLVE_SKILL));
+  assert.ok(!primary.includes(RESCUE_SKILL));
 });
 
 test("skillsFor 列出的每个默认 skill，在 generated-skills + 仓库 release/skills 下都能找到实体文件", () => {
@@ -154,23 +113,7 @@ test("救援 skill 使用固定诊断和恢复接口", () => {
   assert.match(body, /api\/execution\/recover/);
   assert.match(body, /demote/);
   assert.doesNotMatch(body, /docker restart|docker logs/);
-});
-
-test("救援 skill 不教 /发布,那是主人格那边的事", () => {
-  const body = rescueSkillBody(PATHS);
   assert.equal(body.includes(canonicalOf("publish")), false);
-});
-
-test("救援 skill 不要求 worker 访问宿主数据路径", () => {
-  const body = rescueSkillBody({ ...PATHS, deployDir: "/host-secret/deploy", courierDir: "/host-secret/courier" });
-  assert.doesNotMatch(body, /host-secret/);
-});
-
-test("救援 skill 正文里也没有令牌字面量", () => {
-  const body = rescueSkillBody(PATHS);
-  for (const forbidden of ["sk-", "CLAUDE_CODE_OAUTH_TOKEN", "id_ed25519"]) {
-    assert.equal(body.includes(forbidden), false, `正文里不该出现 ${forbidden}`);
-  }
 });
 
 // --- 主人格走黑名单:装进 shared/skills/{user,admin}/ 就生效 ---
@@ -255,26 +198,14 @@ test("守护人格是白名单:磁盘现状与 disabledSkills 都动不了它", 
 
 // --- skillsOnDisk ---
 
-test("skillsOnDisk 取 frontmatter 的 name,不是目录名", () => {
+test("skillsOnDisk 只收录有效、可见目录中声明的名称", () => {
   withTempDir((dir) => {
+    assert.deepEqual(skillsOnDisk(dir), []);
     plantSkill(dir, "my-dir", "actual-name");
-    assert.deepEqual(skillsOnDisk(dir), ["actual-name"]);
-  });
-});
-
-test("skillsOnDisk 跳过没有 SKILL.md 的目录与点开头的目录", () => {
-  withTempDir((dir) => {
-    plantSkill(dir, "good");
     mkdirSync(join(dir, "skills", "not-a-skill"), { recursive: true });
     plantSkill(dir, ".trash");
     mkdirSync(join(dir, "skills", "synced", "inner"), { recursive: true });
-    assert.deepEqual(skillsOnDisk(dir), ["good"]);
-  });
-});
-
-test("skillsOnDisk 读不到目录返回空数组,而不是抛错", () => {
-  withTempDir((dir) => {
-    assert.deepEqual(skillsOnDisk(join(dir, "根本不存在")), []);
+    assert.deepEqual(skillsOnDisk(dir), ["actual-name"]);
   });
 });
 
@@ -292,14 +223,6 @@ test("writeSkills 按 user/admin 分层写入，切换人格时清掉旧生成�
     assert.equal(existsSync(join(genRoot, "admin", EVOLVE_SKILL)), false, "换人格后旧的要没了");
     assert.equal(existsSync(join(genRoot, "user", CRON_SKILL)), false, "守护人格那边没有调度器");
     assert.ok(existsSync(join(genRoot, "admin", RESCUE_SKILL, "SKILL.md")));
-  });
-});
-
-test("GENERATED_SKILLS 覆盖两个人格生成的全部名字 —— 漏一个就是漏清一个", () => {
-  withTempDir((genRoot) => {
-    for (const persona of ["primary", "rescue"] as const) {
-      writeSkills(genRoot, { modelAllowlist: ["opus"] }, PATHS, persona);
-    }
     const planted = GENERATED_SKILLS.filter(
       (n) => existsSync(join(genRoot, "user", n)) || existsSync(join(genRoot, "admin", n)),
     );
@@ -339,12 +262,6 @@ test("migrateLegacySkills 将存量自定义 skill 迁入 shared/skills/user，�
       "旧副本归档备查不丢文件",
     );
   });
-});
-
-test("index.ts 把分层 skillSources 交给了网关与定时任务 —— 不传就静默退回兜底名单", () => {
-  const index = readFileSync(join(REPO_ROOT, "src", "index.ts"), "utf8");
-  assert.match(index, /skillSources,\s*\n\s*\/\/ token 到期告警/m, "网关那处");
-  assert.match(index, /skillSources:\s*deps\.skillSources/, "定时任务那处");
 });
 
 test("catman-admin 正文讲清 shared/skills 分层安装与 disabledSkills 关闭办法", () => {

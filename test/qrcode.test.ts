@@ -65,6 +65,8 @@ test("各版本的分块参数与规范的码字总数一致", () => {
     const total =
       g1Blocks * (g1Data + ecPerBlock) + g2Blocks * (g2Data + ecPerBlock);
     assert.equal(total, totals[v - 1], `version ${v}`);
+    const data = g1Blocks * g1Data + g2Blocks * g2Data;
+    assert.equal(interleave(new Array<number>(data).fill(0), v).length, totals[v - 1], "交错后版本 " + v);
   }
 });
 
@@ -216,22 +218,13 @@ test("往返:iLink 真实登录 URL 能被解回原文", () => {
   assert.equal(decodeQr(qr), url);
 });
 
-test("往返:覆盖各种长度,跨越版本与字符计数位宽的边界", () => {
-  // version ≤9 用 8 位字符计数,≥10 用 16 位 —— 边界必须都走到。
-  for (const len of [1, 2, 10, 25, 50, 85, 100, 150, 200, 271, 300, 400, 523, 666]) {
-    const text = "A".repeat(len);
-    const qr = encodeQr(text);
-    assert.equal(decodeQr(qr), text, `长度 ${len}(版本 ${qr.version})`);
-  }
-});
-
 test("往返:非 ASCII 内容(UTF-8 多字节)", () => {
   for (const text of ["中文测试", "emoji 🎉 混排", "https://例え.jp/路径?a=1&b=2"]) {
     assert.equal(decodeQr(encodeQr(text)), text, text);
   }
 });
 
-test("往返:每个版本 1–20 都能正确编解码", () => {
+test("版本 1–20 在容量上限往返，包含 9 → 10 字符计数位宽切换", () => {
   for (let v = 1; v <= 20; v++) {
     const { g1Blocks, g1Data, g2Blocks, g2Data } = ecParams(v);
     const totalData = g1Blocks * g1Data + g2Blocks * g2Data;
@@ -239,6 +232,11 @@ test("往返:每个版本 1–20 都能正确编解码", () => {
     const text = "x".repeat(totalData - headerBytes); // 恰好填满该版本
     const qr = encodeQr(text);
     assert.equal(qr.version, v, `期望版本 ${v},实际 ${qr.version}`);
+    assert.equal(qr.size, 4 * qr.version + 17);
+    assert.equal(qr.modules.length, qr.size);
+    for (const row of qr.modules) assert.equal(row.length, qr.size);
+    // 位置不对称，防止矩阵整体转置。
+    assert.equal(qr.modules[4 * qr.version + 9]![8], true, `版本 ${qr.version}`);
     assert.equal(decodeQr(qr), text, `version ${v}`);
   }
 });
@@ -275,32 +273,6 @@ test("定时图形在第 6 行与第 6 列,且交替", () => {
   for (let i = 8; i < size - 8; i++) {
     assert.equal(modules[6]![i], i % 2 === 0, `第 6 行第 ${i} 列`);
     assert.equal(modules[i]![6], i % 2 === 0, `第 ${i} 行第 6 列`);
-  }
-});
-
-test("固定深色模块在 (4×版本+9, 8)", () => {
-  // 位置不对称(不是 (8, 4v+9)),整体转置会被这一条抓住。
-  for (const text of ["short", "x".repeat(200)]) {
-    const qr = encodeQr(text);
-    assert.equal(qr.modules[4 * qr.version + 9]![8], true, `版本 ${qr.version}`);
-  }
-});
-
-test("矩阵尺寸符合 4×版本+17", () => {
-  for (const len of [10, 100, 300]) {
-    const qr = encodeQr("y".repeat(len));
-    assert.equal(qr.size, 4 * qr.version + 17);
-    assert.equal(qr.modules.length, qr.size);
-    for (const row of qr.modules) assert.equal(row.length, qr.size);
-  }
-});
-
-test("交错后的码字总数等于该版本的规范总数", () => {
-  for (let v = 1; v <= 20; v++) {
-    const { ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data } = ecParams(v);
-    const totalData = g1Blocks * g1Data + g2Blocks * g2Data;
-    const out = interleave(new Array<number>(totalData).fill(0), v);
-    assert.equal(out.length, totalData + (g1Blocks + g2Blocks) * ecPerBlock, `version ${v}`);
   }
 });
 

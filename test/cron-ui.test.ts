@@ -55,26 +55,20 @@ test("列表页:一眼看得到名字、周期、下次触发、归属", () => {
   assert.match(html, /下次 08-13 11:00/);
   assert.match(html, /老王/);
   assert.match(html, /href="\/cron\/j_1"/);
+  assert.match(html, /owner 执行上下文/);
+  assert.match(html, /独立 workspace/);
+  assert.doesNotMatch(html, /可写挂载/);
 });
 
-test("列表页:导航里有定时任务这一项(它是唯一入口)", () => {
-  assert.match(list([]), /<a href="\/cron">定时任务<\/a>/);
-});
-
-test("列表页:空的时候告诉人怎么建,而不是干瞪眼", () => {
-  assert.match(list([]), /跟助手说一句/);
+test("空列表仍有导航和创建提示", () => {
+  const html = list([]);
+  assert.match(html, /<a href="\/cron">定时任务<\/a>/);
+  assert.match(html, /跟助手说一句/);
 });
 
 test("列表页:总开关关掉时必须说清楚 —— 否则「为什么都不跑」要查很久", () => {
   assert.match(list([row()], false), /总开关是关的/);
   assert.doesNotMatch(list([row()], true), /总开关是关的/);
-});
-
-test("列表页说明 owner 上下文与独立 workspace", () => {
-  const html = list([row()]);
-  assert.match(html, /owner 执行上下文/);
-  assert.match(html, /独立 workspace/);
-  assert.doesNotMatch(html, /可写挂载/);
 });
 
 test("列表页:停用与连续失败都看得见", () => {
@@ -139,6 +133,9 @@ test("详情页:配置、执行记录、耗时与退出码", () => {
   assert.match(html, /5 秒/);
   assert.match(html, /退出码 0/);
   assert.match(html, /最近 1 次执行/);
+  assert.match(html, /data-log="20260813T020000Z-aaaa"/);
+  assert.match(html, /点开加载/);
+  assert.match(html, /api\/admin\/cron\/j_1\/runs/);
 });
 
 test("详情页:失败那次标红并带上原因", () => {
@@ -150,13 +147,6 @@ test("详情页:失败那次标红并带上原因", () => {
   });
   assert.match(html, /class="blk bad"/);
   assert.match(html, /超过 10 分钟没跑完/);
-});
-
-test("详情页:输出不塞进页面,按需拉 —— 几百 KB 会把页面拖垮", () => {
-  const html = renderCronDetail({ row: row(), runs: [run()], tz: SH, token: "tk" });
-  assert.match(html, /data-log="20260813T020000Z-aaaa"/);
-  assert.match(html, /点开加载/);
-  assert.match(html, /api\/admin\/cron\/j_1\/runs/);
 });
 
 test("详情页:agent 任务展示 prompt 与会话模式", () => {

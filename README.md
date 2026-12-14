@@ -155,7 +155,7 @@ Codex PAT 使用独立的 `/api/runtime/codex-pat/` 路由。模型入口 `/api/
 
 模型目录默认来自 Codex 后端。需要设置每个模型的窗口或推理档位时，可在该人格的 `execution/codex-models.json` 放置完整的 [Codex 原生模型目录](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#implement-the-catalog-endpoint)（顶层 `models` 数组）。例如可在对应模型条目中设置 `context_window` 和 `max_context_window`。Catman 的模型探测与 worker 使用同一目录。
 
-需要让部署自检使用 Codex 时，固化新版部署脚本以传递 `CATMAN_CODEX_PAT`。本地可用 `CATMAN_CODEX_TEST_INSTALL=<固定版本安装目录> npm test` 运行真实 CLI 与模拟上游的回归。同样的变量可为 `npm run test:docker` 启用 Codex worker 用例。
+需要让部署自检使用 Codex 时，固化新版部署脚本以传递 `CATMAN_CODEX_PAT`。默认 `npm test` 使用模拟上游验证 broker，无需安装 Codex。单独运行真实 CLI 的指令隔离和续聊测试用 `CATMAN_CODEX_TEST_INSTALL=<固定版本安装目录> npm run test:codex`，缺少安装时该命令会报错。设置此变量后，`npm test` 也会包含这两项，`npm run test:docker` 会包含 Codex worker 用例。
 
 #### 方式 D：通用 ACP v1 智能体（`CATMAN_HARNESS=acp`）
 
