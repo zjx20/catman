@@ -65,6 +65,8 @@ export function requireExecutionLayout(root: string): void {
   if (["users.json", "state.json", "state/users.json", "state/state.json"].some(file => existsSync(join(root, file)))) {
     throw new Error("需要先由管理员 agent 完成执行上下文 v2 数据迁移；步骤见 README 的迁移说明。不得直接删除旧状态继续启动。");
   }
+  // 首次启动先以私有权限建目录，不依赖写入器递归 mkdir 时的默认 umask。
+  mkdirSync(join(root, "execution"), { recursive: true, mode: 0o700 });
   writeJsonFileAtomic(marker, { schema: 2, containerRoot: resolve(root) }, 0o600);
 }
 

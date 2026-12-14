@@ -107,3 +107,18 @@ test("兼容入口不指向缺失数据，Claude 目录冲突时不合并", t =>
   rmSync(config.settingsPath);
   assert.throws(()=>initStorage(config,"controller"),/非预期/);
 });
+
+test("默认 umask 下新装先写 schema 再装配控制面，周检不应报告自身权限问题", async t => {
+  const {dir,config}=fixture(t);
+  const mask=process.umask(0o022);
+  try {
+    requireExecutionLayout(dir);
+    initStorage(config,"controller");
+    initClaude(dir);
+  } finally { process.umask(mask); }
+  for (const name of ["execution","execution/harness","execution/harness/claude","config","state"]) {
+    assert.equal(lstatSync(join(dir,name)).mode & 0o777,0o700,name);
+  }
+  const report = await inspectStorage(dir,new ContextStore(dir));
+  assert.deepEqual(report.warnings,[]);
+});
