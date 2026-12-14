@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// 上游动作参考先同步到 owner 的 notes；检查后由管理员更新公共资料。
+// 上游动作参考先同步到 owner 的技能状态目录；检查后由管理员更新公共资料。
 import fs from 'node:fs'
 import path from 'node:path'
-const input = process.argv[2] || '/user/notes/CNB_BROWSER_SKILL.md'
-const output = process.argv[3] || '/user/notes/cnb-browser.md'
+const input = process.argv[2] || (fs.existsSync('/user/state/webgrab/CNB_BROWSER_SKILL.md')
+  ? '/user/state/webgrab/CNB_BROWSER_SKILL.md' : '/user/notes/CNB_BROWSER_SKILL.md')
+const output = process.argv[3] || '/user/state/webgrab/cnb-browser.md'
 // 注意：本脚本只生成上游那部分。cnb-browser.md 里的「出口：WARP 与代理开关」一节是
 // 部署侧自己加的，上游没有；重新生成后要手工把那一节合回去。同理，文件头的 CLI 列表
 // 也要补回 proxy / warp。

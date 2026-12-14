@@ -1,3 +1,4 @@
+import { initStorage } from "../core/storage.js";
 /**
  * iLink 扫码登录脚本(命令行版)。
  *
@@ -27,6 +28,7 @@ import { ILinkLogin } from "../channels/ilink-login.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  initStorage(config, "courier");
   const accounts = new AccountStore(config.accountsPath);
   const login = new ILinkLogin(accounts);
 

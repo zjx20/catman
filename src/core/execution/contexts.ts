@@ -62,7 +62,7 @@ export function requireExecutionLayout(root: string): void {
     if (layout.containerRoot !== resolve(root)) throw new Error(`SDK 会话按 ${layout.containerRoot ?? "未知路径"} 迁移，请使用同一容器数据路径或先显式重新定位数据`);
     return;
   }
-  if (["users.json", "state.json"].some(file => existsSync(join(root, file)))) {
+  if (["users.json", "state.json", "state/users.json", "state/state.json"].some(file => existsSync(join(root, file)))) {
     throw new Error("需要先由管理员 agent 完成执行上下文 v2 数据迁移；步骤见 README 的迁移说明。不得直接删除旧状态继续启动。");
   }
   writeJsonFileAtomic(marker, { schema: 2, containerRoot: resolve(root) }, 0o600);

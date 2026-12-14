@@ -131,7 +131,7 @@ RUN chmod 0755 /usr/local/bin/catman-entrypoint
 USER catman
 
 ENV CATMAN_DATA_DIR=/data \
-    CLAUDE_CONFIG_DIR=/data/claude \
+    CLAUDE_CONFIG_DIR=/data/execution/harness/claude \
     CATMAN_CHANNEL=wechat \
     CATMAN_RELEASE_LINK=/data/releases/current
 

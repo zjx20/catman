@@ -52,7 +52,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || {
   exit 1
 }
 
-mkdir -p "$RELEASES_HOST" "$DATA_DIR/src" "$DATA_DIR/npm-cache"
+mkdir -p "$RELEASES_HOST" "$DATA_DIR/src" "$DATA_DIR/cache/npm"
 
 # 源码仓库可能是别人(uid 10001)clone 的,而这个脚本通常以 root 跑 —— 属主一不同
 # git 就 "detected dubious ownership",下面的 rev-parse 直接死掉。见 lib.sh 的说明。
@@ -86,11 +86,11 @@ git -C "$SRC_DIR_HOST" config user.email "${CATMAN_GIT_USER_EMAIL:-catman@localh
 # 上面那次 chown 一个字节都没盖到它 —— 症状要等到 agent 第一次想改代码时才出现。
 # 主容器对 releases 是**只读**挂载,所以 10002 这个属主同时也是"助手删不掉回滚目标"的那道闸。
 if [ "$(id -u)" = "0" ]; then
-  chown -R 10002:10002 "$RELEASES_HOST" "$DATA_DIR/npm-cache"
+  chown -R 10002:10002 "$RELEASES_HOST" "$DATA_DIR/cache/npm"
   chown -R 10001:10001 "$DATA_DIR/src"
 else
   echo "⚠️  当前不是 root,跳过 chown。请确认下面两条成立(否则制备会 EACCES):"
-  echo "    $RELEASES_HOST 与 $DATA_DIR/npm-cache 可被 uid 10002 写"
+  echo "    $RELEASES_HOST 与 $DATA_DIR/cache/npm 可被 uid 10002 写"
   echo "    $DATA_DIR/src 可被 uid 10001 写"
 fi
 

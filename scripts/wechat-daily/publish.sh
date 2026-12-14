@@ -1,7 +1,13 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-SKILL_DIR=${CLAUDE_CONFIG_DIR:?}/skills/wechat-article
+if [ -n "${WECHAT_SKILL_DIR:-}" ]; then
+  SKILL_DIR=$WECHAT_SKILL_DIR
+elif [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ -f "$CLAUDE_CONFIG_DIR/skills/wechat-article/scripts/publish.sh" ]; then
+  SKILL_DIR=$CLAUDE_CONFIG_DIR/skills/wechat-article
+else
+  SKILL_DIR=/runtime/bin/skills/wechat-article
+fi
 case "${1:-}" in
   draft|update)
     ARTICLE=${2:?需要 article.json 路径}

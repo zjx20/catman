@@ -2,7 +2,7 @@
 
 这组脚本在 Git 中维护，建议安装到个人项目中，供聊天和同一用户的 cron 共用。它们不在服务启动时覆盖用户文件，也不包含凭证或用户专属写作规则。安装时复制 `collect.cjs`、`publish.sh`、`package.mjs`，并给 shell 脚本执行权限。长提示词也保存在项目内，cron 的短指令只引用这份权威配置。
 
-聊天按 session 分配 workspace；同一 cron 多次运行复用其 workspace，包括 `fresh` 模式。`/user` 是同一用户共享的持久目录。下面是建议布局，项目可以采用其他名称和结构，通过参数或环境变量配置路径：
+建长期项目必须先询问用户并得到明确同意。聊天按 session 分配 workspace；同一 cron 多次运行复用其 workspace，包括 `fresh` 模式。`/user` 是同一用户共享的持久目录。下面是建议布局，项目可以采用其他名称和结构，通过参数或环境变量配置路径：
 
 ```text
 <cron-workspace>/
@@ -35,7 +35,7 @@ node /user/projects/wechat-daily/scripts/collect.cjs --source /user/projects/new
 /user/projects/wechat-daily/scripts/publish.sh draft "$ARTICLE_DIR/article.json" --job-key "$JOB_KEY"
 ```
 
-包装器使用 `CLAUDE_CONFIG_DIR/skills/wechat-article`，凭证由原 skill 从个人 `/user/wechat` 读取。`draft` / `update` 必须设置 `WECHAT_DAILY_ARCHIVE_ROOT`，缺少时会在调用微信前失败；其他子命令不需要它。封面可通过 `WECHAT_DAILY_COVER` 指定，默认查找脚本旁的 `assets/cover.png`。写入微信前预检引用路径并刷新预览；确认草稿成功后，只归档引用素材及复用封面。更新按 media_id 保留原目录，`latest` 指向最近处理的文章。每篇目录有文件 SHA-256 清单。
+包装器使用 `/runtime/bin/skills/wechat-article`，凭证由原 skill 从个人 `/user/state/wechat` 读取。`draft` / `update` 必须设置 `WECHAT_DAILY_ARCHIVE_ROOT`，缺少时会在调用微信前失败；其他子命令不需要它。封面可通过 `WECHAT_DAILY_COVER` 指定，默认查找脚本旁的 `assets/cover.png`。写入微信前预检引用路径并刷新预览；确认草稿成功后，只归档引用素材及复用封面。更新按 media_id 保留原目录，`latest` 指向最近处理的文章。每篇目录有文件 SHA-256 清单。
 
 API 失败不会归档，也不会自动重试。API 已成功但本地归档失败时返回原结果并以 74 退出：修复原因后只运行 `node /user/projects/wechat-daily/scripts/package.mjs pack --article ... --root "$WECHAT_DAILY_ARCHIVE_ROOT" --result '<已确认结果 JSON>' --job-key ... --cover "$WECHAT_DAILY_COVER"`，不要再次创建草稿。此命令不调用微信 API。
 

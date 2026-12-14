@@ -262,6 +262,8 @@ Dashboard、resume 与清理的范围来自 `ContextStore` 注册的 owner/conte
 
 ## 多租户执行上下文 v2
 
+新增路径时同步维护 [存储规范](docs/storage-layout.md) 和目录检查。将任务升级为长期项目或并入其他项目必须先询问用户，得到明确同意后再做。无人值守任务在未获同意前保留在自身 work。
+
 执行实现见 `src/core/execution/`，行为和人工数据迁移步骤以 README 为准。
 控制面保存 owner/context/runtime 注册表，worker 只挂当前 work、sdk、tasks 和 owner home。禁止整挂 /data、/opt/services 或 docker.sock。容器无法启动就报错，没有本机执行降级。
 管理员宿主运维使用单独的临时 SSH 容器，不扩大 worker 挂载。部署用 `CATMAN_OPS_MOUNTS` 指定宿主目录数组（如 `/opt/services`、`/mnt/usb`），`CATMAN_OPS_DOCKER_SOCKET` 单独控制完整 Docker 权限；默认不开启。管理员专用 `catman-ops` skill 的维护入口为 `skills/admin/catman-ops/SKILL.md`，worker 启动时直接从当前 release 的 `skills/admin/` 整目录只读挂载（普通用户不挂 `admin` 分组），禁止从 cwd 或可写源码工作区读取。agent 用 `catman-ops request <用途>` 申请，用户硬指令 `/授权 <ID>` 才创建环境；HTTP 没有授权接口。系统回复完整资源清单并续接原会话，agent 用 `catman-ops connect` 查看清单与 SSH 登录方法，以 `catman-ops exec -- <程序> [参数...]` 或 `catman-ops run <本地脚本或-> [参数...]` 操作，避免手写嵌套 SSH；封装每次校验授权、处理转义、传送 stdin、保留退出码和清理临时私钥。无独立运维时限或续期，授权绑定原 worker 实例；回收/重建必须先回收附属运维容器，新实例不能继承。控制服务重启保留原父容器授权。待授权/已授权运维环境阻止空 worker 快速回收，原闲置预告和回收仍有效。实现和镜像构建见 README「临时运维容器」。

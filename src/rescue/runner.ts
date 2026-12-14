@@ -1,3 +1,4 @@
+import { claudePath } from "../core/storage.js";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { readFileSync, statfsSync } from "node:fs";
@@ -277,7 +278,7 @@ export class RescueRunner {
     const disk = this.diskFree();
     // 凭据在**主** /data 的 CLAUDE_CONFIG_DIR 下(两个人格共用同一份 token,
     // §18 已定决策);守护人格自己的 /data/rescue/claude 里没有这份信息。
-    const token = tokenStatus(readTokenExpiry(join(this.opts.dataDir, "claude")), this.now());
+    const token = tokenStatus(readTokenExpiry(claudePath(this.opts.dataDir)) ?? readTokenExpiry(join(this.opts.dataDir, "claude")), this.now());
     return {
       containers: [
         { name: this.opts.primaryContainer, ...pick(this.inspect(this.opts.primaryContainer)) },

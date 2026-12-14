@@ -1,3 +1,4 @@
+import { controlPath } from "./core/storage.js";
 /**
  * 运行时配置。全部可用环境变量覆盖,便于容器化部署。
  * 时间相关的量以毫秒为单位,便于测试注入假时钟。
@@ -217,14 +218,14 @@ export function loadConfig(): Config {
   return {
     dataDir,
     workspaceDir: `${dataDir}/tenants`,
-    statePath: str("CATMAN_STATE_PATH", `${dataDir}/state.json`),
-    accountsPath: str("CATMAN_ACCOUNTS_PATH", `${dataDir}/accounts.json`),
-    usersPath: str("CATMAN_USERS_PATH", `${dataDir}/users.json`),
-    settingsPath: str("CATMAN_SETTINGS_PATH", `${dataDir}/settings.json`),
-    prefsPath: str("CATMAN_PREFS_PATH", `${dataDir}/prefs.json`),
-    chatLogPath: str("CATMAN_CHAT_LOG_PATH", `${dataDir}/dashboard-chat.json`),
+    statePath: str("CATMAN_STATE_PATH", controlPath(dataDir, "state.json")),
+    accountsPath: str("CATMAN_ACCOUNTS_PATH", controlPath(dataDir, "accounts.json")),
+    usersPath: str("CATMAN_USERS_PATH", controlPath(dataDir, "users.json")),
+    settingsPath: str("CATMAN_SETTINGS_PATH", controlPath(dataDir, "settings.json")),
+    prefsPath: str("CATMAN_PREFS_PATH", controlPath(dataDir, "prefs.json")),
+    chatLogPath: str("CATMAN_CHAT_LOG_PATH", controlPath(dataDir, "dashboard-chat.json")),
     adminToken: process.env.CATMAN_ADMIN_TOKEN || undefined,
-    dashboardTokenPath: str("CATMAN_DASHBOARD_TOKEN_PATH", `${dataDir}/dashboard-token`),
+    dashboardTokenPath: str("CATMAN_DASHBOARD_TOKEN_PATH", controlPath(dataDir, "dashboard-token")),
     maxConcurrentTurns: num("CATMAN_MAX_CONCURRENT_TURNS", 2),
     sessionTimeoutMs: num("CATMAN_SESSION_TIMEOUT_MS", HOUR),
     retentionMs: num("CATMAN_RETENTION_MS", 30 * DAY),
@@ -253,13 +254,13 @@ export function loadConfig(): Config {
     releasesDir: str("CATMAN_RELEASES_DIR", `${mainDataDir}/releases`),
     srcDir: str("CATMAN_SRC_DIR", `${dataDir}/src/catman`),
     upstreamBranch: str("CATMAN_UPSTREAM_BRANCH", "main"),
-    deploySeenPath: str("CATMAN_DEPLOY_SEEN_PATH", `${dataDir}/deploy-seen.json`),
+    deploySeenPath: str("CATMAN_DEPLOY_SEEN_PATH", controlPath(dataDir, "deploy-seen.json")),
     // 里程碑的已播报标记。**与部署结果的那份分开两个文件**:结果只有一条、里程碑
     // 是一串,合在一起就得在同一份 JSON 里同时维护两种形状,而写它的是两条独立的
     // 路径 —— 分开之后各写各的,谁也不会覆盖谁。
     deployProgressSeenPath: str(
       "CATMAN_DEPLOY_PROGRESS_SEEN_PATH",
-      `${dataDir}/deploy-progress-seen.json`,
+      controlPath(dataDir, "deploy-progress-seen.json"),
     ),
     courierDir: str("CATMAN_COURIER_DIR", `${mainDataDir}/courier`),
     ipcSocketPath: str("CATMAN_IPC_SOCKET", `${mainDataDir}/ipc/courier.sock`),

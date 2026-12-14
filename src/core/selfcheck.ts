@@ -118,7 +118,7 @@ export async function runSelfCheck(opts: SelfCheckOptions = {}): Promise<SelfChe
   const savedDataDir = process.env["CATMAN_DATA_DIR"];
   const savedConfigDir = process.env["CLAUDE_CONFIG_DIR"];
   process.env["CATMAN_DATA_DIR"] = sandbox;
-  process.env["CLAUDE_CONFIG_DIR"] = join(sandbox, "claude");
+  process.env["CLAUDE_CONFIG_DIR"] = join(sandbox, "execution", "harness", "claude");
 
   try {
     // ── 第一段:装配。这里抛错就说明这份代码根本起不来,是最该被 smoke 挡住的那类。

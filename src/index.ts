@@ -1,3 +1,5 @@
+import { scheduleStorageHealth } from "./core/storage-health.js";
+import { controlPath, readablePath, initStorage, initClaude } from "./core/storage.js";
 import { ContextStore, requireExecutionLayout } from "./core/execution/contexts.js";
 import { RuntimeManager } from "./core/execution/runtime.js";
 import { VaultService } from "./core/execution/vault.js";
@@ -96,11 +98,10 @@ async function main(): Promise<void> {
 
   requireExecutionLayout(config.dataDir);
 
-  // 让 Agent SDK 把会话 JSONL 存到数据卷里(而非镜像内的 HOME)。
-  if (!process.env.CLAUDE_CONFIG_DIR) {
-    process.env.CLAUDE_CONFIG_DIR = `${config.dataDir}/claude`;
-  }
-  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  initStorage(config, "controller");
+  // 控制面探测使用独立配置。聊天和 cron 的 SDK HOME 仍按上下文隔离。
+  const configDir = initClaude(config.dataDir, process.env.CLAUDE_CONFIG_DIR);
+  process.env.CLAUDE_CONFIG_DIR = configDir;
   mkdirSync(config.workspaceDir, { recursive: true });
   mkdirSync(configDir, { recursive: true });
 
@@ -218,7 +219,7 @@ async function main(): Promise<void> {
   // 不会,于是"跑完通知你"从来只能说成"你下次开口时我再去看日志"。令牌落盘(寿命
   // 与回合无关),脚本挂进回合 PATH —— 与 skill 同一条规矩:每次启动覆盖写,
   // 真相源是代码不是磁盘。
-  const notifyTokens = new NotifyTokens(`${config.dataDir}/notify-tokens.json`);
+  const notifyTokens = new NotifyTokens(controlPath(config.dataDir, "notify-tokens.json"));
   const binDir = `${config.dataDir}/bin`;
   writeNotifyBin(binDir, config.apiBase);
 
@@ -228,7 +229,7 @@ async function main(): Promise<void> {
   const releasePush = config.persona === "primary" ? new VaultReleasePush({
     ...(releaseBinding ? { binding: releaseBinding } : {}),
     ...(vaultStore ? { store: vaultStore } : {}),
-    statePath: `${config.dataDir}/vault-release-push.json`,
+    statePath: controlPath(config.dataDir, "vault-release-push.json"),
     releasesDir: config.releasesDir,
     ...(version?.sha ? { runningSha: version.sha } : {}),
     supportsVault: () => {
@@ -314,7 +315,7 @@ async function main(): Promise<void> {
     // API Key 模式或 env 长效 token 没有这份信息,安静跳过 —— 绝不编。
     tokenAlert: new TokenAlerter({
       expiry: () => resolveHarness(config).credentialExpiry?.(configDir),
-      seenPath: `${config.dataDir}/token-alert-seen.json`,
+      seenPath: controlPath(config.dataDir, "token-alert-seen.json"),
     }),
     ...(deploy ? { deploy } : {}),
     ...(releasePush ? { releasePush } : {}),
@@ -441,7 +442,9 @@ async function main(): Promise<void> {
     return t;
   }
 
+  const stopStorageHealth = config.persona === "primary" ? scheduleStorageHealth(config.dataDir, contexts) : undefined;
   const shutdown = async () => {
+    stopStorageHealth?.();
     console.info("正在关闭 catman…");
     clearInterval(cleanupTimer);
     // 只停轮询,**不碰在跑的容器**:它们是 detached 的,本来就该活过这次重启,
@@ -711,7 +714,7 @@ function resolveDeployControl(
 function resolveAdminBaseline(config: Config): string[] {
   const main =
     config.persona === "rescue"
-      ? readJsonFile<unknown>(`${config.mainDataDir}/settings.json`, undefined)
+      ? readJsonFile<unknown>(readablePath(config.mainDataDir, "settings.json"), undefined)
       : undefined;
   const { keys, source } = adminBaseline(config.persona, config.adminUserKeys, main);
   if (config.persona !== "rescue") return keys;
@@ -738,7 +741,7 @@ function resolveAdminBaseline(config: Config): string[] {
 function rescueToken(config: Config): string {
   if (config.adminToken) return config.adminToken;
   try {
-    const existing = readFileSync(`${config.mainDataDir}/dashboard-token`, "utf8").trim();
+    const existing = readFileSync(readablePath(config.mainDataDir, "dashboard-token"), "utf8").trim();
     if (existing) return existing;
   } catch {
     // 读不到 —— 落到下面那句。

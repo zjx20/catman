@@ -15,7 +15,7 @@ WG=/runtime/bin/skills/webgrab/webgrab
 ```
 
 产物默认写**当前 workspace 的相对路径**，例如 `article.md`、`page.html`。
-父目录要先创建。需要长期保留或跨会话使用的文件归入 `/user/projects/<项目>`；项目内部布局沿用已有约定，输出目录名可自行选择。
+父目录要先创建。升级为长期项目必须先询问用户，得到明确同意后才可归入 `/user/projects/<项目>`；项目内部布局沿用已有约定，输出目录名可自行选择。
 公共 skill 及参考资料只读。独立运行时将 `WG` 设为本目录下的 `webgrab` 路径，安装 Node.js 和 curl 即可。
 
 大页面用 `--out` 保存，再分段读取。不要把整个 HTML 灌进上下文。
@@ -154,7 +154,7 @@ Jina 在独立运行且无密钥，或 Catman 未登记该绑定（404）时使�
 
 脚本不再自动读取 `/user` 下的旧凭据文件。需要独立直连时，由调用环境导出上表变量，格式见同目录的 `*.env.example`。
 真实凭据不写入公共 skill、输出、聊天或记忆。
-同步参考文档时输出到 `/user/notes/cnb-browser.md`；全局参考资料由管理员更新。
+同步参考文档时输出到 `/user/state/webgrab/cnb-browser.md`；全局参考资料由管理员更新。
 
 ## 对用户说明结果
 

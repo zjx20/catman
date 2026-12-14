@@ -334,7 +334,7 @@ test("migrateLegacySkills 将存量自定义 skill 迁入 shared/skills/user，�
     assert.ok(existsSync(join(sharedSkillsDir(dataDir), "user", "flat-custom", "SKILL.md")));
     assert.equal(existsSync(join(sharedSkillsDir(dataDir), "user", WEBGRAB_SKILL)), false, "仓库同名旧副本不进入 shared/skills 遮蔽新版");
     assert.equal(
-      readFileSync(join(dataDir, "claude", ".migrated-repo-skills", WEBGRAB_SKILL, "webgrab.mjs"), "utf8"),
+      readFileSync(join(dataDir, "archive", "skills", WEBGRAB_SKILL, "webgrab.mjs"), "utf8"),
       "stale-31kb",
       "旧副本归档备查不丢文件",
     );

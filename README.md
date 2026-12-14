@@ -50,6 +50,8 @@ Anthropic API),也支持切换为 **Antigravity CLI (`agy acp` + `GEMINI_API_KEY
 
 ## 架构
 
+[存储布局、写入边界与迁移](docs/storage-layout.md) 是路径约定的维护入口。将任何任务升级为长期项目或并入已有项目，必须先询问用户，得到明确同意后才执行。未确认时保留在当前工作区，定时任务同样适用。
+
 控制服务管理身份、授权、会话路由、调度、任务记录和通知。worker 的文件系统只包含当前上下文和 owner 的个人空间。
 
 ```text
@@ -60,15 +62,20 @@ Anthropic API),也支持切换为 **Antigravity CLI (`agy acp` + `GEMINI_API_KEY
 ```
 
 普通聊天每段 session 使用独立 workspace；每个 cron 使用固定 workspace，多次执行共享游标与台账。两者继承同一 owner 的个人配置和 skill。
-临时执行内容、中间文件和任务私有状态写在 workspace，按需要组织子目录。workspace 在容器回收后仍保留，容器的 `/tmp` 随容器回收。同一用户的聊天和 cron 共用 `/user`；长期共用的提示词、配置、脚本和需保留的输出统一归入 `/user/projects/<项目>`。项目内部结构灵活，优先沿用已有布局，`prompts/`、`scripts/`、`outputs/` 只是建议；不再使用顶层 `/user/artifacts`。
+临时执行内容、中间文件和任务私有状态写在 workspace，按需要组织子目录。workspace 在容器回收后仍保留，容器的 `/tmp` 随容器回收。同一用户的聊天和 cron 共用 `/user`；已确认项目中长期共用的提示词、配置、脚本和需保留的输出统一归入 `/user/projects/<项目>`。项目内部结构灵活，优先沿用已有布局，`prompts/`、`scripts/`、`outputs/` 只是建议；不再使用顶层 `/user/artifacts`。
 管理员可以通过受控接口修改全局设置、公共能力配置并触发自进化。worker 没有 Docker socket、整棵 `/data`、其他用户目录或原始管理员凭据。容器启动失败直接报错，不退回控制进程执行。控制服务重启后认领原容器与已登记任务；无法重连的旧 SDK stdio 连接会先停止，再恢复会话，防止两个 CLI 并发写同一会话。
 
-全局人格在 `/data/shared/AGENTS.md`；公共 skill 保留在控制面的 `$CLAUDE_CONFIG_DIR/skills`，按角色只读投影。个人偏好在 `/user/AGENTS.md`，个人 skill 在 `/user/skills/<名字>/SKILL.md`。
+全局人格在 `/data/shared/AGENTS.md`；公共技能由 `execution/generated-skills`、发布版 `skills` 和 `shared/skills` 提供，按角色只读投影。个人偏好在 `/user/AGENTS.md`，个人 skill 在 `/user/skills/<名字>/SKILL.md`。
 公共模型凭据和公共 MCP/HTTP 服务凭据由控制服务持有，worker 通过限定的运行身份使用。个人 MCP 可在 `/user/mcp.json` 配置；公共 MCP 使用 HTTP 部署端点，私人 MCP 可使用 stdio。
 
 ```text
 /data/
+  config/                        # 全局设置与个人偏好覆盖
+  state/                         # 业务状态与受限文件
+  cache/npm/                     # 制备缓存
+  archive/                       # 受限运维归档
   execution/
+    harness/claude/              # 控制面 Claude 配置
     schema.json                  # 数据布局版本（2）
     contexts.json                # 归属、session/cron、SDK session ID
     runtimes.json                # 运行环境、身份、活动时间、任务截止时间
@@ -170,7 +177,7 @@ dashboard 上可以扫码接入用户，并操作管理员控制面，所以**�
 CATMAN_ADMIN_TOKEN=<自己生成,如 openssl rand -hex 16>
 ```
 
-不设也能启动:首次启动会自动生成一个,打印在日志里并写入 `./data/dashboard-token`(0600),
+不设也能启动:首次启动会自动生成一个,打印在日志里并写入 `./data/state/dashboard-token`(0600),
 之后重启复用。**没有"无令牌裸奔"这个选项。**
 
 微信账号不在这里配 —— 启动之后在 dashboard 上扫码接入(见下一节)。
@@ -393,7 +400,7 @@ docker run --rm -e HTTP_PROXY -e HTTPS_PROXY -e http_proxy -e https_proxy catman
 公共网页抓取 skill 的维护版本在 `skills/user/webgrab/`，宿主运维 skill 在 `skills/admin/catman-ops/`。
 仓库内置 skill 直接从当前 release 按权限分层整目录只读挂载，随制备与部署原子切换，不再手工复制到数据目录。
 管理员安装的全站共享自定义 skill 放在数据目录的 `shared/skills/user/`（或仅管理员可见的 `shared/skills/admin/`）；
-启动时会自动将历史遗留 `claude/skills/` 中的自定义 skill 平滑迁入 `shared/skills/`。凭据只保存在 owner 的 `/user`，
+启动时会自动将历史遗留 `claude/skills/` 中的自定义 skill 平滑迁入 `shared/skills/`。凭据优先用保险箱，技能状态存放在 `/user/state/<技能>/`，
 不要随 skill 分发。新建 worker 会装配最新挂载；运行中的 worker 保持创建时的只读视图。
 
 ```bash
@@ -1333,7 +1340,7 @@ worker 的挂载不能通过配置扩展到任意宿主路径。个人配置读�
 7. 无法确认 owner 的文件与会话放控制面隔离归档，保留旧位置和校验值，不能分发给所有用户。核验账号、用户数、会话数、各自 resume/搜索，以及两个用户互不可见。目录属主必须匹配目标控制服务的 uid/gid；不要修改 release 与部署器的专用属主。
 8. 验证完成后最后写 `execution/schema.json` 为 `{"schema":2,"containerRoot":"/data"}`。本次还修改了 compose 的挂载和运行时配置，需要在维护窗口应用新版 compose、重建相应服务容器；仅切 release 链接或 restart 不会应用这些配置。启动新版本，分别验证聊天、cron、后台下载、超时、提前提醒、延长和重启认领。主人格、pinned 守护人格与固化部署执行器必须一起切到支持 v2 的版本，归档旧的回退候选，避免机械回退启动旧布局代码。回退到 v1 必须连同数据备份一起恢复，不能只换代码链接。备份保留到真实部署验收完成。
 
-工作区 `data/` 的一次性迁移报告保存在 `data/execution/migration-report.json`，该目录包含私有数据，不提交 Git。生产宿主的数据需要在其实际目录中执行和验证。
+工作区 `data/` 的一次性迁移报告保存在 `data/archive/<批次>/reports/migration-report.json`，该目录包含私有数据，不提交 Git。生产宿主的数据需要在其实际目录中执行和验证。
 
 ## 个人凭据保险箱
 

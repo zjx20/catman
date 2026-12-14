@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { privateDir } from "./storage.js";
+import { PROJECT_POLICY } from "./storage-policy.js";
 import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { join } from "node:path";
@@ -197,8 +200,9 @@ agent 任务的 task 为 {"kind":"agent","prompt":"检查本目录的状态","se
   - \`"cn-restday"\`：中国大陆所有法定休息日（周末剔除调休补班日 + 法定节假日）。
 - 注意：若希望周末调休补班日也触发，\`expr\` 的星期位应保持 \`*\`，不要写成 \`1-5\`（否则会与 \`cn-workday\` 取 AND 把周末补班筛掉）；若确实只要「是法定工作日的周一」等进一步过滤条件，再收窄日期/星期位。
 
+${PROJECT_POLICY}
 每个任务有固定 workspace，多次执行共享其中的游标和台账。聊天、其他 cron 的 workspace 互相隔离。
-同一用户的聊天和 cron 共用可读写的 /user。需要跨会话查看或修改的长期提示词、配置、脚本和保留输出，统一放在 /user/projects/<项目>；不要把聊天需要读取的配置仅放在 cron workspace，也不再使用顶层 /user/artifacts。
+同一用户的聊天和 cron 共用可读写的 /user。已确认项目中需要跨会话查看或修改的长期提示词、配置、脚本和保留输出，统一放在 /user/projects/<项目>；不要把聊天需要读取的配置仅放在 cron workspace，也不再使用顶层 /user/artifacts。
 简单指令可直接写在 task.prompt；较长指引可让 task.prompt 引用项目内的文件。优先沿用项目现有布局；prompt.md、scripts/、outputs/ 只是建议，不强制目录名或层级。读取或修改前先检查实际配置路径，路径调整时同步更新任务和相关 skill 的引用，保持一份权威配置，不另建可能过期的缓存副本。
 执行中的中间文件和任务私有状态留在 cron workspace；个人 skill 放 /user/skills。自己的项目配置不需要宿主运维授权。
 不接受宿主挂载、镜像、网络或资源参数；执行环境由服务端按 owner 授权生成。
@@ -573,9 +577,9 @@ function moveDirSync(source: string, target: string): void {
  * 2. 若有人按旧习惯直接放在 `shared/skills/<name>/SKILL.md`，自动归入 `user/`（或 `admin/`）；
  * 3. 若存量 `<dataDir>/claude/skills/` 仍在：
  *    - 清掉旧 `writeSkills` 生成的内置项；
- *    - 将仓库已自带的同名旧副本（如 `webgrab`）移入 `claude/.migrated-repo-skills/` 归档备查，避免遮蔽 release；
+ *    - 将仓库已自带的同名旧副本（如 `webgrab`）移入 `archive/skills/` 归档备查，避免遮蔽 release；
  *    - 将管理员安装的自定义公共 skill 迁入 `shared/skills/{user,admin}/`；
- *    - 迁空后移除空的 `claude/skills` 目录，让 `claude/` 仅服务于 Claude OAuth 凭据。
+ *    - 迁空后移除空的 `claude/skills` 目录，控制面的 Claude 状态由 execution/harness/claude 管理。
  */
 export function migrateLegacySkills(dataDir: string, releaseDir?: string): void {
   const sharedRoot = sharedSkillsDir(dataDir);
@@ -592,9 +596,18 @@ export function migrateLegacySkills(dataDir: string, releaseDir?: string): void 
     if (!existsSync(dst)) moveDirSync(src, dst);
   }
 
-  const legacyRoot = join(dataDir, "claude", "skills");
+  const config = existsSync(join(dataDir, "execution/harness/claude"))
+    ? join(dataDir, "execution/harness/claude") : join(dataDir, "claude");
+  const legacyRoot = join(config, "skills");
   if (!existsSync(legacyRoot)) return;
 
+  const archiveSkill = (src: string, name: string) => {
+    const dir = join(dataDir, "archive", "skills");
+    privateDir(join(dataDir, "archive"));
+    privateDir(dir);
+    const target = join(dir, name);
+    moveDirSync(src, existsSync(target) ? target + "-" + randomUUID() : target);
+  };
   const repoNames = new Set<string>([OPS_SKILL, WEBGRAB_SKILL]);
   if (releaseDir) {
     for (const tier of ["user", "admin"] as const) {
@@ -614,9 +627,7 @@ export function migrateLegacySkills(dataDir: string, releaseDir?: string): void 
       continue;
     }
     if (repoNames.has(entry.name)) {
-      const archiveDst = join(dataDir, "claude", ".migrated-repo-skills", entry.name);
-      rmSync(archiveDst, { recursive: true, force: true });
-      moveDirSync(src, archiveDst);
+      archiveSkill(src, entry.name);
       continue;
     }
     if (!existsSync(join(src, "SKILL.md"))) continue;
@@ -625,9 +636,7 @@ export function migrateLegacySkills(dataDir: string, releaseDir?: string): void 
     if (!existsSync(dst)) {
       moveDirSync(src, dst);
     } else {
-      const archiveDst = join(dataDir, "claude", ".migrated-repo-skills", entry.name);
-      rmSync(archiveDst, { recursive: true, force: true });
-      moveDirSync(src, archiveDst);
+      archiveSkill(src, entry.name);
     }
   }
 

@@ -54,7 +54,7 @@ SRC_DIR="${CATMAN_SRC_DIR:-/data/src/catman}"
 LOCK_FILE="$RELEASES_DIR/.deploy-lock"
 HISTORY_FILE="$RELEASES_DIR/verified-history.json"
 REPORT_FILE="$DEPLOY_DIR/report.json"
-NPM_CACHE_DIR="${CATMAN_NPM_CACHE_DIR:-/data/npm-cache}"
+NPM_CACHE_DIR="${CATMAN_NPM_CACHE_DIR:-/data/cache/npm}"
 
 CATMAN_CONTAINER="${CATMAN_CONTAINER:-catman}"
 # 信使容器。它跑 `pinned`,而 pinned 坏掉时**微信整个聋掉** —— 两个人格都在它身后。

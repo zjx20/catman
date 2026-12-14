@@ -1,3 +1,4 @@
+import { controlPath, initStorage, readablePath } from "../core/storage.js";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "../config.js";
@@ -56,7 +57,9 @@ async function main(): Promise<void> {
     secrets.set(raw!, persona);
   }
 
-  const settings = new SettingsView(config.settingsPath);
+  initStorage(config, "courier");
+  const settings = new SettingsView(config.settingsPath === controlPath(config.dataDir, "settings.json")
+    ? readablePath(config.dataDir, "settings.json") : config.settingsPath);
   const accounts = new AccountStore(config.accountsPath);
   const replies = new ReplyStore(join(dir, "reply-ctx.json"));
   const spool = new Spool({ dir: join(dir, "spool") });
