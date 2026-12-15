@@ -1,3 +1,4 @@
+import { delegated, projectParent, parentCli, type Delegation } from "../mcp/delegation.js";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
@@ -85,6 +86,7 @@ export class RuntimeManager {
   constructor(readonly config: Config, readonly contexts: ContextStore, private readonly opts: {
     isAdmin: (userKey: string) => boolean;
     notify: (userKey: string, text: string) => Promise<void>;
+    delegation?: (key: string, id: string) => Delegation | undefined;
     harnessFor?: (userKey: string) => Config["harness"];
     disabledSkills?: () => readonly string[];
     docker?: DockerCommand; now?: () => number;
@@ -103,9 +105,16 @@ export class RuntimeManager {
   private now(): number { return (this.opts.now ?? Date.now)(); }
   private save(): void { writeJsonFileAtomic(this.path, this.records, 0o600); writeJsonFileAtomic(this.eventPath, this.events, 0o600); }
   all(userKey?: string): RuntimeRecord[] { return this.records.filter(r => userKey === undefined || r.userKey === userKey).map(r => structuredClone(r)); }
+  delegation(r: Pick<RuntimeRecord, "userKey" | "contextId">): Delegation | undefined {
+    if (!delegated(r.userKey)) return;
+    const scope = this.opts.delegation?.(r.userKey, r.contextId);
+    if (!scope) throw new Error("委派已失效");
+    return scope;
+  }
   resolve(token: string | undefined): RuntimeRecord | undefined {
     if (!token) return undefined;
     const r = this.records.find(r => r.token === token);
+    if (r && delegated(r.userKey) && !this.opts.delegation?.(r.userKey, r.contextId)) return;
     return r && structuredClone(r);
   }
   onStop(contextId: string, callback: () => void): void { this.listeners.set(contextId, callback); }
@@ -171,6 +180,11 @@ export class RuntimeManager {
   }
   private async provision(context: ExecutionContext, harnessOverride?: Config["harness"]): Promise<RuntimeRecord> {
     if (!this.config.hostDataDir) throw new Error("多租户执行要求配置 CATMAN_HOST_DATA_DIR；拒绝退回控制进程执行");
+    const scope = this.delegation({userKey: context.userKey, contextId: context.id});
+    if (scope) {
+      const network = await this.docker(["network", "inspect", "-f", "{{.Internal}}", "catman-delegates"]);
+      if (network !== "true") throw new Error("缺少委派专用内部网络");
+    }
     const targetHarnessId = harnessOverride ?? this.opts.harnessFor?.(context.userKey) ?? this.config.harness;
     const harness = resolveHarness({ ...this.config, harness: targetHarnessId });
     let old = this.records.find(r => r.contextId === context.id);
@@ -214,7 +228,7 @@ export class RuntimeManager {
     if (!Array.isArray(history)) throw new Error("后台任务状态损坏");
     const inheritedTaskIds = history.filter(t => t && /^t_[a-f0-9-]{36}$/.test(t.id) && t.status !== "running" && Number.isFinite(t.endedAt)).map(t => t.id);
     const r: RuntimeRecord = { contextId: context.id, userKey: context.userKey, container: `catman-ctx-${context.id}-${generation}`,
-      token: randomBytes(32).toString("hex"), admin: this.opts.isAdmin(context.userKey), harness: harness.id, releaseDir: release,
+      token: randomBytes(32).toString("hex"), admin: !scope && this.opts.isAdmin(context.userKey), harness: harness.id, releaseDir: release,
       ...(codex?.codexAccountApiBase ? { codexAccountApiBase: codex.codexAccountApiBase } : {}),
       createdAt: this.now(), lastInteractionAt: this.now(), extensionUntil: 0, tasks: [], sdkTasks: [], inheritedTaskIds };
     let launchAttempted = false;
@@ -222,11 +236,12 @@ export class RuntimeManager {
       const { projection, skillGroups } = this.project(context, generation, harness, release, r.admin);
       const uid = process.getuid?.() ?? 10001, gid = process.getgid?.() ?? 10001;
       const args = ["run", "-d", "--name", r.container, "--init", "--label", "catman.context=1", "--label", `catman.context.id=${context.id}`,
-        "--user", `${uid}:${gid}`, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--network", "mynet", "--add-host", "host.docker.internal:host-gateway",
+        "--user", `${uid}:${gid}`, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--network", ...(scope ? ["catman-delegates"] : ["mynet", "--add-host", "host.docker.internal:host-gateway"]),
         "--memory", this.config.sessionMemoryLimit, "--memory-swap", this.config.sessionMemoryLimit, "--cpus", "1.5", "--pids-limit", "256",
         "--tmpfs", `/tmp:rw,nosuid,nodev,uid=${uid},gid=${gid},size=128m`, "--log-driver", "json-file", "--log-opt", "max-size=8m", "--log-opt", "max-file=1"];
       const mount = (local: string, at: string, readonly = false) => args.push("--mount", `type=bind,src=${hostPath(this.config.mainDataDir, this.config.hostDataDir!, local)},dst=${at}${readonly ? ",readonly" : ""}`);
       mount(p.work, p.work); mount(p.sdk, p.sdk); mount(p.tasks, p.tasks); mount(p.home, "/user");
+      if (scope) mount(join(projection, "parent"), "/parent", true);
       mount(join(release, "dist"), "/runtime/release/dist", true);
       mount(join(release, "package.json"), "/runtime/release/package.json", true);
       mount(projection, "/runtime/bin", true);
@@ -253,12 +268,13 @@ export class RuntimeManager {
         if (!existsSync(this.config.srcDir)) throw new Error("管理员源码目录不存在");
         mount(this.config.srcDir, "/catman-src");
       }
-      const env: NodeJS.ProcessEnv = { ...networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
+      const env: NodeJS.ProcessEnv = { ...(scope ? {} : networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase)), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
         ...harness.containerEnv(p), CATMAN_CONTEXT_DIR: p.work, CATMAN_USER_PRIVATE_DIR: "/user", TINI_SUBREAPER: "1", CATMAN_TASKS_DIR: p.tasks,
         CATMAN_API_BASE: this.config.apiBase, CATMAN_RUNTIME_TOKEN: r.token, TZ: this.config.tz };
       for (const key of Object.keys(env)) args.push("-e", key);
       args.push("-w", p.work, this.config.sessionImage, "node", "/runtime/release/dist/src/core/execution/worker.js");
       // Persist before launch. A restart can adopt the same container and capability.
+      this.delegation(r);
       this.records.push(r); this.save();
       launchAttempted = true;
       await this.docker(args, env);
@@ -267,6 +283,7 @@ export class RuntimeManager {
         try { await this.rpc(r, "/tasks"); ready = true; break; } catch { await new Promise(resolve => setTimeout(resolve, 100)); }
       }
       if (!ready) throw new Error("任务管理进程未就绪");
+      this.delegation(r);
       this.owned.add(r.container);
       return structuredClone(r);
     } catch (error) {
@@ -329,7 +346,16 @@ export class RuntimeManager {
       }
     }
     if (this.config.persona === "primary") {
-      for (const entry of scanSkillEntries(join(p.home, "skills"))) {
+      const scope = this.delegation({userKey: context.userKey, contextId: context.id});
+      if (scope) {
+        projectParent(this.config.dataDir, scope, join(target, "parent"));
+        writeFileSync(join(target, "catman-parent"), parentCli, { mode: 0o755 });
+        for (const entry of scanSkillEntries(join(target, "parent", "skills"))) {
+          if (!(BUILTIN_SKILLS as readonly string[]).includes(entry.canonicalName))
+            linkCliSkill(entry.dirName, entry.canonicalName, "/parent/skills/" + entry.dirName);
+        }
+      }
+      for (const entry of scope ? [] : scanSkillEntries(join(p.home, "skills"))) {
         if ((BUILTIN_SKILLS as readonly string[]).includes(entry.canonicalName)) continue;
         linkCliSkill(entry.dirName, entry.canonicalName, `/user/skills/${entry.dirName}`);
       }
@@ -468,6 +494,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
     await this.stop(id, "用户要求立即回收");
   }
   private event(r: RuntimeRecord, text: string, id = randomBytes(16).toString("hex"), wake?: RuntimeEvent["wake"]): void {
+    if (delegated(r.userKey)) return;
     if (!this.events.some(e => e.id === id)) this.events.push({ id, userKey: r.userKey, contextId: r.contextId, text, delivered: false, at: this.now(), ...(wake ? { wake } : {}) });
     this.save();
   }
@@ -480,6 +507,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
     if (r) this.event(r, text, id);
   }
   notifyUser(userKey: string, contextId: string, text: string, delivered = false, wake?: RuntimeEvent["wake"]): void {
+    if (delegated(userKey)) return;
     this.events.push({ id: randomBytes(16).toString("hex"), userKey, contextId, text, delivered, at: this.now(), ...(wake ? { wake } : {}) }); this.save();
   }
   async stop(id: string, reason: string, silent = false): Promise<void> {
@@ -570,6 +598,9 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
       for (const r of [...this.records]) {
         try {
         if (!this.canMonitor(r)) continue;
+        if (delegated(r.userKey) && !this.resolve(r.token)) {
+          await this.stop(r.contextId, "委派已失效", true); continue;
+        }
         if (r.admin !== this.opts.isAdmin(r.userKey)) { await this.stop(r.contextId, "用户权限已改变"); continue; }
         if (!this.releasePresent(r.releaseDir)) { await this.stop(r.contextId, "原版本运行目录已被清理，已回收损坏的执行环境"); continue; }
         const expectedHarness = this.opts.harnessFor?.(r.userKey) ?? this.config.harness;

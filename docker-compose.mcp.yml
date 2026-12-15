@@ -1,0 +1,18 @@
+# 可选叠加文件。保留部署原有的主网络，委派容器只接入独立内部网络。
+services:
+  catman:
+    environment:
+      CATMAN_MCP_ORIGIN: ${CATMAN_MCP_ORIGIN:?需要专用 HTTPS origin}
+      CATMAN_MCP_ISSUER: ${CATMAN_MCP_ISSUER:?需要 Access team domain}
+      CATMAN_MCP_AUD: ${CATMAN_MCP_AUD:?需要 Access application AUD}
+      CATMAN_MCP_PORT: ${CATMAN_MCP_PORT:-8792}
+    networks:
+      default: {}
+      delegates:
+        aliases: [catman]
+
+networks:
+  delegates:
+    name: catman-delegates
+    internal: true
+    driver: bridge

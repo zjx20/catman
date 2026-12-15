@@ -157,6 +157,7 @@ const NEWS_RETRY_MS = 60_000;
 const QUOTA_TIMEOUT_MS = 2_000;
 
 export interface GatewayOptions {
+  delegateCommand?: (parent: string, arg: string) => string;
   execution?: { contexts: ContextStore; runtimes: RuntimeManager; ops?: OpsManager; vault?: VaultService };
   /** 动态模型目录与各引擎就绪状态中心；用于 /引擎、/模型 跨引擎自动路由与故障切换引导。 */
   modelCatalog?: ModelCatalog;
@@ -729,7 +730,14 @@ export class Gateway {
   private continuationTimer?: NodeJS.Timeout;
   private releaseContinuationRetention?: () => void;
 
+  private readonly delegateCommand: GatewayOptions["delegateCommand"];
+  // 只在没有排队的用户输入时取空位。直接复用聊天的并发信号量。
+  delegateSlot() {
+    if (this.queued || this.pending.size || !this.semaphore.available) return;
+    return this.semaphore.acquire();
+  }
   constructor(opts: GatewayOptions) {
+    this.delegateCommand = opts.delegateCommand;
     this.execution = opts.execution;
     this.quota = opts.quota;
     this.modelCatalog = opts.modelCatalog;
@@ -1277,6 +1285,10 @@ export class Gateway {
     moreInputAfter: boolean,
   ): Promise<boolean> {
     switch (cmd.name) {
+      case "delegates": {
+        await this.trySend(userKey, this.delegateCommand?.(userKey, arg) ?? "当前未启用 MCP 委派。", "委派");
+        return true;
+      }
       case "setupReleaseVault": {
         const setup = this.releasePush?.setup(userKey);
         const vault = this.execution?.vault;

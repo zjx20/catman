@@ -12,6 +12,8 @@ Anthropic API),也支持切换为 **Antigravity CLI (`agy acp` + `GEMINI_API_KEY
 
 ## 能做什么
 
+- [将其他 Agent 的任务交给 Catman](docs/mcp-delegation.md)（可选）。每个 MCP 连接使用独立子用户，支持按资源委派、异步查询和本人审核交付。
+
 - 微信里给"ClawBot"联系人发消息 → 助手在容器内执行(如"看下路由器内存占用")并回复
 - **即时反馈**:收到消息先回一条"收到,正在处理中…"回执,处理期间转发两类动静 ——
   `💭` 思考摘要、`🔧` 工具调用(如 `🔧 Bash: free -m`),最后发出正式回复。

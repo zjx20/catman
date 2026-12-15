@@ -113,11 +113,15 @@ function userSkillBody(ctx: SettingContext): string {
   return `${frontmatter(
     USER_SKILL,
     "读写当前对话用户自己的 catman 设置(模型、回执、进度推送、会话超时、展示名)," +
-      "以及为他开一个新会话。用户说想换模型、别刷进度、改超时、重新开始时用它。",
+      "以及为他开一个新会话或配置外部 Agent 的 MCP 委派连接。用户说想换模型、别刷进度、改超时、重新开始、创建 MCP 子用户时用它。",
   )}
 # 管理当前用户的 catman 设置
 
 你跑在 catman 里。本机有一个 HTTP 接口可以读写**发起这次对话的那个用户**的设置。
+
+## 外部 Agent 交接
+
+用户要创建 MCP 连接时，按他说的名称和授权范围生成一条由本人发送的硬指令，单独放在代码围栏里。格式为 /委派 创建 名称 [权限 ...] ，名称不含空格。没有明确要求继承时省略权限。示例为 /委派 创建 ClaudeCode project:daily skill:notes 。权限包括 memory、preferences、skill:目录、project:只读项目、write:可写项目、personal:个人MCP、mcp:公共MCP、services:公共服务、vault:HTTP凭据、oauth:登录名。授权的是整个资源，写入和对外调用可能立即生效。管理用法见 /委派 帮助。配对、授权和结果交付都必须由本人操作，不得通过会话令牌代办。
 
 ## 凭据
 

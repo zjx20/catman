@@ -659,6 +659,7 @@ export class GlobalSettings {
    * 那个列表被清空也不影响它,这是不可撤销的恢复通道。
    */
   isAdmin(userKey: string): boolean {
+    if (userKey.startsWith("delegate:")) return false;
     if (userKey === BUILTIN_ADMIN_USER_KEY) return true;
     return this.effective().adminUserKeys.includes(userKey);
   }

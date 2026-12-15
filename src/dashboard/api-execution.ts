@@ -24,6 +24,13 @@ async function body(req: IncomingMessage): Promise<any> {
   for await (const chunk of req) { size += chunk.length; if (size > 1024 * 1024) throw new Error("请求过大"); chunks.push(chunk); }
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
 }
+import { delegated, type Delegation, writeProject } from "../core/mcp/delegation.js";
+function vaultOwner(d: Delegation | undefined, user: string, scope: string, name: string) {
+  if (!d) return user;
+  if (scope !== "me" || typeof name !== "string" || !d.grants.includes("vault:" + name)) throw new VaultError("未授权的委派凭据", 403);
+  return d.parent;
+}
+
 export class ExecutionApi {
   private preparing = false;
   private readonly notifyHits = new Map<string, number[]>();
@@ -36,15 +43,17 @@ export class ExecutionApi {
         const { runtime, scope, name, suffix, native } = proxyCaller(req, url, this.opts.runtimes);
         const vault = this.opts.vault;
         if (!vault) throw new VaultError("保险箱未启用", 503);
-        const binding = vault.proxyCredential(runtime.userKey, scope, name);
+        const grant = delegated(runtime.userKey) ? this.opts.runtimes.delegation(runtime) : undefined;
+        const owner = vaultOwner(grant, runtime.userKey, scope, name);
+        const binding = vault.proxyCredential(owner, scope, name);
         if (native && (native.inject !== binding.delivery.inject || native.field !== binding.delivery.field)) {
           throw new VaultError("票据字段不匹配", 401);
         }
         const secret = await binding.decrypt();
-        const trustedNetwork = scope === "shared" || this.opts.isAdmin(runtime.userKey);
+        const trustedNetwork = !grant && (scope === "shared" || this.opts.isAdmin(runtime.userKey));
         await this.opts.broker.vaultProxy(req, res, url, suffix, secret, trustedNetwork, () => {
           if (!this.opts.runtimes.resolve(runtime.token)) throw new VaultError("运行环境已回收", 401);
-          if (vault.proxyCredential(runtime.userKey, scope, name).revision !== binding.revision) throw new VaultError("凭据已更新，请重新请求", 409);
+          if (vault.proxyCredential(owner, scope, name).revision !== binding.revision) throw new VaultError("凭据已更新，请重新请求", 409);
           if (scope === "me" && !this.opts.isAdmin(runtime.userKey) && trustedNetwork) throw new VaultError("代理权限已变更", 403);
         }, scope === "me" ? proxyTicket(runtime, scope, name) : undefined);
       } catch (error) {
@@ -72,6 +81,19 @@ export class ExecutionApi {
     const principal = runtime?.userKey ?? (token ? this.opts.turns.resolve(token)?.userKey : undefined) ?? (staticAdmin ? BUILTIN_ADMIN_USER_KEY : undefined);
     if (!principal) { json(res, 401, { error: "需要有效的执行身份" }); return true; }
     try {
+      const grant = delegated(principal) && runtime ? runtimes.delegation(runtime) : undefined;
+      if (delegated(principal)) {
+        if (!grant || !runtime) { json(res, 403, { error: "委派已结束" }); return true; }
+        if (path === "/api/runtime/parent/write" && req.method === "POST") {
+          const input = await body(req);
+          writeProject(this.opts.config.dataDir, runtimes.delegation(runtime)!, input);
+          json(res, 200, { ok: true }); return true;
+        }
+        if (!/^\/api\/runtime\/(model|mcp|personal|services)\//.test(path) &&
+            path !== "/api/runtime/vault/proxy" && !path.startsWith("/api/runtime/vault/oauth/")) {
+          json(res, 403, { error: "委派不支持该接口" }); return true;
+        }
+      }
       if (path.startsWith("/api/runtime/")) {
         if (!runtime) { json(res, 401, { error: "需要有效的运行环境身份" }); return true; }
         if (path.startsWith("/api/runtime/vault/")) {
@@ -84,15 +106,18 @@ export class ExecutionApi {
             };
             try {
               const { oauth } = vault;
-              const owner = runtime.userKey;
+              const owner = grant?.parent ?? runtime.userKey;
               const [name, ...parts] = path.slice(oauthPath.length).split("/");
               if (!name) throw new VaultError("缺少 OAuth 绑定名");
+              if (grant && !grant.grants.includes("oauth:" + name)) throw new VaultError("未授权的登录状态", 403);
               const suffix = parts.join("/");
               checkProxyPath(req, suffix);
               if (!parts.length) {
                 if (req.method !== "POST") throw new VaultError("请使用 POST 管理 OAuth 绑定", 405);
                 const chat = contexts.get(runtime.contextId, owner)?.kind === "chat";
-                const result = await oauth.manage(owner, name, await body(req), chat, check);
+                const input = await body(req);
+                if (grant && input?.action !== "status") throw new VaultError("委派不可管理 OAuth 登录", 403);
+                const result = await oauth.manage(owner, name, input, chat, check);
                 check();
                 json(res, 200, result);
               } else {
@@ -126,7 +151,8 @@ export class ExecutionApi {
             }
             if (verb === "proxy") {
               const { scope, name } = await body(req);
-              const { delivery } = vault.proxyCredential(runtime.userKey, scope, name);
+              if (grant) runtimes.delegation(runtime);
+              const { delivery } = vault.proxyCredential(vaultOwner(grant, runtime.userKey, scope, name), scope, name);
               json(res, 200, { path: HTTP_PROXY_ROOT + scope + "/" + name + "/", ticket: proxyTicket(runtime, scope, name),
                 ...(delivery.inject === "json" || delivery.inject === "json-proxy" ? { delivery } : {}) });
               return true;
@@ -165,7 +191,7 @@ export class ExecutionApi {
           }
           json(res, 404, { error: "没有这个运维接口；授权和回收使用用户硬指令" }); return true;
         }
-        if (/^\/api\/runtime\/(model|mcp|services)\//.test(path)) {
+        if (/^\/api\/runtime\/(model|mcp|personal|services)\//.test(path)) {
           await this.opts.broker.proxy(req, res, runtime, path); return true;
         }
         const input = await body(req);

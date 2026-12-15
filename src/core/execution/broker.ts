@@ -6,7 +6,8 @@ import { VaultError, type VaultSecret } from "./vault-store.js";
 import { dirname, join } from "node:path";
 import { writeJsonFileAtomic } from "../file-store.js";
 import type { RuntimeManager, RuntimeRecord } from "./runtime.js";
-import { readExecutionState } from "./contexts.js";
+import { delegated, parentHome, type Delegation } from "../mcp/delegation.js";
+import { readExecutionState, readTenantFile } from "./contexts.js";
 import { CodexBroker, type CodexBrokerOptions } from "./codex-broker.js";
 
 export interface SharedEndpoint { url: string; headers?: Record<string, string>; adminOnly?: boolean; methods?: string[] }
@@ -110,9 +111,31 @@ export class CapabilityBroker {
     return { mcp: redact(this.tools.mcp), services: redact(this.tools.services) };
   }
   mcpServers(r: RuntimeRecord, apiBase: string) {
-    return Object.fromEntries(Object.entries(this.tools.mcp).filter(([, e]) => !e.adminOnly || this.isAdmin(r.userKey)).map(([name]) => [name, {
+    const d = delegated(r.userKey) ? this.runtimes.delegation(r) : undefined;
+    const common = Object.fromEntries(Object.entries(this.tools.mcp).filter(([name, e]) => d ?
+      !e.adminOnly && d.grants.includes("mcp:" + name) : !e.adminOnly || this.isAdmin(r.userKey)).map(([name]) => [name, {
       type: "http" as const, url: `${apiBase}/api/runtime/mcp/${name}`, headers: { "X-Catman-Runtime": r.token },
     }]));
+    if (d) for (const grant of d.grants) {
+      if (!grant.startsWith("personal:")) continue;
+      const name = grant.slice(9);
+      this.personal(d, name);
+      common["delegated_" + name] = { type: "http", url: apiBase + "/api/runtime/personal/" + name, headers: { "X-Catman-Runtime": r.token } };
+    }
+    return common;
+  }
+  // 只允许父用户已配置的远程 HTTPS MCP。配置和原始鉴权头不下发给子用户。
+  private personal(d: Delegation, name: string): SharedEndpoint {
+    const home = parentHome(this.runtimes.config.dataDir, d);
+    const map = JSON.parse(readTenantFile(home, "mcp.json") ?? "{}");
+    const entry = map?.[name];
+    if (!NAME.test(name) || !Object.hasOwn(map, name) || entry?.type !== "http") throw new Error("仅支持授权的远程 MCP");
+    const endpoint = { url: entry.url, headers: entry.headers };
+    this.validate({ mcp: { [name]: endpoint }, services: {} });
+    const target = new URL(endpoint.url);
+    checkPersonalUpstream(target);
+    if (target.origin === process.env.CATMAN_MCP_ORIGIN) throw new Error("禁止递归委派");
+    return endpoint;
   }
   private validate(value: SharedTools): void {
     if (!value || typeof value !== "object" || !value.mcp || !value.services) throw new Error("公共能力配置必须包含 mcp 和 services");
@@ -127,6 +150,7 @@ export class CapabilityBroker {
     }
   }
   async proxy(req: IncomingMessage, res: ServerResponse, r: RuntimeRecord, path: string): Promise<void> {
+    const d = delegated(r.userKey) ? this.runtimes.delegation(r) : undefined;
     const rest = path.slice("/api/runtime/".length).split("/");
     const kind = rest.shift();
     let target: URL; let credentialHeaders: Record<string, string> = {}; let sessionKey: string | undefined;
@@ -171,14 +195,18 @@ export class CapabilityBroker {
       }
     } else {
       const name = rest.shift() ?? "";
-      const endpoint = kind === "mcp" ? this.tools.mcp[name] : kind === "services" ? this.tools.services[name] : undefined;
-      if (!endpoint || (endpoint.adminOnly && !this.isAdmin(r.userKey))) throw new Error("公共能力未授权");
+      if (d && (!d.grants.includes(kind + ":" + name) || !NAME.test(name))) throw new Error("未委派该服务");
+      if (kind === "personal" && (!d || rest.length)) throw new Error("个人服务未授权");
+      const endpoint = kind === "personal" ? this.personal(d!, name) : kind === "mcp" ? this.tools.mcp[name] : kind === "services" ? this.tools.services[name] : undefined;
+      if (!endpoint || (endpoint.adminOnly && (d || !this.isAdmin(r.userKey)))) throw new Error("公共能力未授权");
       if (endpoint.methods && !endpoint.methods.includes(req.method ?? "GET")) throw new Error("此方法未授权");
       // Paths cannot change the pinned upstream origin or escape its configured base path.
       const suffix = rest.join("/");
       if (suffix.includes("..") || /%2e|%2f|%5c|\\/i.test(suffix)) throw new Error("公共能力路径无效");
       target = new URL(endpoint.url.replace(/\/$/, "") + (suffix ? `/${suffix}` : ""));
       credentialHeaders = endpoint.headers ?? {};
+      if (d && target.origin === process.env.CATMAN_MCP_ORIGIN) throw new Error("禁止递归委派");
+      if (kind === "personal") sessionKey = r.container + ":personal:" + name;
       if (kind === "mcp") sessionKey = `${r.container}:${name}`;
     }
     const incomingUrl = new URL(req.url!, "http://localhost");
@@ -195,7 +223,8 @@ export class CapabilityBroker {
       headers["anthropic-beta"] = [headers["anthropic-beta"], "oauth-2025-04-20"].filter(Boolean).join(",");
     }
     if (sessionKey && this.sessions.has(sessionKey)) headers["mcp-session-id"] = this.sessions.get(sessionKey)!;
-    await this.forward(req, res, target, headers, this.dispatcher, sessionKey);
+    await this.forward(req, res, target, headers, kind === "personal" ? this.publicDispatcher : this.dispatcher, sessionKey,
+      d && kind !== "model" ? { validate: () => { this.runtimes.delegation(r); } } : undefined);
   }
 
   async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void, personalTicket?: string): Promise<void> {

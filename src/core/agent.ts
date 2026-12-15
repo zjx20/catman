@@ -3,6 +3,7 @@ import type { SDKUserMessage, McpServerConfig } from "@anthropic-ai/claude-agent
 import type { Config } from "../config.js";
 import type { EffortLevel } from "./settings.js";
 import type { Attachment } from "./attachments.js";
+import { delegated } from "./mcp/delegation.js";
 import { ContextStore, readTenantFile, type ExecutionContext } from "./execution/contexts.js";
 import { RuntimeManager, networkEnvironment } from "./execution/runtime.js";
 import { CapabilityBroker } from "./execution/broker.js";
@@ -367,7 +368,7 @@ export class Agent {
         ? e.modelCatalog.compatibleModelFor("codex", codex.model)
         : configuredModel);
       const env: Record<string, string | undefined> = {
-        ...networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase),
+        ...(delegated(context.userKey) ? {} : networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase)),
         PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: paths.sdk, TZ: this.config.tz,
         ...harness.sessionEnv(codex?.codexAccountApiBase ?? this.config.apiBase, runtime.token, paths, startupModel),
         ...(activeContext.kind === "cron" && opts.cronResultFile ? { CATMAN_CRON_RESULT_FILE: opts.cronResultFile } : {}),
@@ -376,7 +377,7 @@ export class Agent {
         CATMAN_CONTEXT_ID: activeContext.id, CATMAN_CONTEXT_DIR: paths.work, CATMAN_USER_PRIVATE_DIR: "/user",
         ...(process.env.DOCKER_API_VERSION ? { DOCKER_API_VERSION: process.env.DOCKER_API_VERSION } : {}),
       };
-      const personalMcp = readTenantFile(paths.home, "mcp.json");
+      const personalMcp = delegated(context.userKey) ? undefined : readTenantFile(paths.home, "mcp.json");
       const privateServers: Record<string, McpServerConfig> = personalMcp ? JSON.parse(personalMcp) : {};
       for (const [name, server] of Object.entries(privateServers)) {
         if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(name) || !server || typeof server !== "object" || server.type === "sdk") throw new Error("个人 MCP 配置无效");
@@ -385,7 +386,7 @@ export class Agent {
         ...Object.fromEntries(Object.entries(privateServers).map(([name, config]) => [`user_${name}`, config])),
         ...Object.fromEntries(Object.entries(e.broker.mcpServers(runtime, this.config.apiBase)).map(([name, config]) => [`public_${name}`, config])),
       };
-      const allSkills = [...new Set([...(opts.skills ?? []), ...skillsOnDisk(paths.home).filter(name => !(BUILTIN_SKILLS as readonly string[]).includes(name))])];
+      const allSkills = [...new Set([...(opts.skills ?? []), ...(delegated(context.userKey) ? [] : skillsOnDisk(paths.home).filter(name => !(BUILTIN_SKILLS as readonly string[]).includes(name)))])];
       const slot: LiveSessionSlot = {
         session: undefined!, options: opts, harnessId: harness.id, model: opts.model, effort: opts.effort, maxTurns: opts.maxTurns, maxBudgetUsd: opts.maxBudgetUsd,
       };

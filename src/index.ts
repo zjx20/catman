@@ -1,3 +1,5 @@
+import { delegated } from "./core/mcp/delegation.js";
+import type { Delegates } from "./core/mcp/tasks.js";
 import { scheduleStorageHealth } from "./core/storage-health.js";
 import { controlPath, readablePath, initStorage, initClaude } from "./core/storage.js";
 import { ContextStore, requireExecutionLayout } from "./core/execution/contexts.js";
@@ -12,7 +14,7 @@ import { resolveHarness } from "./core/execution/harness.js";
 import { ModelCatalog } from "./core/execution/model-catalog.js";
 import { ContextScriptRunner } from "./core/execution/cron-runner.js";
 import { ExecutionApi } from "./dashboard/api-execution.js";
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { loadConfig, type Config } from "./config.js";
 import { Agent } from "./core/agent.js";
@@ -127,7 +129,9 @@ async function main(): Promise<void> {
 
   let gatewayRef: Gateway | undefined;
   const contexts = new ContextStore(config.dataDir);
+  let delegates: Delegates | undefined;
   const runtimes = new RuntimeManager(config, contexts, {
+    delegation: (key, id) => delegates?.scope(key, id),
     isAdmin: userKey => settings.isAdmin(userKey),
     harnessFor: userKey => prefs.effective(userKey).harness,
     disabledSkills: () => settings.effective().disabledSkills,
@@ -182,7 +186,7 @@ async function main(): Promise<void> {
   const turns = new TurnTokens();
   turns.runtimeResolver = token => {
     const runtime = runtimes.resolve(token);
-    if (!runtime) return undefined;
+    if (!runtime || delegated(runtime.userKey)) return undefined;
     return turns.allFor(runtime.userKey).find(turn => turn.contextId === runtime.contextId) ?? {
       userKey: runtime.userKey, contextId: runtime.contextId, detached: true,
       abort: new AbortController(), done: Promise.resolve(),
@@ -295,6 +299,7 @@ async function main(): Promise<void> {
     (userKey) => gatewayRef?.detachUser(userKey),
   );
   const gateway = new Gateway({
+    delegateCommand: (parent, arg) => delegates?.command(parent, arg) ?? "当前未启用 MCP 委派。",
     execution,
     modelCatalog,
     channel,
@@ -443,7 +448,9 @@ async function main(): Promise<void> {
   }
 
   const stopStorageHealth = config.persona === "primary" ? scheduleStorageHealth(config.dataDir, contexts) : undefined;
+  let stopDelegates: (() => Promise<void>) | undefined;
   const shutdown = async () => {
+    await stopDelegates?.();
     stopStorageHealth?.();
     console.info("正在关闭 catman…");
     clearInterval(cleanupTimer);
@@ -487,6 +494,61 @@ async function main(): Promise<void> {
   vault?.start();
   releasePush?.start();
 
+  // 默认关闭，按需加载 MCP SDK，不给守护人格和未启用的实例增加常驻负担。
+  if (config.persona === "primary" && process.env.CATMAN_MCP_ORIGIN) {
+    try {
+      const { accessConfig, mcpServer } = await import("./core/mcp/server.js");
+      const { Delegates } = await import("./core/mcp/tasks.js");
+      const { startRunner } = await import("./core/mcp/runner.js");
+      const { discoverAvailableSkills, skillsFor } = await import("./core/skills.js");
+      const cfg = accessConfig(process.env)!;
+      const accounts = bridgeClient && new IpcAccountsProxy(bridgeClient);
+      let bound = new Set<string>(), validUntil = 0;
+      async function refresh() {
+        if (!accounts) return;
+        const list = await accounts.list();
+        bound = new Set(list.filter(a => a.boundUserId).map(a => "wechat:" + a.accountId + ":" + a.boundUserId));
+        validUntil = Date.now() + 60_000;
+      }
+      await refresh();
+      const store = new Delegates({
+        root: config.dataDir, origin: cfg.origin,
+        allowed: owner => admission(owner).ok && (!owner.startsWith("wechat:") || (Date.now() < validUntil && bound.has(owner))),
+        notify: async (owner, text) => { await gateway.push(owner, text, "announce"); },
+        transcript: (key, id) => {
+          const c = contexts.get(id, key);
+          if (!c || !delegated(key) || !c.sdkStarted) return "";
+          return contexts.read(c.sdkSessionId, key).filter(e => e.role === "assistant" && e.text)
+            .map(e => e.text).join("\n\n").slice(0, 256 * 1024);
+        },
+        purge: key => {
+          if (!/^delegate:[a-f0-9]{16}:worker$/.test(key) || runtimes.all(key).length) throw new Error("执行环境尚未回收");
+          for (const c of contexts.all(key)) contexts.remove(c.id);
+          rmSync(users.workspaceDirOf(key), { recursive: true, force: true });
+        },
+        cleanup: (key, id) => {
+          if (!delegated(key) || runtimes.all(key).some(r => r.contextId === id)) throw new Error("执行环境尚未回收");
+          if (contexts.get(id, key)) contexts.remove(id);
+        },
+      });
+      const http = mcpServer(cfg, store);
+      await new Promise<void>((resolve, reject) => {
+        http.once("error", reject);
+        http.listen(cfg.port, "0.0.0.0", () => { http.off("error", reject); resolve(); });
+      });
+      http.on("error", () => console.error("[mcp] 监听异常"));
+      delegates = store;
+      const poll = setInterval(() => { void refresh().catch(() => console.warn("[mcp] 账号绑定刷新失败")); }, 20_000);
+      const stop = startRunner(store, { gateway, contexts, runtimes, agent, turns, prefs,
+        skills: () => skillsFor("primary", false, { onDisk: discoverAvailableSkills({ ...skillSources, isAdmin: false }),
+          disabled: settings.effective().disabledSkills }),
+      });
+      stopDelegates = async () => { clearInterval(poll); http.close(); http.closeAllConnections(); await stop(); };
+      console.info("[mcp] 委派入口已启用", cfg.port);
+    } catch (error) {
+      console.error("[mcp] 委派入口未启动", (error as NodeJS.ErrnoException).code ?? (error as Error).name);
+    }
+  }
   bootOk = true;
   console.info(`catman 已启动,渠道=${channel.name},${versionLine(version)}`);
 }
