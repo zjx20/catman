@@ -193,6 +193,11 @@ GET 列出；POST 创建；PATCH /<id> 修改；DELETE /<id> 删除；POST /<id>
 \`\`\`
 agent 任务的 task 为 {"kind":"agent","prompt":"检查本目录的状态","session":"chain","maxTurns":10}。
 
+需要由脚本确认业务结果时在 agent 的 task 里设置 \`"requireResult":true\`。默认关闭。
+开启后由交付脚本向 \`$CATMAN_CRON_RESULT_FILE\` 写一行 \`ok\` 或 \`failed\`，每次运行路径不同。
+缺失、无效、失败回执或 agent 异常都会判为失败，按 notify 设置通知。勿让模型手工补写成功回执。
+推送脚本写入 ok 仅代表通知接口已受理，不能据此断言微信已送达。
+
 法定工作日/休息日调度：\`schedule\` 为 \`{"kind":"cron","expr":"0 9 * * *","calendar":"cn-workday"}\`。
 - 默认不填 \`calendar\` 表示全年 365 天都按 \`expr\` 触发。
 - 设置 \`calendar\` 后，先按日历规则筛出符合条件的日子，再与 \`expr\` 取交集（AND）：

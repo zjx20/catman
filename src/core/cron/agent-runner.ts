@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { readScopedFile } from "../scoped-files.js";
 import type { ContextStore } from "../execution/contexts.js";
 import type { ModelCatalog } from "../execution/model-catalog.js";
 import type { Agent } from "../agent.js";
@@ -67,6 +71,21 @@ export interface RealAgentTaskRunnerOptions {
 
 }
 
+// 工具子进程失败后模型仍可能正常回复，reply.isError 看不到业务失败。
+// 只读本轮脚本写的短回执，不从模型回复猜状态，也不向用户转发任意文件内容。
+function resultError(cwd: string, file: string): string | undefined {
+  try {
+    const result = readScopedFile(cwd, file, 64).trim();
+    if (result === "ok") return undefined;
+    if (result === "failed") return "交付脚本报告失败。";
+    return "本次任务的结果回执格式无效。";
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT"
+      ? "未收到本次任务的结果回执，无法确认交付成功。"
+      : "无法读取本次任务的结果回执。";
+  }
+}
+
 export class RealAgentTaskRunner implements AgentTaskRunner {
   constructor(private readonly opts: RealAgentTaskRunnerOptions) {}
 
@@ -76,6 +95,8 @@ export class RealAgentTaskRunner implements AgentTaskRunner {
     const cronContext = o.contexts?.cron(job.userKey, job.id);
     const context = cronContext && task.session === "fresh" ? o.contexts!.fresh(cronContext.id) : cronContext;
     const cwd = context ? o.contexts!.paths(context).work : o.users.ensureWorkspace(job.userKey);
+    // 同一 cron 复用工作区，旧回执或上次延迟退出的脚本都不能替本轮报成功。
+    const cronResultFile = task.requireResult ? join(cwd, `.catman-result-${randomUUID()}`) : undefined;
     const isAdmin = o.settings.isAdmin(job.userKey);
     // 令牌与用户回合是同一套:任务里的助手照样能调 /api/me、/api/me/cron ——
     // 「每周整理一次我的定时任务」这种事因此是做得到的。用完立刻作废。
@@ -103,6 +124,7 @@ export class RealAgentTaskRunner implements AgentTaskRunner {
     try {
       const reply = await o.agent.run(task.prompt, {
         cwd,
+        cronResultFile,
         harness,
         ...(context ? { context } : {}),
         ...(task.session === "chain" && (context?.sdkStarted || job.agentSessionId)
@@ -129,14 +151,19 @@ export class RealAgentTaskRunner implements AgentTaskRunner {
         maxTurns: task.maxTurns,
         logLabel: `cron:${job.id}`,
       });
+      const error = cronResultFile && !reply.isError ? resultError(cwd, cronResultFile) : undefined;
       return {
-        ok: !reply.isError,
-        text: reply.text,
+        ok: !reply.isError && !error,
+        text: error ? `**${error}**\n\n${reply.text}` : reply.text,
         ...(reply.sessionId ? { sessionId: reply.sessionId } : {}),
       };
     } finally {
       // **一定要作废**:令牌活着的每一秒都是一把能改这个用户配置的钥匙。
       turn.revoke();
+      if (cronResultFile) {
+        try { rmSync(cronResultFile, { force: true }); }
+        catch { console.warn(`[cron] ${job.id} 清理本轮回执失败`); }
+      }
     }
   }
 }

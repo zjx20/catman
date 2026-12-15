@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,6 +25,21 @@ test("worker 只挂当前上下文和 owner home，不给控制面、Docker 或�
     assert.equal(call.env?.CATMAN_IPC_SECRET, undefined);
   } finally { f.cleanup(); }
 });
+test("worker 登录 shell 在系统重置 PATH 后恢复命令目录，重复加载不叠加", async () => {
+  const f = executionFixture();
+  try {
+    const c = f.contexts.cron("alice", "news"), r = await f.runtimes.ensure(c);
+    const rel = `execution/projections/${c.id}/${r.container.slice(-16)}/catman-path.sh`;
+    const args = f.calls.find(c => c.args[0] === "run")!.args;
+    assert.ok(args.includes(`type=bind,src=/host/catman/${rel},dst=/etc/profile.d/catman-path.sh,readonly`));
+    for (const shell of ["/bin/sh", "/bin/bash"]) {
+      const path = execFileSync(shell, ["-c", '. "$1"; . "$1"; printf "%s" "$PATH"', shell, join(f.config.dataDir, rel)],
+        { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+      assert.equal(path, "/runtime/bin:/usr/bin:/bin");
+    }
+  } finally { f.cleanup(); }
+});
+
 test("只有管理员的运行环境挂载自进化源码", async () => {
   const f = executionFixture(true);
   try { await f.runtimes.ensure(f.contexts.chat("admin")); assert.ok(f.calls.find(c => c.args[0] === "run")!.args.some(a => a.split(",").includes("dst=/catman-src"))); }

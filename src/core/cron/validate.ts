@@ -285,7 +285,7 @@ function validateScriptTask(o: Record<string, unknown>, ctx: ValidateContext): C
  * 烧的是订阅额度,而且**没有人盯着**。
  */
 function validateAgentTask(o: Record<string, unknown>, ctx: ValidateContext): CronTask {
-  noExtraKeys(o, ["kind", "prompt", "session", "model", "maxTurns"], "task");
+  noExtraKeys(o, ["kind", "prompt", "session", "model", "maxTurns", "requireResult"], "task");
   const prompt = multilineString(o["prompt"], "task.prompt", MAX_PROMPT_CHARS);
   let model: string | undefined;
   if (o["model"] !== undefined && o["model"] !== null) {
@@ -299,6 +299,7 @@ function validateAgentTask(o: Record<string, unknown>, ctx: ValidateContext): Cr
     prompt,
     session: optEnum(o["session"], "task.session", ["fresh", "chain"] as const, "fresh"),
     ...(model ? { model } : {}),
+    ...(optBool(o["requireResult"], "task.requireResult", false) ? { requireResult: true } : {}),
     maxTurns: optInt(o["maxTurns"], "task.maxTurns", 1, MAX_AGENT_TURNS, 20),
   };
 }
@@ -464,6 +465,7 @@ function taskToInput(t: CronTask): Record<string, unknown> {
       session: t.session,
       ...(t.model ? { model: t.model } : {}),
       maxTurns: t.maxTurns,
+      ...(t.requireResult ? { requireResult: true } : {}),
     };
   }
   return {

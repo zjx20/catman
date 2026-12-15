@@ -425,6 +425,11 @@ test("Docker 执行上下文端到端", { timeout: 240_000 }, async t => {
       assert.equal(await exec(b, "console.log(process.env.CLAUDE_CODE_OAUTH_TOKEN ?? 'absent')"), "absent");
     } finally { delete process.env.CLAUDE_CODE_OAUTH_TOKEN; process.env.ANTHROPIC_API_KEY = "controller-model-secret-for-integration"; }
   });
+  await t.test("登录 shell 读取系统 profile 后仍能找到 worker 命令", async () => {
+    for (const shell of ["sh", "bash"]) {
+      assert.equal((await docker(["exec", a.container, shell, "-lc", "command -v catman-notify"])).trim(), "/runtime/bin/catman-notify");
+    }
+  });
   await t.test("登记任务保留 cwd/env，CLI 退出后仍完成；缺少 timeout 拒绝执行", async () => {
     await assert.rejects(docker(["exec", a.container, "catman-task", "run", "--", "true"]), /timeout/);
     const result: TaskRecord = JSON.parse(await docker(["exec", "-w", aPaths.work, "-e", "PROBE_VALUE=from-cli", "-e", "CATMAN_SESSION_TOKEN=must-strip", a.container,

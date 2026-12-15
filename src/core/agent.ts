@@ -102,6 +102,8 @@ export type AgentFeed = (prompt: string, attachments: readonly Attachment[]) => 
 
 export interface AgentRunOptions {
   context?: ExecutionContext;
+  /** 由 cron 执行器生成的单次结果路径，不从任务输入透传任意环境变量。 */
+  cronResultFile?: string;
   /** 本回合使用的底层引擎；缺省回落到 config.harness。 */
   harness?: Config["harness"];
   /** 传入则 resume 该会话;不传则开启新会话。 */
@@ -350,6 +352,8 @@ export class Agent {
         entry.model !== opts.model ||
         entry.effort !== opts.effort ||
         entry.maxTurns !== opts.maxTurns ||
+        // 环境变量只在 CLI 启动时注入。chain 可恢复会话，但不能沿用上一轮的回执路径。
+        entry.options.cronResultFile !== opts.cronResultFile ||
         entry.maxBudgetUsd !== opts.maxBudgetUsd)
     ) {
       if (runtime.sdkTasks.length || entry.session.hasBackgroundTasks) throw new Error("此上下文仍有 SDK 后台任务；请先结束任务，再切换模型、思考设置或执行预算");
@@ -366,6 +370,7 @@ export class Agent {
         ...networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase),
         PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: paths.sdk, TZ: this.config.tz,
         ...harness.sessionEnv(codex?.codexAccountApiBase ?? this.config.apiBase, runtime.token, paths, startupModel),
+        ...(activeContext.kind === "cron" && opts.cronResultFile ? { CATMAN_CRON_RESULT_FILE: opts.cronResultFile } : {}),
         CATMAN_API_BASE: this.config.apiBase,
         CATMAN_SESSION_TOKEN: runtime.token, CATMAN_RUNTIME_TOKEN: runtime.token, CATMAN_AGENT_ID: agentId,
         CATMAN_CONTEXT_ID: activeContext.id, CATMAN_CONTEXT_DIR: paths.work, CATMAN_USER_PRIVATE_DIR: "/user",

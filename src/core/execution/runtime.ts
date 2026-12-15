@@ -230,6 +230,10 @@ export class RuntimeManager {
       mount(join(release, "dist"), "/runtime/release/dist", true);
       mount(join(release, "package.json"), "/runtime/release/package.json", true);
       mount(projection, "/runtime/bin", true);
+      // Codex 默认通过 sh -lc 执行命令。worker 和 CLI 的初始 PATH 都含 /runtime/bin，
+      // 但 Debian 的 /etc/profile 会覆盖 PATH，再加载 /etc/profile.d/*.sh。
+      // 因此只改 docker run 的环境变量无效。只挂这一个只读片段，保留镜像的其他初始化脚本。
+      mount(join(projection, "catman-path.sh"), "/etc/profile.d/catman-path.sh", true);
       for (const group of skillGroups) {
         if (group.mountEntriesOnly) {
           for (const { dirName } of group.entries) mount(join(group.sourceDir, dirName), join(group.containerDir, dirName), true);
@@ -343,6 +347,12 @@ export class RuntimeManager {
       isAdmin,
       disabledSkills: disabledList,
     });
+    // sh 和 bash 都会读取，重复加载也只保留一份路径。
+    writeFileSync(join(target, "catman-path.sh"), `case ":$PATH:" in
+  *:/runtime/bin:*) ;;
+  *) export PATH="/runtime/bin:$PATH" ;;
+esac
+`, { mode: 0o644 });
     const launcher = '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/task-cli.js "$@"\n';
     for (const name of ["catman-task", "catman-notify"]) writeFileSync(join(target, name), launcher, { mode: 0o755 });
     writeFileSync(join(target, "catman-ops"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/ops-cli.js "$@"\n', { mode: 0o755 });

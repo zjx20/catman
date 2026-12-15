@@ -128,7 +128,7 @@ export function renderCronDetail(data: CronDetailPageData): string {
   const cfg =
     j.task.kind === "agent"
       ? `<pre>${escapeHtml(j.task.prompt)}</pre>
-         <div class="meta">会话 ${j.task.session === "chain" ? "续上一次(chain)" : "每次干净起步(fresh)"} · 最多 ${j.task.maxTurns} 轮 · 模型 ${escapeHtml(j.task.model ?? "(跟用户偏好)")}</div>`
+         <div class="meta">会话 ${j.task.session === "chain" ? "续上一次(chain)" : "每次干净起步(fresh)"} · 最多 ${j.task.maxTurns} 轮${j.task.requireResult ? " · 需脚本回执" : ""} · 模型 ${escapeHtml(j.task.model ?? "(跟用户偏好)")}</div>`
       : `<pre>${escapeHtml(j.task.cmd.join(" "))}</pre>
          <div class="meta">使用归属用户的配置和该任务的持久 workspace；执行超时 ${Math.round(j.timeoutMs / 60_000)} 分钟</div>`;
 

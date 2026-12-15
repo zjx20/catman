@@ -91,6 +91,7 @@ test("agent 任务:prompt 允许换行,别的控制字符照挡", () => {
 test("agent 任务:model 要在白名单里,maxTurns 有量程", () => {
   assert.equal(agentTaskOf(agentInput({}, { model: "sonnet" })).model, "sonnet");
   rejects(agentInput({}, { model: "gpt-4" }), /只能是 opus \/ sonnet \/ haiku/);
+  rejects(agentInput({}, { requireResult: "true" }), /task.requireResult/);
   rejects(agentInput({}, { maxTurns: 500 }), /应在 1-50 之间/);
   rejects(agentInput({}, { session: "keep" }), /只能是 fresh \/ chain/);
 });
@@ -107,7 +108,8 @@ test("agent 任务:两种任务的字段写混了当场报错", () => {
 });
 
 test("agent 任务:PATCH 往返不丢字段", () => {
-  const v = validateJobInput(agentInput({}, { session: "chain", model: "haiku", maxTurns: 5 }), ctx());
+  const v = validateJobInput(agentInput({}, { session: "chain", model: "haiku", maxTurns: 5, requireResult: true }), ctx());
+  assert.equal((v.task as AgentTask).requireResult, true);
   const j: CronJob = {
     id: "j_1",
     userKey: "wechat:a:b",

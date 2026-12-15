@@ -35,6 +35,8 @@ export interface AgentTask {
   readonly model?: string;
   /** 本次最多几轮。这是花钱的闸门 —— 没有人盯着的回合不能没有上限。 */
   readonly maxTurns: number;
+  /** 交付脚本必须为本轮写入成功回执。默认只判断 agent 回合是否正常结束。 */
+  readonly requireResult?: boolean;
 }
 
 /** 联合类型:新增一种任务时,编译器会逼着把每一处分支都补全。 */

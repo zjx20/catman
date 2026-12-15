@@ -674,6 +674,11 @@ agent task 使用 `{"kind":"agent","prompt":"检查状态","session":"chain","ma
 调度状态、执行记录和通知仍由控制面保存，worker 不能直接改写别人的任务表。
 脚本 cron 的入口任务由控制面在启动前登记通知归属，结果统一由 CronScheduler 按成功/失败、静默时段等配置投递，不额外发送通用后台完成通知。该 cron 内另行登记的后台任务仍独立报告完成、失败和超时。
 
+Agent 任务默认按模型回合是否正常结束判断成功。交付依赖脚本时，可在 `task` 启用 `"requireResult":true`。
+调度器为每次运行生成独立的 `CATMAN_CRON_RESULT_FILE` 路径，交付脚本在全部步骤成功后写入一行 `ok`，失败时写 `failed`。
+回执缺失、不可读、格式不符或模型报错均算失败，`notify.end` 和 `notify.onlyFailure` 同时开启时会触发失败通知。
+脚本以 `catman-notify send` 的退出状态判断时，成功只表示通知接口已受理，微信实际投递结果仍需查信使。
+
 公众号日报的按文章分目录取材、预览和素材归档脚本见 [`scripts/wechat-daily/`](scripts/wechat-daily/README.md)。它们安装到任务自己的持久 workspace；仓库发版不会覆盖用户的任务脚本和提示词。
 
 管理员页面 `/cron` 查看各用户任务，`/任务` 显示本人任务。调度频率、并发、历史保留和静默时段仍由全局设置与任务定义控制。

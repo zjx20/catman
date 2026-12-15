@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CronStore } from "../src/core/cron/store.js";
@@ -11,7 +11,9 @@ import {
   type SchedulerOptions,
 } from "../src/core/cron/scheduler.js";
 import { NoticeSpool } from "../src/core/cron/notices.js";
-import type { AgentTaskRunner } from "../src/core/cron/agent-runner.js";
+import { TurnTokens } from "../src/core/turn-tokens.js";
+import type { AgentRunOptions } from "../src/core/agent.js";
+import { RealAgentTaskRunner, type RealAgentTaskRunnerOptions, type AgentTaskRunner } from "../src/core/cron/agent-runner.js";
 import type { LaunchSpec, PollResult, ScriptRunner } from "../src/core/cron/runner.js";
 import type { CronJob } from "../src/core/cron/types.js";
 
@@ -74,7 +76,7 @@ interface Harness {
   set: (t: number) => void;
   add: (over?: Partial<CronJob>) => CronJob;
   /** 换一个带 agent 执行面的调度器(共用同一份 store 与时钟)。 */
-  withAgent: (brain: FakeAgentRunner) => CronScheduler;
+  withAgent: (brain: AgentTaskRunner) => CronScheduler;
   /** 给默认调度器装上攒发,并把 spool 交出来供断言。 */
   withNotices: () => NoticeSpool;
 }
@@ -140,7 +142,7 @@ function harness(runtime: Partial<CronRuntime> = {}): Harness {
     now: () => clock,
     set: (t) => (clock = t),
     add,
-    withAgent: (brain) => build({ agentRunner: brain as unknown as AgentTaskRunner, notices: spool }),
+    withAgent: (brain) => build({ agentRunner: brain, notices: spool }),
     withNotices: () => {
       spool = new NoticeSpool(join(dir, "notices.json"));
       h.sched = build({ notices: spool });
@@ -589,6 +591,65 @@ function agentJob(h: Harness, over: Partial<CronJob> = {}): CronJob {
     ...over,
   });
 }
+
+test("agent 业务回执与模型独立，缺失或失败触发 onlyFailure，旧回执不能复用", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cron-result-"));
+  dirs.push(root);
+  const work = join(root, "work");
+  mkdirSync(work);
+  writeFileSync(join(root, "outside"), "ok");
+  const h = harness();
+  const task = { kind: "agent", session: "chain", prompt: "推送", maxTurns: 5, requireResult: true } as const;
+  const job = agentJob(h, { task, notify: { start: false, end: true, onlyFailure: true } });
+  let report: string | undefined, isError = false, file: string | undefined;
+  const sched = h.withAgent(new RealAgentTaskRunner({
+    users: { ensureWorkspace: () => work },
+    prefs: { effective: () => ({ harness: "codex" }) },
+    settings: { effective: () => ({ disabledSkills: [] }), isAdmin: () => false },
+    persona: "primary", apiBase: "http://localhost", turns: new TurnTokens(),
+    agent: { run: async (_prompt: string, opts: AgentRunOptions) => {
+      file = opts.cronResultFile;
+      if (file && report === "link") symlinkSync(join(root, "outside"), file);
+      else if (file && report !== undefined) writeFileSync(file, report);
+      return { isError, text: "本轮说明", sessionId: "session" };
+    } },
+  } as unknown as RealAgentTaskRunnerOptions));
+  async function run(value?: string) {
+    report = value;
+    h.set(h.now() + 3600_000);
+    h.store.patch(job.id, { nextAt: h.now() - 1 });
+    await sched.tick();
+    await settleAll();
+    if (file) assert.equal(existsSync(file), false);
+    return h.store.get(job.id)!.lastStatus;
+  }
+  assert.equal(await run("ok\n"), "ok");
+  assert.equal(h.notes.length, 0);
+  const old = file!;
+  writeFileSync(old, "ok");
+  assert.equal(await run(), "failed");
+  assert.notEqual(file, old);
+  assert.match(h.notes[0]!.text, /未收到本次任务的结果回执/);
+  assert.equal(h.notes[0]!.kind, "announce");
+  assert.equal(await run("failed"), "failed");
+  assert.match(h.notes[1]!.text, /交付脚本报告失败。.*本轮说明/s);
+  assert.equal(await run("ok"), "ok");
+  assert.equal(await run("invalid"), "failed");
+  assert.match(h.notes[2]!.text, /格式无效/);
+  assert.equal(await run("x".repeat(65)), "failed");
+  assert.match(h.notes[3]!.text, /无法读取/);
+  assert.equal(await run("ok"), "ok");
+  assert.equal(await run("link"), "failed");
+  assert.match(h.notes[4]!.text, /无法读取/);
+  assert.equal(await run("ok"), "ok");
+  isError = true;
+  assert.equal(await run("ok"), "failed");
+  isError = false;
+  h.store.patch(job.id, { task: { ...task, requireResult: false } });
+  assert.equal(await run(), "ok");
+  assert.equal(file, undefined);
+  assert.equal(h.notes.length, 6);
+});
 
 test("agent 任务:到点交给大脑,而且**不等它跑完**", async () => {
   const h = harness();

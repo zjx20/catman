@@ -60,6 +60,7 @@ export function renderEnd(
       case "ok":
         return `✅ 「${job.name}」跑完了,${dur}`;
       case "failed":
+        if (job.task.kind === "agent") return `❌ 「${job.name}」失败了，耗时 ${dur}`;
         return `❌ 「${job.name}」失败了(退出码 ${run.exitCode ?? "?"},${dur})`;
       case "timeout":
         return `⏱ 「${job.name}」超时被中止(${dur})`;
