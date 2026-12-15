@@ -90,6 +90,7 @@ export class RuntimeManager {
     isAdmin: (userKey: string) => boolean;
     notify: (userKey: string, text: string) => Promise<void>;
     delegation?: (key: string, id: string) => Delegation | undefined;
+    media?: (r: RuntimeRecord, req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, path: string) => Promise<void>;
     harnessFor?: (userKey: string) => Config["harness"];
     disabledSkills?: () => readonly string[];
     docker?: DockerCommand; now?: () => number;
@@ -277,17 +278,23 @@ export class RuntimeManager {
       const env: NodeJS.ProcessEnv = { ...(scope ? {} : networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase)), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
         ...harness.containerEnv(p), CATMAN_CONTEXT_DIR: p.work, CATMAN_USER_PRIVATE_DIR: "/user", TINI_SUBREAPER: "1", CATMAN_TASKS_DIR: p.tasks,
         CATMAN_API_BASE: this.config.apiBase, CATMAN_RUNTIME_TOKEN: r.token, TZ: this.config.tz };
-      if (scope && networkGrants.some(g => scope.grants.includes(g))) {
-        const mynet = scope.grants.includes("network:mynet");
-        const peers = mynet ? networkPeers(await this.docker(["network", "inspect", "-f",
+      const general = scope && networkGrants.some(g => scope.grants.includes(g));
+      const media = scope?.grants.includes("service:mediacenter");
+      if (scope && (general || media)) {
+        const internal = scope.grants.includes("network:internal");
+        const peers = internal ? networkPeers(await this.docker(["network", "inspect", "-f",
           "{{range .Containers}}{{println .Name .IPv4Address}}{{end}}", "mynet"]), this.config.containerName) : new Map<string, string>();
-        const close = await openNetwork(projection, scope, peers, () => this.opts.delegation?.(r.userKey, r.contextId));
+        const close = await openNetwork(projection, scope, peers, () => this.opts.delegation?.(r.userKey, r.contextId),
+          media && this.opts.media ? (req,res,path) => this.opts.media!(r,req,res,path) : undefined);
         this.networkClosers.set(r.container, close);
-        const proxy = proxyOrigin;
-        const bypass = [this.config.apiBase, codex?.codexAccountApiBase, codex?.codexModelApiBase]
-          .flatMap(base => base ? [new URL(base).hostname] : []).concat("localhost", "127.0.0.1").join(",");
-        Object.assign(env, { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy,
-          NO_PROXY: bypass, no_proxy: bypass, CATMAN_DELEGATE_PROXY: "1", ...(mynet && { MC_URL: proxy }) });
+        env.CATMAN_DELEGATE_PROXY = "1";
+        if (media) env.MC_URL = proxyOrigin;
+        if (general) {
+          const bypass = [this.config.apiBase, codex?.codexAccountApiBase, codex?.codexModelApiBase]
+            .flatMap(base => base ? [new URL(base).hostname] : []).concat("localhost", "127.0.0.1").join(",");
+          Object.assign(env, { HTTP_PROXY: proxyOrigin, HTTPS_PROXY: proxyOrigin, http_proxy: proxyOrigin,
+            https_proxy: proxyOrigin, NO_PROXY: bypass, no_proxy: bypass });
+        }
       }
       for (const key of Object.keys(env)) args.push("-e", key);
       args.push("-w", p.work, this.config.sessionImage, "node", "/runtime/release/dist/src/core/execution/worker.js");
@@ -331,7 +338,8 @@ export class RuntimeManager {
     mkdirSync(binSkillsDir, { recursive: true, mode: 0o700 });
     mkdirSync(cliSkillsDir, { recursive: true, mode: 0o700 });
 
-    const skillGroups = resolveSkillGroups({
+    const scope = this.delegation({userKey: context.userKey, contextId: context.id});
+    let skillGroups = resolveSkillGroups({
       dataDir: this.config.dataDir,
       releaseDir,
       persona: this.config.persona,
@@ -339,6 +347,16 @@ export class RuntimeManager {
     });
     const disabledList = this.config.persona === "rescue" ? [] : [...(this.opts.disabledSkills?.() ?? [])];
     const disabled = new Set(disabledList);
+
+    if (scope) {
+      // 必须裁剪真实挂载；仅隐藏软链或 SDK 名单仍能从 /runtime/skills 读取整组。
+      const remaining = new Set(scope.grants.filter(g => g.startsWith("public:")));
+      skillGroups = skillGroups.map(group => ({ ...group, mountEntriesOnly:true, entries: group.entries.filter(entry => {
+        const key = "public:" + entry.dirName;
+        return !disabled.has(entry.canonicalName) && scope.skills?.[key] === entry.canonicalName && remaining.delete(key);
+      }) })).filter(group => group.entries.length);
+      if (remaining.size) throw Error("委派公共技能已变化");
+    }
 
     // 1. /runtime/bin/skills/<dirName> 软链指向整目录只读挂载的 /runtime/skills/<group>/<dirName>，零文件拷贝。
     const seenBinDirs = new Set<string>();
@@ -365,11 +383,11 @@ export class RuntimeManager {
       }
     }
     if (this.config.persona === "primary") {
-      const scope = this.delegation({userKey: context.userKey, contextId: context.id});
       if (scope) {
         projectParent(this.config.dataDir, scope, join(target, "parent"));
         writeFileSync(join(target, "catman-parent"), parentCli, { mode: 0o755 });
         for (const entry of scanSkillEntries(join(target, "parent", "skills"))) {
+          if (scope.skills?.["skill:" + entry.dirName] !== entry.canonicalName) throw Error("委派个人技能已变化");
           if (!(BUILTIN_SKILLS as readonly string[]).includes(entry.canonicalName))
             linkCliSkill(entry.dirName, entry.canonicalName, "/parent/skills/" + entry.dirName);
         }

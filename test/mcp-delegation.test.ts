@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Delegates, type Options } from "../src/core/mcp/tasks.js";
 import { accessConfig, verifier, mcpServer } from "../src/core/mcp/server.js";
 import { parentHome, projectParent, validGrant, writeProject } from "../src/core/mcp/delegation.js";
+import { publicDelegateSkills, skillEntry } from "../src/core/skills.js";
 import { RuntimeManager } from "../src/core/execution/runtime.js";
 import { executionFixture } from "./helpers/execution.js";
 
@@ -24,6 +25,7 @@ function fixture(t: TestContext) {
     cleanup() {}, notify: async (_, msg) => { notes.push(msg); } };
   const store = new Delegates(options);
   function connect(name = "one", grants = "", parent = "alice") {
+    if (grants.includes("memory")) mkdirSync(join(parentHome(root,{parent,grants:[]}),"memory"),{recursive:true});
     const created = store.command(parent, "创建 " + name + " " + grants);
     const urlId = created.match(/\/c\/([a-f0-9]+)\//)![1]!;
     assert.throws(() => store.authenticate(urlId, who), /确认配对/);
@@ -63,12 +65,13 @@ test("单次授权不扩散，结果由本人审核，撤权取消执行和排�
   const daily = join(parentHome(options.root, {parent:"alice",grants:[]}), "skills", "daily");
   mkdirSync(daily, { recursive:true });
   writeFileSync(join(daily,"SKILL.md"),"daily");
+  s.command("alice","需审批 "+cid+" skill:daily");
   const a = s.submit(cid, { ...input, requires: ["skill:daily"] });
   assert.equal(a.status, "waiting_user");
   s.command("other", "始终 " + a.task_id);
   assert.equal(s.queued, false);
   s.command("alice", "单次 " + a.task_id);
-  await s.runNext(async (_, __, ___, task) => { assert.deepEqual(task.grants, ["memory","skill:daily"]); return "secret"; });
+  await s.runNext(async (_, __, ___, task) => { assert.deepEqual(task.grants, ["skill:daily"]); return "secret"; });
   assert.equal(s.get(cid, a.task_id).result, undefined);
   assert.match(s.command("alice", "查看 " + a.task_id), /secret/);
   s.command("alice", "交付 " + a.task_id);
@@ -162,7 +165,9 @@ test("委派 Worker 不挂父 home 和源码，禁用默认网段，失效立即
   } finally { f.cleanup(); }
 });
 test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、工具和交接", async t => {
-  const { store, connect } = fixture(t);
+  const { store, connect, options } = fixture(t);
+  options.publicSkills = () => [{dirName:"format",canonicalName:"format",requires:[]}];
+  options.defaults = ["public:format"];
   const { urlId } = connect();
   const cfg = accessConfig({ CATMAN_MCP_ORIGIN: "https://m.example.org", CATMAN_MCP_ISSUER: who.iss, CATMAN_MCP_AUD: "b".repeat(64) })!;
   const { publicKey, privateKey } = await generateKeyPair("RS256");
@@ -190,17 +195,21 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   assert.deepEqual(tools.map(x=>x.name), ["submit_task", "get_task", "list_capabilities"]);
   assert.equal(tools[2]?.annotations?.readOnlyHint, true);
   const caps = await client.callTool({ name: "list_capabilities" });
-  assert.deepEqual((caps.structuredContent as ReturnType<Delegates["capabilities"]>).requestable, ["network:internet", "network:mynet"]);
+  assert.deepEqual((caps.structuredContent as ReturnType<Delegates["capabilities"]>).requestable, ["network:internal", "network:internet"]);
   assert.equal((await client.callTool({ name: "list_capabilities", arguments: { cid: "other" } })).isError, true);
-  const task = (await client.callTool({ name: "submit_task", arguments: input })).structuredContent as { task_id: string };
+  const invalid = await client.callTool({ name: "submit_task", arguments:{...input,uses:["hidden"]} });
+  assert.equal(invalid.isError,true);
+  const task = (await client.callTool({ name: "submit_task", arguments: {...input,uses:["format"]} })).structuredContent as { task_id: string };
   assert.ok(task.task_id);
-  await store.runNext(async () => "done");
+  await store.runNext(async (_key,_parent,_text,task) => task.grants.join() === "public:format" ? "done" : "unexpected");
   const answer = (await client.callTool({ name: "get_task", arguments: { task_id: task.task_id } })).structuredContent;
   assert.equal((answer as { result: string }).result, "done");
 });
 test("运行中补权须本人批准，回到原会话，不能重复申请", async t => {
-  const { store: s, connect } = fixture(t);
+  const { store: s, connect, options } = fixture(t);
   const { cid } = connect();
+  options.binding = (_,g) => g === "oauth:mail" ? "rev" : undefined;
+  s.command("alice","需审批 "+cid+" oauth:mail");
   const r = s.submit(cid, input);
   await s.runNext(async (_key, _parent, _prompt, _task, _abort, bind) => {
     bind("ctx"); return "CATMAN_REQUEST oauth:mail";
@@ -234,8 +243,8 @@ test("委派控制面拦截管理操作，只按名称代理授权服务与登�
   const broker = new CapabilityBroker(join(f.root,"shared.json"),mgr, () => false);
   t.after(async () => { await broker.close(); mgr.close(); });
   broker.configure({ mcp: { search:{url:"https://example.org"}, admin:{url:"https://example.org",adminOnly:true} }, services:{} });
-  assert.deepEqual(broker.delegatableGrants("https://m.example.org"), ["mcp:search"]);
-  assert.deepEqual(broker.delegatableGrants("https://example.org"), []);
+  assert.ok(broker.delegatedVersion("alice","mcp:search"));
+  assert.equal(broker.delegatedVersion("alice","mcp:admin"),undefined);
   const r = await mgr.ensure(f.contexts.chat(key));
   const servers = broker.mcpServers(r,f.config.apiBase);
   assert.deepEqual(Object.keys(servers),["search","delegated_mail"]);
@@ -319,7 +328,7 @@ test("调度器使用子身份和父模型偏好，独立会话共享子 home，
   let releases = 0;
   const contexts: string[] = [], homes = new Set<string>();
   const stop = startRunner(store, {
-    contexts:f.contexts, turns, runtimes:mgr, skills:()=>["example"],
+    contexts:f.contexts, turns, runtimes:mgr,
     prefs:{effective:(parent:string) => ({harness:"claude",model:parent+"-model"})} as unknown as import("../src/core/prefs.js").PrefsStore,
     gateway:{delegateSlot:async () => () => { releases++; }} as unknown as import("../src/core/gateway.js").Gateway,
     agent:{run:async (text:string, opts:import("../src/core/agent.js").AgentRunOptions) => {
@@ -345,10 +354,9 @@ test("调度器使用子身份和父模型偏好，独立会话共享子 home，
 });
 
 test("发现能力按连接隔离，只给公共摘要和主动展示的个人技能名，限流独立于提交", async t => {
-  const { publicDelegateSkills } = await import("../src/core/skills.js");
   const { store, connect, options, advance } = fixture(t);
   const { cid } = connect("one", "memory");
-  const b = connect("two", "network:mynet");
+  const b = connect("two", "network:internal");
   const other = connect("one", "", "bob");
   const home = parentHome(options.root, { parent: "alice", grants: [] });
   const install = (root: string, dir: string, name: string, description: string) => {
@@ -364,18 +372,20 @@ test("发现能力按连接隔离，只给公共摘要和主动展示的个人�
   install(join(home,"skills"),"never","never","never");
   symlinkSync(join(home,"skills","talk"), join(home,"skills","link"));
   options.publicSkills = () => publicDelegateSkills({dataDir:options.root},["hidden"]);
-  options.sharedGrants = () => ["services:forecast"];
+  options.binding = (_,g) => g === "service:forecast" ? "v1" : undefined;
+  store.command("alice","需审批 "+cid+" service:forecast");
   assert.match(store.command("bob","展示技能 "+cid+" talk"), /委派 创建/);
   assert.match(store.command("alice","展示技能 "+cid+" link"), /不可用/);
-  assert.match(store.command("alice","展示技能 "+cid+" tts"), /不存在/);
-  assert.match(store.command("alice","展示技能 "+cid+" talk"), /已有权限不变/);
+  assert.match(store.command("alice","展示技能 "+cid+" tts"), /不可用/);
+  assert.match(store.command("alice","展示技能 "+cid+" talk"), /已更新/);
   const caps = store.capabilities(cid);
-  assert.deepEqual(caps.public_skills,[{name:"catman-mediacenter",description:"音箱 TTS"}]);
+  assert.deepEqual(caps.skills.map(sk=>sk.id),["public:audio","skill:talk"]);
+  assert.equal(caps.skills[0]?.description,"音箱 TTS");
   assert.deepEqual(caps.granted,["memory"]);
-  assert.deepEqual(caps.requestable,["network:internet","network:mynet","services:forecast","skill:talk"]);
-  assert.doesNotMatch(JSON.stringify(caps), /private|never|talk-alias|catman-ops|alice/);
-  assert.equal(store.capabilities(b.cid).network.mynet,true);
-  assert.deepEqual(store.capabilities(b.cid).requestable,["network:internet","services:forecast"]);
+  assert.deepEqual(caps.requestable,["network:internal","network:internet","public:audio","service:forecast","skill:talk"]);
+  assert.doesNotMatch(JSON.stringify(caps), /private-body|never|catman-ops|alice/);
+  assert.deepEqual(store.capabilities(b.cid).granted,["network:internal"]);
+  assert.deepEqual(store.capabilities(b.cid).requestable,["network:internet","public:audio"]);
   assert.doesNotMatch(JSON.stringify(store.capabilities(other.cid)),/talk|memory/);
   options.disabledSkills = () => ["talk-alias"];
   assert.ok(!store.capabilities(cid).requestable.includes("skill:talk"));
@@ -398,14 +408,14 @@ test("网络仅按本人批准的范围生效，一次授权不跨任务，收�
   for (const g of ["network:*","network:lan","network:host","network:internet:x"]) {
     assert.throws(() => store.submit(cid,{...input,requires:[g]}), /无效/);
   }
-  const task = store.submit(cid,{...input,requires:["network:mynet"]});
+  const task = store.submit(cid,{...input,requires:["network:internal"]});
   assert.equal(task.waiting_for,"permission");
   assert.match(notes.at(-1)!, /免登录/);
   store.command("alice","单次 "+task.task_id);
   await store.runNext(async (key,_p,_i,_t,_a,bind) => {
     bind("ctx");
-    assert.deepEqual(store.scope(key,"ctx")?.grants,["network:mynet"]);
-    assert.equal(store.capabilities(cid).network.mynet, false);
+    assert.deepEqual(store.scope(key,"ctx")?.grants,["network:internal"]);
+    assert.equal(store.capabilities(cid).granted.includes("network:internal"), false);
     return "ok";
   });
   assert.equal(store.get(cid,task.task_id).waiting_for, "delivery");
@@ -417,7 +427,7 @@ test("网络仅按本人批准的范围生效，一次授权不跨任务，收�
   });
   assert.equal(store.get(cid,id).waiting_for,"permission");
   store.command("alice","始终 "+id);
-  assert.equal(store.capabilities(cid).network.internet,true);
+  assert.equal(store.capabilities(cid).granted.includes("network:internet"),true);
   let signal: AbortSignal | undefined;
   await store.runNext(async (key,_p,_i,_t,_a,bind) => {
     bind("ctx2");
@@ -432,18 +442,188 @@ test("网络仅按本人批准的范围生效，一次授权不跨任务，收�
   assert.deepEqual(store.capabilities(cid).granted,[]);
 });
 
-test("猜错个人技能只在本人同意后返回明确错误，不启动容器或触发三次执行失败暂停", async t => {
+test("猜测隐藏或不存在的资源统一拒绝，不发申请，不创建任务", t => {
   const {store,connect,notes} = fixture(t);
   const {cid} = connect();
-  let called = false;
-  for (let i=0; i<3; i++) {
-    const task = store.submit(cid,{...input,idempotency_key:"missing"+i,requires:["skill:tts"]});
-    assert.equal(task.waiting_for,"permission");
-    store.command("alice","单次 "+task.task_id);
-    await store.runNext(async () => { called = true; return "unreachable"; });
-    assert.equal(store.get(cid,task.task_id).error,"skill_unavailable");
-    assert.match(notes.at(-1)!, /list_capabilities/);
+  const n = notes.length;
+  for (const id of ["skill:tts","service:mediacenter","vault:mail"]) {
+    assert.throws(() => store.submit(cid,{...input,requires:[id]}), /能力不可用/);
   }
-  assert.equal(called, false);
+  assert.equal(notes.length,n);
+  assert.equal(store.command("alice","任务 "+cid),"没有任务。");
+});
+
+function manifest(name: string, block: string) {
+  return skillEntry(name, "---\nname: " + name + "\ndescription: sample\n" + block + "\n---\nbody")!;
+}
+
+test("技能依赖递归解析并去重，批准入口不批准底层资源，空任务不继承", async t => {
+  const {store,connect,options,notes} = fixture(t);
+  options.publicSkills = () => [
+    manifest("music","catman:\n  requires:\n    - public:audio\n    - service:player"),
+    manifest("audio","catman:\n  requires: [service:player]"),
+  ];
+  options.binding = (_,g) => g === "service:player" ? "v1" : undefined;
+  const {cid} = connect();
+  const select = { ...input, uses:["music"] };
+  assert.match(store.command("alice","预览 "+cid+" public:music"),/public:audio.*→.*service:player/);
+  const first = store.submit(cid,select);
+  assert.equal(first.waiting_for,"permission");
+  assert.match(store.command("alice","查看 "+first.task_id), /public:music public:audio service:player/);
+  assert.match(store.command("alice","始终 "+first.task_id),/queued/);
+  assert.deepEqual(store.capabilities(cid).granted,["public:music"]);
+  assert.doesNotMatch(JSON.stringify(store.capabilities(cid)),/service:player/);
+  let actual: string[][] = [];
+  const run = () => store.runNext(async (_key,_parent,_prompt,task) => {actual.push(task.grants); return "ok";});
+  await run();
+  store.command("alice","交付 "+first.task_id);
+  const before = notes.length;
+  assert.throws(()=>store.submit(cid,{...input,idempotency_key:"direct",requires:["service:player"]}),/不可用/);
+  assert.equal(notes.length,before);
+  assert.throws(()=>store.submit(cid,{...input,uses:["audio"]}),/幂等/);
+  assert.equal(store.submit(cid,{...select,idempotency_key:"again"}).status,"queued");
+  await run();
+  const fresh = new Delegates(options);
+  assert.deepEqual(fresh.capabilities(cid).granted,["public:music"]);
+  const noSkills = fresh.submit(cid,{...input,idempotency_key:"plain"});
+  await fresh.runNext(async (_k,_p,_i,t) => {actual.push(t.grants);return "ok";});
+  assert.equal(fresh.get(cid,noSkills.task_id).waiting_for,"delivery");
+  const grants = ["public:music","public:audio","service:player"];
+  assert.deepEqual(actual,[grants,grants,[]]);
+  fresh.command("alice","隐藏 "+cid+" service:player");
+  assert.equal(fresh.capabilities(cid).skills.length,0);
+  assert.throws(()=>fresh.submit(cid,{...select,idempotency_key:"hidden"}),/不可用/);
+  fresh.command("alice","默认 "+cid+" service:player");
+  assert.deepEqual(fresh.capabilities(cid).granted,["public:music"]);
+  assert.ok(!fresh.capabilities(cid).requestable.includes("service:player"));
+});
+
+test("审批快照覆盖依赖和服务目标，排队时变更不会静默扩权", async t => {
+  const {store,connect,options} = fixture(t);
+  let version = "v1", extra = "";
+  options.publicSkills = () => [manifest("audio","catman:\n  requires: [service:player"+extra+"]")];
+  options.binding = () => version;
+  const {cid} = connect();
+  const args = {...input,uses:["public:audio"]};
+  const task = store.submit(cid,args);
+  extra = ", network:internet";
+  assert.match(store.command("alice","单次 "+task.task_id),/变化/);
+  assert.equal(store.queued,false);
+  store.command("alice","拒绝 "+task.task_id);
+  const task2 = store.submit(cid,{...args,idempotency_key:"again"});
+  store.command("alice","始终 "+task2.task_id);
+  assert.deepEqual(store.capabilities(cid).granted,["public:audio"]);
+  version = "v2";
+  let started = false;
+  await store.runNext(async () => {started=true; return "bad";});
+  assert.equal(started,false);
+  assert.equal(store.get(cid,task2.task_id).error,"capabilities_changed");
+  assert.deepEqual(store.capabilities(cid).granted,[]);
+  assert.equal(store.submit(cid,{...args,idempotency_key:"updated"}).waiting_for,"permission");
+});
+
+test("管理员白名单只给显式空依赖免审，旧技能、缺失、禁用、循环和错误声明不能自动获得权限", t => {
+  const {store,connect,options} = fixture(t);
+  options.publicSkills = () => [
+    manifest("safe","catman:\n  requires: []"), manifest("legacy",""),
+    manifest("web","catman:\n  requires: [network:internet]"),
+    manifest("missing","catman:\n  requires: [service:none]"),
+    manifest("broken","catman:\n  requires: true"), manifest("no","catman:\n  requires: []"),
+    manifest("cycle","catman:\n  requires: [public:cycle]"),
+    manifest("bad","catman:\n  requires: [network:mynet]"),
+  ];
+  options.deny = ["public:no"];
+  options.defaults = options.publicSkills().map(s=>"public:"+s.dirName);
+  const {cid}=connect();
+  assert.deepEqual(store.capabilities(cid).granted,["public:safe"]);
+  assert.deepEqual(store.capabilities(cid).skills.map(s=>s.id),["public:legacy","public:safe","public:web"]);
+  store.command("alice","需审批 "+cid+" public:safe");
+  assert.deepEqual(store.capabilities(cid).granted,[]);
+  store.command("alice","隐藏 "+cid+" public:safe");
+  assert.throws(()=>store.submit(cid,{...input,uses:["safe"]}),/不可用/);
+  assert.match(store.command("alice","授权 "+cid+" public:no"),/不可用/);
+});
+
+test("旧版未完成任务不能复用整包权限，保留配对并重新审批旧授权", t => {
+  const {store,connect,options} = fixture(t);
+  const {cid,urlId} = connect();
+  const task = store.submit(cid,input);
+  const file = join(options.root,"execution","delegates","state.json");
+  const state = JSON.parse(readFileSync(file,"utf8"));
+  delete state.tasks[0].plan;
+  state.tasks[0].grants = state.connections[0].grants = ["network:mynet"];
+  writeFileSync(file,JSON.stringify(state));
+  const fresh = new Delegates(options);
+  assert.equal(fresh.authenticate(urlId,who),cid);
+  assert.equal(fresh.get(cid,task.task_id).status,"interrupted");
+  assert.deepEqual(fresh.capabilities(cid).granted,[]);
+  assert.ok(fresh.capabilities(cid).requestable.includes("network:internal"));
+});
+
+test("物理投影只挂载本次选中的公共技能，既不挂整组，也不挂同组隐藏目录", async t => {
+  const f = executionFixture();
+  t.after(()=>f.cleanup());
+  const shared = join(f.config.dataDir,"shared/skills/user");
+  for (const name of ["audio","private"]) {
+    mkdirSync(join(shared,name), {recursive:true});
+    writeFileSync(join(shared,name,"SKILL.md"),"---\nname: "+name+"\n---\nbody");
+  }
+  const mgr = new RuntimeManager(f.config,f.contexts,{...f.options,
+    docker:async (args,env)=>args[0] === "network" ? "true" : f.options.docker(args,env),
+    delegation:()=>({parent:"a",grants:["public:audio"],skills:{"public:audio":"audio"}})});
+  t.after(()=>mgr.close());
+  const child = f.contexts.chat("delegate:123:worker");
+  await mgr.ensure(child);
+  const mounts=f.calls.find(c=>c.args[0]==="run")!.args.filter(a=>a.includes("dst=/runtime/skills/"));
+  assert.equal(mounts.length,1);
+  assert.match(mounts[0]!,/\/audio,dst=\/runtime\/skills\/shared-user\/audio,readonly/);
+  await mgr.stop(child.id,"done",true);
+});
+
+test("旧共享音箱只补充命名服务，直接申请和运行中补权都不能绕开独立入口策略", async t => {
+  const {store,connect,options,notes} = fixture(t);
+  options.publicSkills = () => [manifest("catman-mediacenter","")];
+  options.binding = (_,g) => g === "service:mediacenter" ? "fixed" : undefined;
+  const {cid} = connect("audio","public:catman-mediacenter");
+  const first = store.submit(cid, {...input,uses:["catman-mediacenter"]});
+  assert.equal(first.status,"queued");
+  let actual: string[] = [];
+  await store.runNext(async (key,_p,_i,_t,_a,bind) => {
+    bind("audio");
+    actual = store.scope(key,"audio")!.grants;
+    return "done";
+  });
+  assert.deepEqual(actual,["public:catman-mediacenter","service:mediacenter"]);
+  const n = notes.length;
+  assert.throws(()=>store.submit(cid,{...input,idempotency_key:"direct",uses:["catman-mediacenter"],
+    requires:["service:mediacenter"]}),/不可用/);
+  assert.equal(notes.length,n);
+  const plain = store.submit(cid,{...input,idempotency_key:"plain"});
+  await store.runNext(async (_k,_p,_i,_t,_a,bind) => { bind("plain"); return "CATMAN_REQUEST service:mediacenter"; });
+  assert.equal(store.get(cid,plain.task_id).error,"capability_unavailable");
+  assert.doesNotMatch(notes.at(-1)!,/委派 查看/);
+});
+
+test("个人技能公开摘要由本人控制，配置缺失时拒绝，新增依赖后重新审批", async t => {
+  const {store,connect,options} = fixture(t);
+  const {cid} = connect();
+  const dir = join(parentHome(options.root,{parent:"alice",grants:[]}),"skills","writer");
+  mkdirSync(dir,{recursive:true});
+  const set = (resource:string) => writeFileSync(join(dir,"SKILL.md"),
+    "---\nname: writer-alias\ndescription: 写稿\ncatman:\n  requires:\n    - "+resource+"\n---\n正文不可公开");
+  set("oauth:work");
+  assert.match(store.command("alice","需审批 "+cid+" skill:writer"),/不可用/);
+  options.binding = (_,g) => g === "oauth:work" ? "ok" : undefined;
+  assert.equal(store.capabilities(cid).skills.length,0);
+  store.command("alice","授权 "+cid+" skill:writer");
+  assert.deepEqual(store.capabilities(cid).skills,[{id:"skill:writer",name:"writer-alias",description:"写稿",status:"approved"}]);
+  assert.doesNotMatch(JSON.stringify(store.capabilities(cid)), /oauth:work|正文/);
+  set("network:internet");
+  assert.equal(store.capabilities(cid).skills[0]?.status,"approval_required");
+  const task = store.submit(cid,{...input,uses:["skill:writer"]});
+  assert.equal(task.waiting_for,"permission");
+  store.command("alice","单次 "+task.task_id);
+  await store.runNext(async (_key,_p,_i,t) => t.grants.join(","));
+  assert.match(store.command("alice","查看 "+task.task_id),/skill:writer,network:internet/);
   assert.deepEqual(store.capabilities(cid).granted,[]);
 });

@@ -1,8 +1,8 @@
-import { delegated } from "./core/mcp/delegation.js";
+import { delegated, validGrant } from "./core/mcp/delegation.js";
 import type { Delegates } from "./core/mcp/tasks.js";
 import { scheduleStorageHealth } from "./core/storage-health.js";
 import { controlPath, readablePath, initStorage, initClaude } from "./core/storage.js";
-import { ContextStore, requireExecutionLayout } from "./core/execution/contexts.js";
+import { ContextStore, requireExecutionLayout, readExecutionState } from "./core/execution/contexts.js";
 import { RuntimeManager } from "./core/execution/runtime.js";
 import { VaultService } from "./core/execution/vault.js";
 import { parseVaultReleaseBinding, VaultReleasePush, type VaultReleaseBinding } from "./core/execution/vault-release-push.js";
@@ -132,6 +132,7 @@ async function main(): Promise<void> {
   let delegates: Delegates | undefined;
   const runtimes = new RuntimeManager(config, contexts, {
     delegation: (key, id) => delegates?.scope(key, id),
+    media: (r, req, res, path) => broker.proxy(req,res,r,path),
     isAdmin: userKey => settings.isAdmin(userKey),
     harnessFor: userKey => prefs.effective(userKey).harness,
     disabledSkills: () => settings.effective().disabledSkills,
@@ -140,7 +141,11 @@ async function main(): Promise<void> {
       await gatewayRef.push(userKey, text, "announce");
     },
   });
-  const broker = new CapabilityBroker(`${config.dataDir}/execution/shared-tools.json`, runtimes, userKey => settings.isAdmin(userKey));
+  const broker: CapabilityBroker = new CapabilityBroker(config.dataDir + "/execution/shared-tools.json", runtimes,
+    userKey => settings.isAdmin(userKey), {
+      // 沿用本部署共享 mc 客户端的默认服务地址。管理员的同名配置可覆盖或禁用此映射。
+      delegateServices: { mediacenter: {url:"http://mediacenter:8080"} },
+    });
   const ops = new OpsManager(config, contexts, runtimes, {
     isAdmin: userKey => settings.isAdmin(userKey),
     notify: (userKey, contextId, text) => runtimes.notifyUser(userKey, contextId, text),
@@ -500,7 +505,7 @@ async function main(): Promise<void> {
       const { accessConfig, mcpServer } = await import("./core/mcp/server.js");
       const { Delegates } = await import("./core/mcp/tasks.js");
       const { startRunner } = await import("./core/mcp/runner.js");
-      const { discoverAvailableSkills, skillsFor, publicDelegateSkills } = await import("./core/skills.js");
+      const { publicDelegateSkills } = await import("./core/skills.js");
       const cfg = accessConfig(process.env)!;
       const accounts = bridgeClient && new IpcAccountsProxy(bridgeClient);
       let bound = new Set<string>(), validUntil = 0;
@@ -511,11 +516,21 @@ async function main(): Promise<void> {
         validUntil = Date.now() + 60_000;
       }
       await refresh();
+      const policy = readExecutionState<{defaults?: string[]; deny?: string[]}>(
+        config.dataDir + "/execution/delegates/policy.json", {});
+      if (!policy || Array.isArray(policy) || typeof policy !== "object" || Object.keys(policy).some(k => !["defaults", "deny"].includes(k)) ||
+          ![policy.defaults,policy.deny].every(a => a === undefined || (Array.isArray(a) && a.every(validGrant))) ||
+          policy.defaults?.some(id => !id.startsWith("public:"))) throw Error("委派策略格式无效");
       const store = new Delegates({
+        defaults: policy.defaults, deny: policy.deny,
         root: config.dataDir, origin: cfg.origin,
         publicSkills: () => publicDelegateSkills(skillSources, settings.effective().disabledSkills ?? []),
         disabledSkills: () => settings.effective().disabledSkills ?? [],
-        sharedGrants: () => broker.delegatableGrants(cfg.origin),
+        binding: (owner,id) => {
+          const [kind,name] = id.split(":");
+          if (kind === "vault" || kind === "oauth") return vaultStore?.metadata(owner,name!,kind === "vault" ? "http" : "oauth")?.revision;
+          return broker.delegatedVersion(owner,id);
+        },
         allowed: owner => admission(owner).ok && (!owner.startsWith("wechat:") || (Date.now() < validUntil && bound.has(owner))),
         notify: async (owner, text) => { await gateway.push(owner, text, "announce"); },
         transcript: (key, id) => {
@@ -542,10 +557,7 @@ async function main(): Promise<void> {
       http.on("error", () => console.error("[mcp] 监听异常"));
       delegates = store;
       const poll = setInterval(() => { void refresh().catch(() => console.warn("[mcp] 账号绑定刷新失败")); }, 20_000);
-      const stop = startRunner(store, { gateway, contexts, runtimes, agent, turns, prefs,
-        skills: () => skillsFor("primary", false, { onDisk: discoverAvailableSkills({ ...skillSources, isAdmin: false }),
-          disabled: settings.effective().disabledSkills }),
-      });
+      const stop = startRunner(store, { gateway, contexts, runtimes, agent, turns, prefs });
       stopDelegates = async () => { clearInterval(poll); http.close(); http.closeAllConnections(); await stop(); };
       console.info("[mcp] 委派入口已启用", cfg.port);
     } catch (error) {

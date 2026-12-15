@@ -1,3 +1,4 @@
+import { dependencies } from "./mcp/manifest.js";
 import { randomUUID } from "node:crypto";
 import { privateDir } from "./storage.js";
 import { PROJECT_POLICY } from "./storage-policy.js";
@@ -121,7 +122,7 @@ function userSkillBody(ctx: SettingContext): string {
 
 ## 外部 Agent 交接
 
-用户要创建 MCP 连接时，按他说的名称和授权范围生成一条由本人发送的硬指令，单独放在代码围栏里。格式为 /委派 创建 名称 [权限 ...] ，名称不含空格。没有明确要求继承时省略权限。示例为 /委派 创建 ClaudeCode project:daily skill:notes 。权限包括 memory、preferences、skill:目录、project:只读项目、write:可写项目、personal:个人MCP、mcp:公共MCP、services:公共服务、vault:HTTP凭据、oauth:登录名。子用户默认无通用网络。network:internet 允许代理访问公网网站，network:mynet 允许代理访问 mynet 容器服务。优先单次批准。外部 Agent 先用 list_capabilities 查询，公共技能无需申请 skill: 权限。本人可用 /委派 展示技能 连接ID 目录名 让特定连接看到可申请的个人技能名，展示不会授权。授权的是整个资源，写入和对外调用可能立即生效。管理用法见 /委派 帮助。配对、授权和结果交付都必须由本人操作，不得通过会话令牌代办。
+用户要创建 MCP 连接时，按他说的名称和授权范围生成由本人发送的硬指令，单独放在代码围栏里。/委派 创建 名称 默认不授予任务权限。/委派 能力 连接ID 看生效策略；/委派 需审批|授权|隐藏 连接ID 能力名 ... 设置可申请、按次选择免审、不可申请。public:目录 为公共技能，skill:目录 为个人技能。service:名称 只访问指定服务，优先于 network:internal 或 network:internet。外部 Agent 用 list_capabilities 查询，把本次技能 id 放进 uses，直接申请的资源放进 requires。依赖由 Catman 解析。长期授权包含该技能当时的依赖，仅当选用该技能时生效。网络请求、写入等可能立即生效。配对、授权和交付都必须由本人操作。详见 /委派 帮助。
 
 ## 凭据
 
@@ -453,6 +454,7 @@ export function writeSkills(
 export interface SkillDirEntry {
   readonly dirName: string;
   readonly canonicalName: string;
+  readonly requires?: string[] | null;
   readonly description?: string;
 }
 
@@ -461,7 +463,7 @@ export function skillEntry(dirName: string, text: string): SkillDirEntry | undef
   const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
   const canonicalName = /^name:[ \t]*(\S+)/m.exec(fm)?.[1] ?? dirName;
   const description = /^description:[ \t]*([^\r\n]+)/m.exec(fm)?.[1]?.trim().slice(0, 160);
-  return { dirName, canonicalName, ...(description && { description }) };
+  return { dirName, canonicalName, requires: dependencies(fm), ...(description && { description }) };
 }
 
 /**
@@ -593,17 +595,18 @@ export function discoverAvailableSkills(input: {
 
 /** 仅列普通用户可见的公共技能。子用户没有设置、定时任务等管理接口。 */
 export function publicDelegateSkills(input: { dataDir: string; releaseDir?: string }, disabled: readonly string[]) {
-  const skills = new Map<string, { name: string; description?: string }>();
+  const skills = new Map<string, SkillDirEntry>();
   const dirs = new Set<string>();
   for (const group of resolveSkillGroups({ ...input, isAdmin: false, persona: "primary" })) {
-    for (const { dirName, canonicalName: name, description } of group.entries) {
+    for (const entry of group.entries) {
+      const { dirName, canonicalName: name } = entry;
       if (disabled.includes(name) || !SAFE_SKILL_DIR.test(name) || dirs.has(dirName) || skills.has(name)) continue;
       dirs.add(dirName);
       if (name === USER_SKILL || name === CRON_SKILL) continue;
-      skills.set(name, { name, description });
+      skills.set(name, entry);
     }
   }
-  return [...skills.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return [...skills.values()].sort((a, b) => a.dirName.localeCompare(b.dirName));
 }
 
 function moveDirSync(source: string, target: string): void {

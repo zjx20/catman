@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { once } from "node:events";
 import { closeSync, constants, openSync } from "node:fs";
-import { createServer, request, type IncomingHttpHeaders } from "node:http";
+import { createServer, request, type IncomingMessage, type ServerResponse, type IncomingHttpHeaders } from "node:http";
 import { connect, isIPv4, isIP, type Socket } from "node:net";
 import { proxyPort } from "../execution/worker-network.js";
 import { requirePublicAddress } from "../execution/vault-http.js";
@@ -31,7 +31,7 @@ export async function networkTarget(url: URL, grants: readonly string[], peers: 
   const peer = peers.get(host);
   if (peer) {
     // 再核对名称解析，避免容器重建后继续访问已被复用的 IP。
-    if (!grants.includes("network:mynet") || !(await dns(host)).includes(peer)) throw Error();
+    if (!grants.includes("network:internal") || !(await dns(host)).includes(peer)) throw Error();
     return { address: peer, port };
   }
   if (!grants.includes("network:internet") || url.port || (!isIP(host) && !host.includes("."))) throw Error();
@@ -52,8 +52,9 @@ function headers(input: IncomingHttpHeaders) {
 
 // 每个任务单独的 Unix socket，仅挂入该 Worker 的只读投影。没有宿主监听端口或可转交的代理口令。
 export async function openNetwork(projection: string, scope: Delegation, peers: ReadonlyMap<string, string>,
-  current: () => Delegation | undefined, selectTarget = networkTarget) {
-  const grants = networkGrants.filter(g => scope.grants.includes(g));
+  current: () => Delegation | undefined,
+  media?: (req: IncomingMessage, res: ServerResponse, path: string) => Promise<void>) {
+  const grants = [...networkGrants,"service:mediacenter"].filter(g => scope.grants.includes(g));
   if (!grants.length || scope.signal?.aborted) throw Error("网络未授权");
   const sockets = new Set<Socket>();
   let closed = false, start = Date.now(), hits = 0;
@@ -62,10 +63,13 @@ export async function openNetwork(projection: string, scope: Delegation, peers: 
     const live = current();
     return !!live && grants.every(g => live.grants.includes(g));
   }
-  async function target(url: URL) {
+  function check() {
     if (Date.now() - start >= 60_000) { start = Date.now(); hits = 0; }
     if (++hits > 120 || !allowed()) throw Error();
-    const result = await selectTarget(url, grants, peers);
+  }
+  async function target(url: URL) {
+    check();
+    const result = await networkTarget(url, grants, peers);
     if (!allowed()) throw Error();
     return result;
   }
@@ -77,9 +81,15 @@ export async function openNetwork(projection: string, scope: Delegation, peers: 
     try {
       const raw = req.url ?? "";
       // 公共 mc 客户端显式禁用了系统代理。用 MC_URL 走同一个受检入口。
-      const media = raw.startsWith("/") && req.headers.host === "127.0.0.1:" + proxyPort && grants.includes("network:mynet");
-      if (!media && !/^http:\/\//i.test(raw)) throw Error();
-      const url = new URL(media ? "http://mediacenter:8080" + raw : raw);
+      if (raw.startsWith("/")) {
+        check();
+        if (!media || !grants.includes("service:mediacenter") ||
+            req.headers.host !== "127.0.0.1:" + proxyPort || raw.startsWith("//")) throw Error();
+        await media(req,res,"/api/runtime/services/mediacenter" + raw.split("?")[0]!);
+        return;
+      }
+      if (!/^http:\/\//i.test(raw)) throw Error();
+      const url = new URL(raw);
       const { address, port } = await target(url);
       if (res.destroyed) return;
       const upstream = request({ host: address, port, agent: false, method: req.method, path: url.pathname + url.search,

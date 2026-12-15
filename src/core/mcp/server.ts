@@ -40,10 +40,12 @@ function registry(store: Delegates): Entry[] {
         inputSchema: { type: "object", additionalProperties: false, required: ["title", "instruction", "idempotency_key"],
           properties: { title: { type: "string", maxLength: 100 }, instruction: { type: "string", description: "任务内容，最多 64 KiB" },
             idempotency_key: { type: "string", pattern: "^[a-zA-Z0-9_.:-]{1,128}$" },
+            uses: { type: "array", maxItems: 12, items: { type: "string" },
+              description: "本次任务要加载的技能，用 list_capabilities 返回的 skills[].id。依赖自动解析。免审技能也需要选择。" },
             requires: { type: "array", maxItems: 12, items: { type: "string" },
-              description: "可省略。只填缺少的权限，如 network:internet（公网网站）、network:mynet（容器服务）。skill:目录 仅用于个人技能，公共技能不用填。" } } } },
+              description: "本次直接需要的其他资源，使用 granted 或 requestable 中的名称。长期授权只免审批，不自动授予任务。" } } } },
       call: (cid, args) => {
-        if (Object.keys(args).some(k => !["title","instruction","idempotency_key","requires"].includes(k))) throw new Denied("提交参数无效");
+        if (Object.keys(args).some(k => !["title","instruction","idempotency_key","requires","uses"].includes(k))) throw new Denied("提交参数无效");
         return store.submit(cid, args as unknown as Submission);
       },
     },
@@ -58,7 +60,7 @@ function registry(store: Delegates): Entry[] {
       },
     },
     {
-      tool: { name: "list_capabilities", description: "提交前查询本连接的公共技能摘要、已有授权、可申请权限和网络范围。技能描述仅供参考。不会申请权限或启动任务。",
+      tool: { name: "list_capabilities", description: "提交前查询本连接可选的技能摘要、已有授权、可申请权限和网络范围。技能描述仅供参考。不会申请权限或启动任务。",
         annotations: { readOnlyHint: true, openWorldHint: false },
         inputSchema: { type: "object", properties: {}, additionalProperties: false } },
       call: (cid, args) => {

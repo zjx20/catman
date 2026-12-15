@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Agent, EnvHttpProxyAgent, ProxyAgent, request, type Dispatcher } from "undici";
 import { VaultMcpSessions } from "./vault-mcp.js";
@@ -13,6 +14,8 @@ import { CodexBroker, type CodexBrokerOptions } from "./codex-broker.js";
 export interface SharedEndpoint { url: string; headers?: Record<string, string>; adminOnly?: boolean; methods?: string[] }
 export interface SharedTools { mcp: Record<string, SharedEndpoint>; services: Record<string, SharedEndpoint> }
 export interface CapabilityBrokerOptions {
+  // 仅委派使用。已有具名配置（包括 adminOnly）优先。
+  delegateServices?: Record<string,SharedEndpoint>;
   headersTimeoutMs?: number;
   bodyTimeoutMs?: number;
   codexUpstream?: CodexBrokerOptions["upstream"];
@@ -47,6 +50,7 @@ function classifyUpstreamError(error: unknown): BrokerUpstreamError {
 }
 
 interface VaultForward {
+  signal?: AbortSignal;
   validate: () => void;
   jsonSecret?: { field: string; value: string };
   mcp?: ReturnType<VaultMcpSessions["begin"]>;
@@ -89,10 +93,11 @@ export class CapabilityBroker {
     private readonly path: string,
     private readonly runtimes: RuntimeManager,
     private readonly isAdmin: (userKey: string) => boolean,
-    opts?: CapabilityBrokerOptions,
+    private readonly opts?: CapabilityBrokerOptions,
   ) {
     this.tools = readExecutionState<SharedTools>(path, { mcp: {}, services: {} });
     this.validate(this.tools);
+    if (opts?.delegateServices) this.validate({mcp:{}, services:opts.delegateServices});
     this.headersTimeoutMs = opts?.headersTimeoutMs ?? DEFAULT_BROKER_HEADERS_TIMEOUT_MS;
     this.bodyTimeoutMs = opts?.bodyTimeoutMs ?? DEFAULT_BROKER_BODY_TIMEOUT_MS;
     this.codex = new CodexBroker({
@@ -110,12 +115,20 @@ export class CapabilityBroker {
     }]));
     return { mcp: redact(this.tools.mcp), services: redact(this.tools.services) };
   }
-  /** 供外部连接申请，切勿把上游地址、请求头或管理员专用配置带出控制面。 */
-  delegatableGrants(origin: string): string[] {
-    return (["mcp", "services"] as const).flatMap(kind =>
-      Object.entries(this.tools[kind])
-        .filter(([, e]) => !e.adminOnly && new URL(e.url).origin !== origin)
-        .map(([name]) => kind + ":" + name));
+  private service(name: string, delegate: boolean) {
+    if (Object.hasOwn(this.tools.services,name)) return this.tools.services[name];
+    if (delegate && this.opts?.delegateServices && Object.hasOwn(this.opts.delegateServices,name)) return this.opts.delegateServices[name];
+  }
+
+  // 对外只给逻辑名称。端点或方法改变后，旧的授权摘要无法再匹配。
+  delegatedVersion(parent: string, id: string): string | undefined {
+    const [kind,name] = id.split(":");
+    if (!name || !NAME.test(name)) return;
+    const e = kind === "service" ? this.service(name,true) :
+      kind === "mcp" && Object.hasOwn(this.tools.mcp,name) ? this.tools.mcp[name] :
+      kind === "personal" ? this.personal({parent,grants:[id]},name) : undefined;
+    if (!e || e.adminOnly || new URL(e.url).origin === process.env.CATMAN_MCP_ORIGIN) return;
+    return createHash("sha256").update(JSON.stringify([e.url,e.methods,Object.keys(e.headers ?? {}).sort()])).digest("hex");
   }
   mcpServers(r: RuntimeRecord, apiBase: string) {
     const d = delegated(r.userKey) ? this.runtimes.delegation(r) : undefined;
@@ -161,6 +174,7 @@ export class CapabilityBroker {
     const rest = path.slice("/api/runtime/".length).split("/");
     const kind = rest.shift();
     let target: URL; let credentialHeaders: Record<string, string> = {}; let sessionKey: string | undefined;
+    let binding: string | undefined;
     let modelProvider: "anthropic" | "gemini" | "openai" | undefined;
     if (kind === "model") {
       if (rest[0] === "anthropic" || rest[0] === "gemini" || rest[0] === "openai") {
@@ -202,9 +216,10 @@ export class CapabilityBroker {
       }
     } else {
       const name = rest.shift() ?? "";
-      if (d && (!d.grants.includes(kind + ":" + name) || !NAME.test(name))) throw new Error("未委派该服务");
+      binding = (kind === "services" ? "service" : kind) + ":" + name;
+      if (d && (!d.grants.includes(binding) || !NAME.test(name))) throw new Error("未委派该服务");
       if (kind === "personal" && (!d || rest.length)) throw new Error("个人服务未授权");
-      const endpoint = kind === "personal" ? this.personal(d!, name) : kind === "mcp" ? this.tools.mcp[name] : kind === "services" ? this.tools.services[name] : undefined;
+      const endpoint = kind === "personal" ? this.personal(d!, name) : kind === "mcp" ? this.tools.mcp[name] : kind === "services" ? this.service(name,!!d) : undefined;
       if (!endpoint || (endpoint.adminOnly && (d || !this.isAdmin(r.userKey)))) throw new Error("公共能力未授权");
       if (endpoint.methods && !endpoint.methods.includes(req.method ?? "GET")) throw new Error("此方法未授权");
       // Paths cannot change the pinned upstream origin or escape its configured base path.
@@ -230,8 +245,15 @@ export class CapabilityBroker {
       headers["anthropic-beta"] = [headers["anthropic-beta"], "oauth-2025-04-20"].filter(Boolean).join(",");
     }
     if (sessionKey && this.sessions.has(sessionKey)) headers["mcp-session-id"] = this.sessions.get(sessionKey)!;
-    await this.forward(req, res, target, headers, kind === "personal" ? this.publicDispatcher : this.dispatcher, sessionKey,
-      d && kind !== "model" ? { validate: () => { this.runtimes.delegation(r); } } : undefined);
+    const dispatcher = kind === "personal" ? this.publicDispatcher :
+      kind === "services" && d && !target.hostname.includes(".") ? this.serviceDispatcher : this.dispatcher;
+    await this.forward(req, res, target, headers, dispatcher, sessionKey,
+      d && binding ? { validate: () => {
+        const current = this.runtimes.delegation(r);
+        if (!binding || !current?.grants.includes(binding)) throw Error("委派已失效");
+        const version = this.delegatedVersion(current.parent,binding);
+        if (!version || current.bindings?.[binding] !== version) throw Error("委派目标已变化");
+      }, signal: d.signal } : undefined);
   }
 
   async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void, personalTicket?: string): Promise<void> {
@@ -319,7 +341,7 @@ export class CapabilityBroker {
         method: req.method as "GET",
         headers,
         body: requestBody,
-        signal: abort.signal,
+        signal: vault?.signal ? AbortSignal.any([abort.signal,vault.signal]) : abort.signal,
         headersTimeout: vault?.timeoutMs ?? this.headersTimeoutMs,
         bodyTimeout: vault?.timeoutMs ?? this.bodyTimeoutMs,
       });

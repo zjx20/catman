@@ -3,19 +3,40 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tenantId } from "../execution/contexts.js";
 
-export interface Delegation { parent: string; grants: string[]; signal?: AbortSignal }
-export const networkGrants = ["network:internet", "network:mynet"];
-export const networkWarning = "网络授权允许任务立即发出请求和传出数据，交付审核无法撤回。外网可访问公网网站，mynet 可访问该网络的内部容器服务，可能包含免登录接口。";
+export interface Delegation {
+  parent: string; grants: string[]; signal?: AbortSignal;
+  bindings?: Record<string,string>;
+  skills?: Record<string,string>;
+}
+export const networkGrants = ["network:internet", "network:internal"];
+export const networkWarning = "网络授权允许任务立即发出请求和传出数据，交付审核无法撤回。外网可访问公网网站，广泛内网授权可访问多个内部容器服务，可能包含免登录接口。";
 export function delegated(key: string) { return key.startsWith("delegate:"); }
 export function validGrant(s: unknown): s is string {
-  return typeof s === "string" && (networkGrants.includes(s) || /^(?:memory|preferences|(?:skill|project|write|mcp|services|vault|oauth|personal):[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,63})$/u.test(s));
-}
-export function granted(d: Delegation, key: string) {
-  return d.grants.includes(key) || (key.startsWith("project:") && d.grants.includes("write:" + key.slice(8)));
+  return typeof s === "string" && (networkGrants.includes(s) || /^(?:memory|preferences|(?:public|skill|project|write|mcp|service|vault|oauth|personal):[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,63})$/u.test(s));
 }
 export function parentHome(root: string, d: Delegation) {
   if (!d.parent || delegated(d.parent) || !d.grants.every(validGrant)) throw new Error("委派授权无效");
   return join(root, "tenants", tenantId(d.parent), "home");
+}
+
+// 只在读取旧状态、处理旧管理指令时转换；新 Skill 和外部协议使用逻辑权限名。
+export function migrateGrant(g: string) {
+  return g === "network:mynet" ? "network:internal" : g.replace(/^services:/, "service:");
+}
+
+export function availablePath(root: string, d: Delegation, grant: string): boolean {
+  const [kind, name] = grant.split(":");
+  const home = parentHome(root, d);
+  try {
+    if (grant === "preferences") {
+      const fd = openSync(join(home, "AGENTS.md"), fs.O_RDONLY | fs.O_NOFOLLOW | fs.O_NONBLOCK);
+      try { const f = fstatSync(fd); return f.isFile() && f.nlink === 1; } finally { closeSync(fd); }
+    }
+    if (grant === "memory" || kind === "project" || kind === "write") {
+      return inside(home, grant === "memory" ? ["memory"] : ["projects",name!], () => true);
+    }
+  } catch { return false; }
+  return false;
 }
 
 // 不把可重命名的父用户路径交给 Docker 解析。逐级固定目录 fd，拒绝软链、特殊文件和硬链接。
@@ -27,7 +48,7 @@ function inside<T>(base: string, paths: string[], use: (dir: string) => T): T {
   try { return inside("/proc/self/fd/" + fd, rest, use); } finally { closeSync(fd); }
 }
 
-// 只检查本人点名展示的目录，不能从外部传入路径，也不扫描其他个人技能。
+// 只读策略选中或声明为依赖的目录，不扫描其他个人技能。
 export function personalSkillText(root: string, d: Delegation, dir: string): string | undefined {
   if (!validGrant("skill:" + dir)) return;
   try {
@@ -110,7 +131,8 @@ export const delegationRules = [
   "授权内容在只读快照 /parent 下，memory、skills、projects 分目录存放，偏好在 preferences.md。技能中指向父资源的路径要按上述映射替换。",
   "write:项目 允许通过 catman-parent 项目/相对路径 < 本地文件 写入父项目 UTF-8 文件，父目录必须存在。写入立即生效，快照不更新。",
   "vault:名称 通过 catman-vault proxy me/名称 使用，oauth:名称 通过现有 OAuth 代理使用。不能导出凭据。",
-  "默认无通用网络。访问公网网站需 network:internet，访问 mynet 容器服务（如音箱）需 network:mynet。授权后用 HTTP_PROXY / HTTPS_PROXY，勿绕过代理。音箱用公共 catman-mediacenter 的 mc，无需申请 skill:tts。公共技能无需申请 skill: 权限。",
+  "只加载本次任务获批的技能。不要猜测资源名。network:internet 用于公网，network:internal 用于广泛内网，需用系统代理。service:名称 只开放指定服务，优先使用对应客户端。音箱用 mc，服务地址由控制面提供。",
+  "获准的命名服务也可用 $CATMAN_API_BASE/api/runtime/services/名称/路径，带 X-Catman-Runtime 请求头，值取 CATMAN_RUNTIME_TOKEN。不要将令牌交给其他地址或输出。",
   "最终答复会交付给外部调用者。只返回任务所需内容。缺少权限时请说明所需授权。",
 ].join("\n");
 

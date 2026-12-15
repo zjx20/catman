@@ -10,7 +10,7 @@ import { RuntimeManager } from "../src/core/execution/runtime.js";
 import { networkPeers, networkTarget, openNetwork } from "../src/core/mcp/network.js";
 import { executionFixture } from "./helpers/execution.js";
 
-const internet = ["network:internet"], local = ["network:mynet"];
+const internet = ["network:internet"], local = ["network:internal"];
 test("公网和 mynet 分开授权，拒绝混合解析、私网地址、网关和非成员", async () => {
   const peers = networkPeers("audio 172.18.0.9/16\ncatman 172.18.0.2/16\ncatwalk 172.18.0.3/16\nctrl 172.18.0.4/16", "ctrl");
   assert.deepEqual([...peers], [["audio","172.18.0.9"]]);
@@ -74,16 +74,17 @@ test("批准联网依然只挂内部网络，按任务注入代理和音箱适�
     docker: async (args, env) => args[0] === "network" ?
       (args.at(-1) === "mynet" ? "mediacenter 172.18.0.9/16" : "true") : f.options.docker(args,env) });
   t.after(() => mgr.close());
-  for (grants of [internet,local,[...local,...internet]]) {
+  for (grants of [internet,local,[...local,...internet],["service:mediacenter"]]) {
     const child = f.contexts.chat("delegate:123:worker");
     const r = await mgr.ensure(child);
     const launch = f.calls.filter(c => c.args[0] === "run").at(-1)!;
     assert.ok(launch.args.includes("catman-delegates"));
     assert.ok(!launch.args.includes("mynet") && !launch.args.includes("--add-host"));
-    assert.equal(launch.env?.HTTP_PROXY,"http://127.0.0.1:18792");
+    const media = grants.includes("service:mediacenter");
+    assert.equal(launch.env?.HTTP_PROXY,media ? undefined : "http://127.0.0.1:18792");
     assert.equal(launch.env?.HTTPS_PROXY,launch.env?.HTTP_PROXY);
-    assert.equal(launch.env?.MC_URL,grants.includes("network:mynet") ? launch.env?.HTTP_PROXY : undefined);
-    assert.ok(launch.env?.NO_PROXY?.split(",").includes("catman"));
+    assert.equal(launch.env?.MC_URL,media ? "http://127.0.0.1:18792" : undefined);
+    if (!media) assert.ok(launch.env?.NO_PROXY?.split(",").includes("catman"));
     const socket = join(f.config.dataDir,"execution/projections",child.id,r.container.slice(-16),"network.sock");
     assert.ok(existsSync(socket));
     await mgr.stop(child.id,"done", true);
@@ -96,6 +97,7 @@ test("音箱客户端关闭系统代理时，MC_URL 仍通过 Worker 回环及�
   const dir = mkdtempSync(join(tmpdir(),"mc-proxy-"));
   t.after(() => rmSync(dir,{recursive:true,force:true}));
   const backend = createServer((req,res) => {
+    if (req.url === "/redirect") { res.writeHead(302,{location:otherUrl}); res.end(); return; }
     let body = "";
     req.on("data", b => body += b);
     req.on("end", () => res.end(JSON.stringify({host:req.headers.host,body,path:req.url,method:req.method})));
@@ -104,13 +106,21 @@ test("音箱客户端关闭系统代理时，MC_URL 仍通过 Worker 回环及�
   t.after(() => { backend.closeAllConnections(); backend.close(); });
   await once(backend,"listening");
   const addr = backend.address(); assert.ok(addr && typeof addr !== "string");
-  const scope = {parent:"a", grants:local};
-  const peers = new Map([["mediacenter","172.18.0.9"]]);
-  const close = await openNetwork(dir,scope,peers,() => scope,async (url,g,p) => {
-    const target = await networkTarget(url,g,p,async () => ["172.18.0.9"]);
-    if (target.address !== "172.18.0.9" || target.port !== 8080) throw Error();
-    return {address:"127.0.0.1",port:addr.port};
-  });
+  let otherHits = 0;
+  const other = createServer((_req,res) => { otherHits++; res.end(); });
+  other.listen(0,"127.0.0.1"); await once(other,"listening");
+  t.after(() => { other.closeAllConnections(); other.close(); });
+  const oa = other.address(); assert.ok(oa && typeof oa !== "string");
+  const otherUrl = "http://127.0.0.1:" + oa.port;
+  const {CapabilityBroker} = await import("../src/core/execution/broker.js");
+  const scope = {parent:"a", grants:["service:mediacenter"], bindings:{} as Record<string,string>};
+  const broker = new CapabilityBroker(join(dir,"tools.json"),
+    {delegation:()=>scope} as unknown as RuntimeManager,()=>false);
+  t.after(async () => {await broker.close();});
+  broker.configure({mcp:{}, services:{mediacenter:{url:"http://127.0.0.1:"+addr.port}, other:{url:otherUrl}}});
+  scope.bindings["service:mediacenter"] = broker.delegatedVersion("a","service:mediacenter")!;
+  const runtime = {userKey:"delegate:a:worker"} as import("../src/core/execution/runtime.js").RuntimeRecord;
+  const close = await openNetwork(dir,scope,new Map(),() => scope,(req,res,path) => broker.proxy(req,res,runtime,path));
   t.after(close);
   const worker = await startDelegateProxy(join(dir,"network.sock"),0);
   t.after(() => { worker.close(); });
@@ -123,5 +133,15 @@ test("音箱客户端关闭系统代理时，MC_URL 仍通过 Worker 回环及�
       res.on("data", b => content += b).on("end", () => resolve(content));
     }).on("error",reject).end(body);
   });
-  assert.deepEqual(JSON.parse(reply),{host:"mediacenter:8080",body,path:"/api/tts/speak",method:"POST"});
+  assert.deepEqual(JSON.parse(reply),{host:"127.0.0.1:"+addr.port,body,path:"/api/tts/speak",method:"POST"});
+  const blocked = (path:string) => new Promise<number|undefined>((resolve,reject) => {
+    request({host:"127.0.0.1",port:at.port,path,agent:false,headers:{host:"127.0.0.1:"+proxyPort}},res=>{
+      res.resume(); resolve(res.statusCode);
+    }).on("error",reject).end();
+  });
+  assert.equal(await blocked(otherUrl+"/status"),403);
+  assert.equal(await blocked("/redirect"),403);
+  broker.configure({mcp:{},services:{mediacenter:{url:otherUrl}}});
+  assert.equal(await blocked("/changed"),403);
+  assert.equal(otherHits,0);
 });
