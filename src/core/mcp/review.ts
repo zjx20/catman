@@ -42,6 +42,14 @@ export function viewCommand(id: string, page = 1) {
   return codeBlock("/委派 查看 " + id + (page === 1 ? "" : " " + page));
 }
 
+// 直接交付模式不拦截外部结果，但不能把疑似凭据再推送到聊天。
+export function completionNotice(t: Task, text: string) {
+  if (credential.test(text) || credential.test(t.title)) {
+    return "**任务已完成，答复已交付**\n\n内容疑似含凭据，未在通知中展示。请在私密环境中查看。\n\n" + viewCommand(t.id);
+  }
+  return taskPages(t, undefined, text, "")[0]!;
+}
+
 function actions(t: Task) {
   const cmd = (verb: string) => codeBlock("/委派 " + verb + " " + t.id);
   if (!t.waiting) return "";
@@ -53,9 +61,9 @@ function actions(t: Task) {
 
 // 通知与「查看」共用相同分页。将外部输入单独围起来，每条消息保留连接名和操作区的空间。
 // 只在完整内容的末页提供同意指令。长反引号串也会增加围栏长度，按渲染后的大小切分。
-export function taskPages(t: Task, input: string, output: string | undefined, permissions: string) {
+export function taskPages(t: Task, input: string | undefined, output: string | undefined, permissions: string) {
   const stage = t.waiting === "permission" ? (t.resumed ? "执行中申请补权" : "申请执行") :
-    t.waiting === "delivery" ? reasons[t.holdReason ?? "manual"] : t.status === "completed" ? "已交付" : t.status;
+    t.waiting === "delivery" ? reasons[t.holdReason ?? "manual"] : t.status === "completed" ? "任务已完成，答复已交付" : t.status;
   const heading = "**" + stage + "** · " + inlineCode(t.title);
   const controls = actions(t);
   const budget = 1800 - heading.length - Math.max(controls.length, 110);
@@ -82,9 +90,10 @@ export function taskPages(t: Task, input: string, output: string | undefined, pe
     } while (offset < raw.length);
   }
   if (output !== undefined) literal("任务结果", output);
-  if (t.waiting !== "delivery") literal("外部请求", input);
+  if (input !== undefined && t.waiting !== "delivery") literal("外部请求", input);
   if (permissions) for (const part of splitMarkdown(permissions, budget)) add(part);
   pages.push(current);
-  return pages.map((body, i) => heading + (pages.length > 1 ? " · " + (i+1) + "/" + pages.length : "") +
+  // 完成通知只推送答复首页。「查看」还包含请求及权限，总页数以查看时为准。
+  return pages.map((body, i) => heading + (input !== undefined && pages.length > 1 ? " · " + (i+1) + "/" + pages.length : "") +
     "\n\n" + body + (i + 1 === pages.length ? controls : "\n\n内容未完，继续阅读\n\n" + viewCommand(t.id, i+2)));
 }

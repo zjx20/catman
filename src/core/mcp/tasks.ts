@@ -5,7 +5,7 @@ import { readExecutionState } from "../execution/contexts.js";
 import { writeJsonFileAtomic } from "../file-store.js";
 import { codeBlock, inlineCode } from "../markdown.js";
 import { delegated, migrateGrant, validGrant, networkGrants, networkWarning, type Delegation } from "./delegation.js";
-import { modeLabel, reviewResult, taskPages, viewCommand, type DeliveryMode, type HoldReason } from "./review.js";
+import { completionNotice, modeLabel, reviewResult, taskPages, viewCommand, type DeliveryMode, type HoldReason } from "./review.js";
 import { Catalog, approve, isSkill, samePlan, unavailable, useId, type PolicyOptions, type ConnectionPolicy, type Plan } from "./policy.js";
 
 export interface Identity { iss: string; sub: string; email: string }
@@ -289,6 +289,7 @@ export class Delegates {
     this.live = { task: t, abort };
     t.started = this.now(); t.status = "running"; this.save();
     const timer = setTimeout(() => abort.abort(), Math.max(1, timeoutMs - (t.spent ?? 0)));
+    let delivered: string | undefined;
     try {
       const mode = c.review;
       const result = await run(c.key, c.parent, this.body(t, "input"), t, abort, context => { t.context = context; this.save(); }, mode);
@@ -318,7 +319,10 @@ export class Delegates {
         this.note(c, reason === "credential" ?
           "任务 " + inlineCode(t.title) + " 的结果疑似含凭据，未自动交付。请私下核对后处理。\n\n" +
             viewCommand(t.id) + "\n\n" + codeBlock("/委派 拒绝 " + t.id) : this.taskPage(t));
-      } else this.finish(t, "completed");
+      } else {
+        this.finish(t, "completed");
+        delivered = text;
+      }
     } catch (error) {
       if (t.status === "running" && error instanceof Denied) {
         this.finish(t,"failed"); t.error = "capability_unavailable";
@@ -329,6 +333,8 @@ export class Delegates {
         this.note(c, "任务失败 " + inlineCode(t.id) + (c.paused ? "，连续失败三次，连接已暂停。" : "。"));
       }
     } finally { clearTimeout(timer); this.live = undefined; this.save(); }
+    // 结果和终态都落盘后只通知本人一次。查询、幂等重提和人工交付不走此处。
+    if (delivered !== undefined) this.note(c, completionNotice(t, delivered));
   }
   private stopAll(c: Connection) {
     for (const t of this.state.tasks) if (t.connection === c.id && active(t)) this.cancel(t);

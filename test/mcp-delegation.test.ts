@@ -318,7 +318,8 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   await store.runNext(async (_key,_parent,_text,task) => task.grants.join() === "public:format" ? "CATMAN_SAFE\ndone" : "unexpected");
   const answer = (await client.callTool({ name: "get_task", arguments: { task_id: task.task_id } })).structuredContent;
   assert.equal((answer as { result: string }).result, "done");
-  assert.equal(notes.length, 1);
+  assert.equal(notes.length, 2);
+  assert.match(notes[1]!, /任务已完成[\s\S]*done/);
 
   const handoff = await client.callTool({ name:"submit_task", arguments:{
     title:"音箱状态", instruction:"仅查询状态", idempotency_key:"speaker-status-001", uses:[audio.id],
@@ -334,7 +335,7 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   const first = await compete();
   assert.deepEqual([...first].sort(), [200,403]);
   assert.deepEqual(await compete(), first);
-  assert.equal(notes.length, 3);
+  assert.equal(notes.length, 4);
 });
 test("运行中补权须本人批准，回到原会话，不能重复申请", async t => {
   const { store: s, connect, options, notes } = fixture(t);
@@ -797,7 +798,7 @@ test("个人技能公开摘要由本人控制，配置缺失时拒绝，新增�
   assert.deepEqual(store.capabilities(cid).granted,[]);
 });
 
-test("委派通知直接展示任务和三种操作，长期授权后音箱任务免打扰交付", async t => {
+test("委派通知展示三种操作，首次审批与长期授权后自动交付均只通知一次", async t => {
   const {store,connect,options,notes} = fixture(t);
   options.publicSkills = () => [manifest("catman-mediacenter","")];
   options.binding = (_,g) => g === "service:mediacenter" ? "fixture" : undefined;
@@ -821,11 +822,50 @@ test("委派通知直接展示任务和三种操作，长期授权后音箱任�
   });
   await run();
   assert.equal(store.get(cid,task.task_id).result,"音箱空闲。");
+  assert.equal(notes.length,n+1);
+  assert.match(notes.at(-1)!,/Gemini[\s\S]*任务已完成[\s\S]*音箱状态[\s\S]*音箱空闲。/);
+  assert.doesNotMatch(notes.at(-1)!,/CATMAN_SAFE|外部请求|任务选择|查询状态|\/委派/);
+  assert.equal(store.submit(cid,args).status,"completed");
   const another = store.submit(cid,{...args,idempotency_key:"another"});
   assert.equal(another.status,"queued");
+  assert.equal(notes.length,n+1);
   await run();
   assert.equal(store.get(cid,another.task_id).result,"音箱空闲。");
-  assert.equal(notes.length,n);
+  assert.equal(notes.length,n+2);
+  assert.match(notes.at(-1)!,/音箱空闲。/);
+  new Delegates(options);
+  assert.equal(notes.length,n+2);
+});
+
+test("直接交付只给所属用户推送答复，长文可续读，疑似凭据不进通知", async t => {
+  const {store,connect,options} = fixture(t);
+  const {cid} = connect("writer");
+  connect("other","","bob");
+  store.command("alice","审核 "+cid+" 关");
+  const sent: {owner:string; text:string}[] = [];
+  options.notify = async (owner,text) => { sent.push({owner,text}); };
+  const task = store.submit(cid,{...input,instruction:"不要在通知里重复"});
+  const result = "答复开头\n```\n示例\n```\n"+"🐈".repeat(1024)+"答复结尾";
+  await store.runNext(async () => result);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0]!.owner,"alice");
+  const first = sent[0]!.text;
+  assert.ok(first.length <= 2000);
+  assert.match(first,/writer[\s\S]*已交付[\s\S]*````text\n答复开头/);
+  assert.doesNotMatch(first,/不要在通知里重复|[\uD800-\uDFFF]/u);
+  assert.ok(first.includes("/委派 查看 "+task.task_id+" 2"));
+  const next = store.command("alice","查看 "+task.task_id+" 2");
+  assert.match(next,/答复结尾/);
+  assert.equal((first+next).split("🐈").length-1,1024);
+  assert.equal(store.get(cid,task.task_id).result,result);
+  const direct = store.submit(cid,{...input,idempotency_key:"secret"});
+  const secret = "api_key=fixture-secret";
+  await store.runNext(async () => secret);
+  assert.equal(store.get(cid,direct.task_id).result,secret);
+  assert.equal(sent.length,2);
+  assert.match(sent[1]!.text,/已交付[\s\S]*疑似含凭据/);
+  assert.doesNotMatch(sent[1]!.text,/fixture-secret|委派 拒绝/);
+  assert.ok(sent[1]!.text.includes("/委派 查看 "+direct.task_id));
 });
 
 test("智能审核只接受明确安全结论，需确认时直接显示结果与操作，切换策略不会放行待交付结果", async t => {
@@ -842,8 +882,10 @@ test("智能审核只接受明确安全结论，需确认时直接显示结果�
   assert.equal(store.get(cid,task.task_id).waiting_for,"delivery");
   store.command("other","交付 "+task.task_id);
   assert.equal(store.get(cid,task.task_id).result,undefined);
+  const count = notes.length;
   store.command("alice","交付 "+task.task_id);
   assert.equal(store.get(cid,task.task_id).result,"这段引文需要确认。");
+  assert.equal(notes.length,count);
   store.command("alice","审核 "+cid+" 智能");
   for (const text of ["无标记", "CATMAN_SAFE\nCATMAN_REVIEW\n冲突"]) {
     const r = store.submit(cid,{...input,idempotency_key:String(text.length)});
