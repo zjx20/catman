@@ -500,7 +500,7 @@ async function main(): Promise<void> {
       const { accessConfig, mcpServer } = await import("./core/mcp/server.js");
       const { Delegates } = await import("./core/mcp/tasks.js");
       const { startRunner } = await import("./core/mcp/runner.js");
-      const { discoverAvailableSkills, skillsFor } = await import("./core/skills.js");
+      const { discoverAvailableSkills, skillsFor, publicDelegateSkills } = await import("./core/skills.js");
       const cfg = accessConfig(process.env)!;
       const accounts = bridgeClient && new IpcAccountsProxy(bridgeClient);
       let bound = new Set<string>(), validUntil = 0;
@@ -513,6 +513,9 @@ async function main(): Promise<void> {
       await refresh();
       const store = new Delegates({
         root: config.dataDir, origin: cfg.origin,
+        publicSkills: () => publicDelegateSkills(skillSources, settings.effective().disabledSkills ?? []),
+        disabledSkills: () => settings.effective().disabledSkills ?? [],
+        sharedGrants: () => broker.delegatableGrants(cfg.origin),
         allowed: owner => admission(owner).ok && (!owner.startsWith("wechat:") || (Date.now() < validUntil && bound.has(owner))),
         notify: async (owner, text) => { await gateway.push(owner, text, "announce"); },
         transcript: (key, id) => {

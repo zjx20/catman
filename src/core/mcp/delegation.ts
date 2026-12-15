@@ -3,10 +3,12 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tenantId } from "../execution/contexts.js";
 
-export interface Delegation { parent: string; grants: string[] }
+export interface Delegation { parent: string; grants: string[]; signal?: AbortSignal }
+export const networkGrants = ["network:internet", "network:mynet"];
+export const networkWarning = "网络授权允许任务立即发出请求和传出数据，交付审核无法撤回。外网可访问公网网站，mynet 可访问该网络的内部容器服务，可能包含免登录接口。";
 export function delegated(key: string) { return key.startsWith("delegate:"); }
 export function validGrant(s: unknown): s is string {
-  return typeof s === "string" && /^(?:memory|preferences|(?:skill|project|write|mcp|services|vault|oauth|personal):[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,63})$/u.test(s);
+  return typeof s === "string" && (networkGrants.includes(s) || /^(?:memory|preferences|(?:skill|project|write|mcp|services|vault|oauth|personal):[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,63})$/u.test(s));
 }
 export function granted(d: Delegation, key: string) {
   return d.grants.includes(key) || (key.startsWith("project:") && d.grants.includes("write:" + key.slice(8)));
@@ -23,6 +25,24 @@ function inside<T>(base: string, paths: string[], use: (dir: string) => T): T {
   if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0")) throw new Error("路径无效");
   const fd = openSync(join(base, name), fs.O_RDONLY | fs.O_NOFOLLOW | fs.O_DIRECTORY);
   try { return inside("/proc/self/fd/" + fd, rest, use); } finally { closeSync(fd); }
+}
+
+// 只检查本人点名展示的目录，不能从外部传入路径，也不扫描其他个人技能。
+export function personalSkillText(root: string, d: Delegation, dir: string): string | undefined {
+  if (!validGrant("skill:" + dir)) return;
+  try {
+    return inside(parentHome(root, d), ["skills", dir], base => {
+      const fd = openSync(join(base, "SKILL.md"), fs.O_RDONLY | fs.O_NOFOLLOW | fs.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) return;
+        const head = Buffer.alloc(Math.min(stat.size, 8192));
+        const text = head.toString("utf8", 0, readSync(fd, head, 0, head.length, 0));
+        if (text.startsWith("---") && !/\r?\n---/.test(text)) return;
+        return text;
+      } finally { closeSync(fd); }
+    });
+  } catch { return; }
 }
 
 // 只读的任务级快照，回收容器时随 projection 清理。
@@ -90,6 +110,7 @@ export const delegationRules = [
   "授权内容在只读快照 /parent 下，memory、skills、projects 分目录存放，偏好在 preferences.md。技能中指向父资源的路径要按上述映射替换。",
   "write:项目 允许通过 catman-parent 项目/相对路径 < 本地文件 写入父项目 UTF-8 文件，父目录必须存在。写入立即生效，快照不更新。",
   "vault:名称 通过 catman-vault proxy me/名称 使用，oauth:名称 通过现有 OAuth 代理使用。不能导出凭据。",
+  "默认无通用网络。访问公网网站需 network:internet，访问 mynet 容器服务（如音箱）需 network:mynet。授权后用 HTTP_PROXY / HTTPS_PROXY，勿绕过代理。音箱用公共 catman-mediacenter 的 mc，无需申请 skill:tts。公共技能无需申请 skill: 权限。",
   "最终答复会交付给外部调用者。只返回任务所需内容。缺少权限时请说明所需授权。",
 ].join("\n");
 

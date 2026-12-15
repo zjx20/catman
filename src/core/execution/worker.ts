@@ -1,4 +1,7 @@
 import { TaskSupervisor } from "./task-supervisor.js";
+import { startDelegateProxy } from "./worker-network.js";
+
+if (process.env.CATMAN_DELEGATE_PROXY === "1") await startDelegateProxy("/runtime/bin/network.sock");
 
 const supervisor = new TaskSupervisor({
   dir: process.env.CATMAN_TASKS_DIR!,

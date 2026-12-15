@@ -4,12 +4,14 @@ import { rmSync } from "node:fs";
 import { readExecutionState } from "../execution/contexts.js";
 import { writeJsonFileAtomic } from "../file-store.js";
 import { codeBlock, inlineCode } from "../markdown.js";
-import { delegated, granted, validGrant, type Delegation } from "./delegation.js";
+import { BUILTIN_SKILLS, skillEntry } from "../skills.js";
+import { delegated, granted, validGrant, networkGrants, networkWarning, personalSkillText, type Delegation } from "./delegation.js";
 
 export interface Identity { iss: string; sub: string; email: string }
 interface Connection extends Delegation {
   id: string; key: string; urlId: string; name: string; paused: boolean; revoked?: boolean;
   identity?: Identity; pending?: { id: string; who: Identity; expires: number };
+  offeredSkills?: string[];
   review: boolean; daily: number; failures: number; last?: number;
 }
 export interface Submission { title: string; instruction: string; idempotency_key: string; requires?: string[] }
@@ -26,11 +28,15 @@ export interface Options {
   notify: (parent: string, text: string) => Promise<void>;
   cleanup: (key: string, context: string) => void;
   transcript?: (key: string, context: string) => string;
+  publicSkills?: () => { name: string; description?: string }[];
+  disabledSkills?: () => readonly string[];
+  sharedGrants?: () => string[];
   purge?: (key: string) => void;
 }
 const id = (bytes = 16) => randomBytes(bytes).toString("hex");
 const day = 86_400_000;
 const active = (t: Task) => ["queued", "running", "waiting_user"].includes(t.status);
+const warning = (grants: string[]) => grants.some(g => networkGrants.includes(g)) ? "\n\n" + networkWarning : "";
 const same = (a: Identity, b: Identity) => a.iss === b.iss && a.sub === b.sub;
 export class Denied extends Error {
   constructor(message: string, readonly retry?: number) { super(message); }
@@ -118,6 +124,26 @@ export class Delegates {
     const c = this.state.connections.find(x => x.id === cid);
     check(c && c.identity && this.enabled(c)); return c;
   }
+  private availableSkill(c: Connection, dir: string) {
+    const text = personalSkillText(this.opts.root, c, dir);
+    const name = text && skillEntry(dir, text)?.canonicalName;
+    return !!name && !(BUILTIN_SKILLS as readonly string[]).includes(name) && !this.opts.disabledSkills?.().includes(name);
+  }
+  capabilities(cid: string) {
+    const c = this.connection(cid);
+    this.rate("discover:" + cid, 6);
+    const offered = (c.offeredSkills ?? []).filter(dir => this.availableSkill(c, dir)).map(dir => "skill:" + dir);
+    const requests = [...networkGrants, ...(this.opts.sharedGrants?.() ?? []), ...offered];
+    return {
+      public_skills: this.opts.publicSkills?.() ?? [],
+      granted: [...c.grants],
+      requestable: [...new Set(requests.filter(g => !granted(c, g)))].sort(),
+      network: { internet: granted(c, "network:internet"), mynet: granted(c, "network:mynet"),
+        mode: "http_proxy", direct: false },
+      review_required: c.review,
+      guidance: "公共技能无需申请 skill: 权限。技能可见不代表依赖已满足。访问公网网站需 network:internet，访问 mynet 容器（如音箱）需 network:mynet。仅将需要的 requestable 项填入 requires，等待本人批准。未展示的私人资源请先询问本人。",
+    };
+  }
   submit(cid: string, input: Submission) {
     const c = this.connection(cid);
     const { title, instruction, idempotency_key: nonce, requires = [] } = input;
@@ -145,7 +171,7 @@ export class Delegates {
     this.body(task, "input", instruction);
     c.last = this.now(); this.state.tasks.push(task); this.save();
     if (missing.length) this.note(c, "任务 " + inlineCode(title) + " 申请 " + inlineCode(missing.join(" ")) +
-      "。授权前请查看原文\n\n" + codeBlock("/委派 查看 " + task.id));
+      "。授权前请查看原文\n\n" + codeBlock("/委派 查看 " + task.id) + warning(missing));
     return this.receipt(task);
   }
   private receipt(t: Task) {
@@ -172,10 +198,11 @@ export class Delegates {
   }
   // 只有调度器持有的当前上下文能取得授权。重启、暂停、撤销、超时立即失效。
   scope(key: string, contextId: string): Delegation | undefined {
-    const t = this.live?.task;
-    if (!t || t.status !== "running" || this.live?.abort.signal.aborted || t.context !== contextId) return;
+    const live = this.live;
+    if (!live || live.task.status !== "running" || live.abort.signal.aborted || live.task.context !== contextId) return;
+    const t = live.task;
     const c = this.state.connections.find(x => x.id === t.connection && x.key === key);
-    if (c && this.enabled(c)) return { parent: c.parent, grants: [...t.grants] };
+    if (c && this.enabled(c)) return { parent: c.parent, grants: [...t.grants], signal: live.abort.signal };
   }
   get queued() { return this.state.tasks.some(t => t.status === "queued"); }
   get busy() { return !!this.live; }
@@ -186,6 +213,14 @@ export class Delegates {
     if (!t) return;
     const c = this.state.connections.find(x => x.id === t.connection);
     if (!c || !this.enabled(c) || !c.identity || this.now() - t.at >= day) { this.cancel(t); this.save(); return; }
+    // 只在本人授权后检查具体目录，避免外部通过猜测名称枚举未展示的个人技能。
+    const absent = t.grants.find(g => g.startsWith("skill:") && !this.availableSkill(c, g.slice(6)));
+    if (absent) {
+      this.finish(t, "failed"); t.error = "skill_unavailable"; this.save();
+      this.note(c, "个人技能 " + inlineCode(absent) + " 不存在、不可用或已禁用。请让调用方用 " +
+        inlineCode("list_capabilities") + " 核对。公共技能不需要申请个人技能权限。");
+      return;
+    }
     const abort = new AbortController();
     this.live = { task: t, abort };
     t.started = this.now(); t.status = "running"; this.save();
@@ -201,7 +236,7 @@ export class Delegates {
         if (t.resumed || t.missing.length || !t.context || !wanted.length || wanted.length > 12 || !wanted.every(validGrant) || spent >= timeoutMs) throw new Error();
         t.spent = spent; t.resumed = true; t.missing = wanted;
         t.status = "waiting_user"; t.waiting = "permission";
-        this.note(c, "执行中需要 " + inlineCode(wanted.join(" ")) + "。核对后可继续原会话。\n\n" + codeBlock("/委派 查看 " + t.id));
+        this.note(c, "执行中需要 " + inlineCode(wanted.join(" ")) + "。核对后可继续原会话。\n\n" + codeBlock("/委派 查看 " + t.id) + warning(wanted));
         return;
       }
       this.body(t, "result", result);
@@ -236,6 +271,7 @@ export class Delegates {
         (c.paused ? "暂停" : c.identity ? "已配对" : "待配对") + " · " + count + "/" + c.daily +
         (c.last ? " · " + new Date(c.last).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "") +
         (c.review ? " · 审核交付" : "") + " · " + inlineCode(c.grants.join(" ") || "无继承权限") +
+        (c.offeredSkills?.length ? " · 展示技能 " + inlineCode(c.offeredSkills.join(" ")) : "") +
         (c.pending && c.pending.expires > this.now() ? " 待配对 " + inlineCode(c.pending.who.email) + "\n\n" + codeBlock("/委派 配对 " + c.pending.id) : "");
     }).join("\n") || "尚无子用户。") + "\n\n发送 " + inlineCode("/委派 帮助") + " 查看用法。";
     if (verb === "创建") {
@@ -246,7 +282,7 @@ export class Delegates {
         urlId: id(24), grants: [...new Set(args)], review: args.length > 0, paused: false, daily: 20, failures: 0 };
       this.state.connections.push(c); this.save();
       return "已创建 " + inlineCode(key) + " · " + inlineCode(cid) + (c.review ? "，结果须本人审核" : "") +
-        "。复制到 MCP 客户端，首次登录后在这里确认配对。\n\n" + url(c);
+        "。复制到 MCP 客户端，首次登录后在这里确认配对。\n\n" + url(c) + warning(args);
     }
     const pending = all.find(c => c.pending?.id === key && c.pending);
     if (pending?.pending && (verb === "配对" || verb === "拒绝")) {
@@ -277,7 +313,7 @@ export class Delegates {
         const pages = Math.max(1, Math.ceil(raw.length / 1600));
         check(Number.isInteger(page) && page >= 1 && page <= pages);
         return inlineCode(c.name) + " · " + inlineCode(t.title) + " · " + (t.waiting ?? t.status) +
-          (t.missing.length ? "\n\n申请 " + inlineCode(t.missing.join(" ")) : "") +
+          (t.missing.length ? "\n\n申请 " + inlineCode(t.missing.join(" ")) + warning(t.missing) : "") +
           "\n\n外部内容 " + page + "/" + pages + "\n\n" + codeBlock(raw.slice((page-1)*1600, page*1600)) +
           (page < pages ? "\n\n" + codeBlock("/委派 查看 " + key + " " + (page+1)) :
           t.waiting ? "\n\n" + codeBlock("/委派 " + (result ? "交付" : "单次") + " " + key) +
@@ -304,7 +340,7 @@ export class Delegates {
         for (const f of ["input","result"]) rmSync(join(this.dir, t.id + "." + f), { force: true });
         t.title = ""; t.grants = []; t.missing = []; t.nonce = ""; t.hash = ""; delete t.context;
       }
-      old.revoked = true; old.name = ""; old.grants = []; old.urlId = ""; delete old.identity; delete old.pending;
+      old.revoked = true; old.name = ""; old.grants = []; old.urlId = ""; delete old.identity; delete old.pending; delete old.offeredSkills;
       this.save(); return "子用户已删除。";
     }
     const c = all.find(x => x.id === key);
@@ -318,24 +354,36 @@ export class Delegates {
       this.stopAll(c); delete c.pending;
       if (verb === "换址") { c.urlId = id(24); delete c.identity; this.save(); return url(c); }
       c.paused = true; c.revoked = verb === "撤销";
-      if (c.revoked) { delete c.identity; c.urlId = ""; c.grants = []; }
+      if (c.revoked) { delete c.identity; c.urlId = ""; c.grants = []; delete c.offeredSkills; }
     } else if (verb === "恢复") { c.paused = false; c.failures = 0; }
     else if (verb === "限额") {
       const n = Number(args[0]); check(Number.isInteger(n) && n > 0 && n <= 50); c.daily = n;
     } else if (verb === "审核") {
       check(args[0] === "开" || args[0] === "关"); c.review = args[0] === "开";
+    } else if (verb === "展示技能" || verb === "隐藏技能") {
+      check(args.length && args.length <= 32, "请指定个人技能目录名");
+      const dirs = new Set(c.offeredSkills);
+      if (verb === "展示技能") {
+        check(args.every(dir => this.availableSkill(c, dir)), "个人技能不存在、不可用或已禁用");
+        for (const dir of args) dirs.add(dir);
+        check(dirs.size <= 32, "每个连接最多展示 32 个个人技能");
+      } else for (const dir of args) dirs.delete(dir);
+      c.offeredSkills = [...dirs]; this.save();
+      return "已更新可申请的个人技能名称，已有权限不变。";
     } else if (verb === "授权" || verb === "收回") {
       check(args.length && args.length <= 32 && args.every(validGrant), "权限格式无效");
       if (verb === "授权") { c.grants = [...new Set([...c.grants, ...args])]; c.review = true; }
       else { c.grants = c.grants.filter(g => !args.includes(g)); this.stopAll(c); }
     } else return help;
     this.save();
-    return "已更新 " + inlineCode(c.name) + (this.live?.abort.signal.aborted ? "。正在终止在途执行。" : "。");
+    return "已更新 " + inlineCode(c.name) + (this.live?.abort.signal.aborted ? "。正在终止在途执行。" : "。") + (verb === "授权" ? warning(args) : "");
   }
 }
 const help = "每行代表一种用法，竖线分隔可选操作。\n\n" + codeBlock([
   "/委派 创建 名称 [权限 ...]", "/委派 列表", "/委派 地址|换址|暂停|恢复|撤销 连接ID",
+  "/委派 展示技能|隐藏技能 连接ID 个人技能目录名 ...",
   "/委派 删除 连接ID", "/委派 改名 连接ID 名称", "/委派 限额 连接ID 每日次数", "/委派 审核 连接ID 开|关", "/委派 授权|收回 连接ID 权限 ...",
   "/委派 任务 [连接ID]", "/委派 查看|记录 任务ID [页码]", "/委派 单次|始终|交付|取消|拒绝 任务ID",
 ].join("\n")) + "\n\n权限可用 " + inlineCode("memory preferences skill:目录 project:只读项目 write:可写项目 personal:个人MCP mcp:公共MCP services:服务 vault:HTTP凭据 oauth:登录名") +
-  "。授权针对整个资源，项目写入和服务调用可能直接产生外部影响。暂停、收回、换址和撤销会取消未完成的任务。";
+  "，另可申请 " + inlineCode(networkGrants.join(" ")) + "。" + networkWarning +
+  "授权针对整个资源，项目写入和服务调用可能直接产生外部影响。暂停、收回、换址和撤销会取消未完成的任务。";

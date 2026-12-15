@@ -36,12 +36,12 @@ interface Entry {
 function registry(store: Delegates): Entry[] {
   return [
     {
-      tool: { name: "submit_task", description: "在 Catman 独立会话执行委派任务。重试必须复用相同幂等键。按 poll_after_seconds 查询，等待本人时停止频繁轮询。可用 requires 申请缺少的权限。",
+      tool: { name: "submit_task", description: "在 Catman 独立会话执行委派任务。先用 list_capabilities 确认技能和权限，不要猜测技能名。重试必须复用相同幂等键。按 poll_after_seconds 查询，等待本人时停止频繁轮询。",
         inputSchema: { type: "object", additionalProperties: false, required: ["title", "instruction", "idempotency_key"],
           properties: { title: { type: "string", maxLength: 100 }, instruction: { type: "string", description: "任务内容，最多 64 KiB" },
             idempotency_key: { type: "string", pattern: "^[a-zA-Z0-9_.:-]{1,128}$" },
             requires: { type: "array", maxItems: 12, items: { type: "string" },
-              description: "权限名，例如 memory、preferences、project:名称、write:名称、skill:目录、oauth:名称、vault:名称、personal:名称" } } } },
+              description: "可省略。只填缺少的权限，如 network:internet（公网网站）、network:mynet（容器服务）。skill:目录 仅用于个人技能，公共技能不用填。" } } } },
       call: (cid, args) => {
         if (Object.keys(args).some(k => !["title","instruction","idempotency_key","requires"].includes(k))) throw new Denied("提交参数无效");
         return store.submit(cid, args as unknown as Submission);
@@ -55,6 +55,15 @@ function registry(store: Delegates): Entry[] {
       call: (cid, args) => {
         if (Object.keys(args).length !== 1 || typeof args.task_id !== "string") throw new Denied("查询参数无效");
         return store.get(cid, args.task_id);
+      },
+    },
+    {
+      tool: { name: "list_capabilities", description: "提交前查询本连接的公共技能摘要、已有授权、可申请权限和网络范围。技能描述仅供参考。不会申请权限或启动任务。",
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+      call: (cid, args) => {
+        if (Object.keys(args).length) throw new Denied("能力查询不接受参数");
+        return store.capabilities(cid);
       },
     },
   ];

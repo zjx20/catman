@@ -110,6 +110,13 @@ export class CapabilityBroker {
     }]));
     return { mcp: redact(this.tools.mcp), services: redact(this.tools.services) };
   }
+  /** 供外部连接申请，切勿把上游地址、请求头或管理员专用配置带出控制面。 */
+  delegatableGrants(origin: string): string[] {
+    return (["mcp", "services"] as const).flatMap(kind =>
+      Object.entries(this.tools[kind])
+        .filter(([, e]) => !e.adminOnly && new URL(e.url).origin !== origin)
+        .map(([name]) => kind + ":" + name));
+  }
   mcpServers(r: RuntimeRecord, apiBase: string) {
     const d = delegated(r.userKey) ? this.runtimes.delegation(r) : undefined;
     const common = Object.fromEntries(Object.entries(this.tools.mcp).filter(([name, e]) => d ?

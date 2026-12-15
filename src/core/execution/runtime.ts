@@ -1,4 +1,6 @@
-import { delegated, projectParent, parentCli, type Delegation } from "../mcp/delegation.js";
+import { delegated, networkGrants, projectParent, parentCli, type Delegation } from "../mcp/delegation.js";
+import { proxyOrigin } from "./worker-network.js";
+import { openNetwork, networkPeers } from "../mcp/network.js";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
@@ -65,6 +67,7 @@ export function networkEnvironment(apiBase: string, ...extraApiBases: Array<stri
 
 /** Only this control-plane service can provision containers. No worker gets the daemon socket. */
 export class RuntimeManager {
+  private readonly networkClosers = new Map<string, () => void>();
   private records: RuntimeRecord[];
   private events: RuntimeEvent[];
   private readonly locks = new Map<string, Promise<unknown>>();
@@ -188,6 +191,9 @@ export class RuntimeManager {
     const targetHarnessId = harnessOverride ?? this.opts.harnessFor?.(context.userKey) ?? this.config.harness;
     const harness = resolveHarness({ ...this.config, harness: targetHarnessId });
     let old = this.records.find(r => r.contextId === context.id);
+    if (scope && old && !this.owned.has(old.container)) {
+      await this.remove(context.id, "不复用上次委派的网络权限", true); old = undefined;
+    }
     if (old && old.admin !== this.opts.isAdmin(context.userKey)) { await this.remove(context.id, "用户权限已改变"); old = undefined; }
     if (old && (old.harness ?? "claude") !== harness.id) { await this.remove(context.id, "执行引擎已切换"); old = undefined; }
     const codex = harness.id === "codex" ? this.config : undefined;
@@ -271,6 +277,18 @@ export class RuntimeManager {
       const env: NodeJS.ProcessEnv = { ...(scope ? {} : networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase)), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
         ...harness.containerEnv(p), CATMAN_CONTEXT_DIR: p.work, CATMAN_USER_PRIVATE_DIR: "/user", TINI_SUBREAPER: "1", CATMAN_TASKS_DIR: p.tasks,
         CATMAN_API_BASE: this.config.apiBase, CATMAN_RUNTIME_TOKEN: r.token, TZ: this.config.tz };
+      if (scope && networkGrants.some(g => scope.grants.includes(g))) {
+        const mynet = scope.grants.includes("network:mynet");
+        const peers = mynet ? networkPeers(await this.docker(["network", "inspect", "-f",
+          "{{range .Containers}}{{println .Name .IPv4Address}}{{end}}", "mynet"]), this.config.containerName) : new Map<string, string>();
+        const close = await openNetwork(projection, scope, peers, () => this.opts.delegation?.(r.userKey, r.contextId));
+        this.networkClosers.set(r.container, close);
+        const proxy = proxyOrigin;
+        const bypass = [this.config.apiBase, codex?.codexAccountApiBase, codex?.codexModelApiBase]
+          .flatMap(base => base ? [new URL(base).hostname] : []).concat("localhost", "127.0.0.1").join(",");
+        Object.assign(env, { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy,
+          NO_PROXY: bypass, no_proxy: bypass, CATMAN_DELEGATE_PROXY: "1", ...(mynet && { MC_URL: proxy }) });
+      }
       for (const key of Object.keys(env)) args.push("-e", key);
       args.push("-w", p.work, this.config.sessionImage, "node", "/runtime/release/dist/src/core/execution/worker.js");
       // Persist before launch. A restart can adopt the same container and capability.
@@ -287,6 +305,7 @@ export class RuntimeManager {
       this.owned.add(r.container);
       return structuredClone(r);
     } catch (error) {
+      this.closeNetwork(r);
       if (launchAttempted) {
         try { await this.docker(["rm", "-f", r.container]); }
         catch (removal) {
@@ -516,6 +535,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
   }
   private async remove(id: string, reason: string, silent = false): Promise<void> {
     const r = this.records.find(r => r.contextId === id); if (!r) return;
+    this.closeNetwork(r);
     this.reclaiming.add(id);
     // Invalidate callbacks/capabilities only after the daemon confirms removal.
     try {
@@ -525,7 +545,12 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
       await this.forget(r, reason, silent);
     } finally { this.reclaiming.delete(id); }
   }
+  private closeNetwork(r: RuntimeRecord) {
+    this.networkClosers.get(r.container)?.();
+    this.networkClosers.delete(r.container);
+  }
   private async forget(r: RuntimeRecord, reason: string, silent = false): Promise<void> {
+    this.closeNetwork(r);
     // 缺失容器、异常退出、启动失败同样不能留下依附它的已授权环境。
     for (const hook of this.removalHooks) await hook(r);
     this.records = this.records.filter(item => item.container !== r.container);
@@ -573,7 +598,11 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
     this.nextArtifactSweep = this.now() + 5 * 60_000;
   }
   start(): void { this.timer = setInterval(() => { void this.tick().catch(e => console.error("[runtime]", String(e))); }, 15_000); this.timer.unref(); void this.tick().catch(e => console.error("[runtime]", String(e))); }
-  close(): void { this.closed = true; if (this.timer) clearInterval(this.timer); }
+  close(): void {
+    this.closed = true; if (this.timer) clearInterval(this.timer);
+    for (const close of this.networkClosers.values()) close();
+    this.networkClosers.clear();
+  }
   private async flushNotifications(): Promise<void> {
     if (this.notifying || this.closed) return;
     this.notifying = true;
