@@ -220,9 +220,40 @@ test("委派 Worker 不挂父 home 和源码，禁用默认网段，失效立即
     mgr.close();
   } finally { f.cleanup(); }
 });
+test("提交格式错误具体到字段，不回显输入或占用任务配额，能力不可用仍统一拒绝", t => {
+  const {store,connect,notes} = fixture(t);
+  const {cid} = connect();
+  const before = notes.length;
+  const invalid: [Record<string,unknown>,string][] = [
+    [{title:"   "},"title"], [{title:"x".repeat(101)},"title"],
+    [{instruction:""},"instruction"], [{instruction:"音".repeat(21846)},"instruction"],
+    [{idempotency_key:undefined},"idempotency_key"], [{idempotency_key:"私人 密钥"},"idempotency_key"],
+    [{idempotency_key:"a".repeat(129)},"idempotency_key"],
+    [{uses:'["public:example"]'},"uses"], [{requires:null},"requires"],
+    [{uses:["public:example","service:私人"]},"uses[1]"], [{requires:["私人 密钥"]},"requires[0]"],
+    [{uses:Array(12).fill("example"),requires:["memory"]},"arguments"],
+    [{requires:Array(13).fill("memory")},"requires"], [{uses:Array(13).fill("example")},"uses"],
+    [{unknown_secret:"私人"},"arguments"],
+  ];
+  for (const [patch,field] of invalid) {
+    assert.throws(() => store.submit(cid, {...input,...patch}), (error: Error) => {
+      assert.match(error.message,/提交参数无效/);
+      assert.ok(error.message.includes(field), error.message);
+      assert.doesNotMatch(error.message,/私人|unknown_secret|授权 xyz/);
+      return true;
+    });
+  }
+  assert.equal(store.queued,false);
+  assert.equal(store.command("alice","任务"),"没有任务。");
+  assert.equal(notes.length,before);
+  assert.throws(() => store.submit(cid,{...input,uses:["public:unknown"]}),/能力不可用/);
+  assert.equal(store.submit(cid,input).status,"queued");
+});
+
 test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、工具和交接", async t => {
   const { store, create, options, notes } = fixture(t);
-  options.publicSkills = () => [{dirName:"format",canonicalName:"format",requires:[]}];
+  options.publicSkills = () => [{dirName:"format",canonicalName:"format",requires:[]}, manifest("catman-mediacenter","")];
+  options.binding = (_,g) => g === "service:mediacenter" ? "local-only" : undefined;
   options.defaults = ["public:format"];
   const { urlId } = create("Gemini");
   const cfg = accessConfig({ CATMAN_MCP_ORIGIN: "https://m.example.org", CATMAN_MCP_ISSUER: who.iss, CATMAN_MCP_AUD: "b".repeat(64) })!;
@@ -268,7 +299,16 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   assert.deepEqual(tools.map(x=>x.name), ["submit_task", "get_task", "list_capabilities"]);
   assert.equal(tools[2]?.annotations?.readOnlyHint, true);
   const caps = await client.callTool({ name: "list_capabilities" });
-  assert.deepEqual((caps.structuredContent as ReturnType<Delegates["capabilities"]>).requestable, ["network:internal", "network:internet"]);
+  const catalog = caps.structuredContent as ReturnType<Delegates["capabilities"]>;
+  assert.deepEqual(catalog.requestable, ["network:internal", "network:internet","public:catman-mediacenter"]);
+  const audio = catalog.skills.find(s => s.id === "public:catman-mediacenter")!;
+  assert.equal(audio.status, "approval_required");
+  const malformed = await client.callTool({ name:"submit_task", arguments:{ ...input, uses:[audio.id], idempotency_key:"私人 密钥" } });
+  assert.equal(malformed.isError,true);
+  const failure = JSON.parse((malformed.content as {text:string}[])[0]!.text);
+  assert.equal(failure.field, "idempotency_key");
+  assert.match(failure.error, /idempotency_key/);
+  assert.doesNotMatch(failure.error, /私人|授权 xyz/);
   assert.equal((await client.callTool({ name: "list_capabilities", arguments: { cid: "other" } })).isError, true);
   const invalid = await client.callTool({ name: "submit_task", arguments:{...input,uses:["hidden"]} });
   assert.equal(invalid.isError,true);
@@ -279,13 +319,21 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   assert.equal((answer as { result: string }).result, "done");
   assert.equal(notes.length, 1);
 
+  const handoff = await client.callTool({ name:"submit_task", arguments:{
+    title:"音箱状态", instruction:"仅查询状态", idempotency_key:"speaker-status-001", uses:[audio.id],
+  } });
+  const receipt = handoff.structuredContent as ReturnType<Delegates["submit"]>;
+  assert.equal(receipt.status,"waiting_user");
+  assert.equal(receipt.waiting_for,"permission");
+  assert.match(notes.at(-1)!, /public:catman-mediacenter.*service:mediacenter/);
+
   // 两个有效 Access 身份同时首次访问，只有一个能绑定。后续请求仍逐次校验。
   const race = new URL("/c/" + create("race").urlId + "/mcp", url);
   const compete = () => Promise.all([jwt, other].map(token => post(race, token, list)));
   const first = await compete();
   assert.deepEqual([...first].sort(), [200,403]);
   assert.deepEqual(await compete(), first);
-  assert.equal(notes.length, 2);
+  assert.equal(notes.length, 3);
 });
 test("运行中补权须本人批准，回到原会话，不能重复申请", async t => {
   const { store: s, connect, options } = fixture(t);
