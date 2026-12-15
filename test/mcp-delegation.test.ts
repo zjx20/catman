@@ -594,6 +594,38 @@ function manifest(name: string, block: string) {
   return skillEntry(name, "---\nname: " + name + "\ndescription: sample\n" + block + "\n---\nbody")!;
 }
 
+test("委派 webgrab 自动申请公网，公众号只申请本人的 HTTP 绑定，两者不共享授权", async t => {
+  const {store,connect,options,notes} = fixture(t);
+  const dir = join(options.root,"shared","skills","user","wechat-article");
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,"SKILL.md"),"---\nname: wechat-article\ncatman:\n  requires:\n    - vault:wechat-article\n---\n");
+  options.publicSkills = () => publicDelegateSkills({dataDir:options.root,releaseDir:process.cwd()},[]);
+  options.binding = (parent,id) => parent === "alice" && id === "vault:wechat-article" ? "revision-1" : undefined;
+  const {cid} = connect();
+  const other = connect("other","","bob");
+  assert.ok(!store.capabilities(other.cid).requestable.includes("public:wechat-article"));
+  const web = store.submit(cid,{...input,uses:["webgrab"]});
+  assert.equal(web.waiting_for,"permission");
+  assert.match(notes.at(-1)!,/public:webgrab.*network:internet/);
+  store.command("alice","始终 "+web.task_id);
+  assert.deepEqual(store.capabilities(cid).granted,["public:webgrab"]);
+  const run = () => store.runNext(async (_k,_p,_i,task) => {
+    actual.push(task.grants);
+    return "CATMAN_SAFE\nok";
+  });
+  const actual: string[][] = [];
+  await run();
+  const draft = store.submit(cid,{...input,idempotency_key:"draft",uses:["wechat-article"]});
+  assert.equal(draft.waiting_for,"permission");
+  assert.match(notes.at(-1)!,/public:wechat-article.*vault:wechat-article/);
+  store.command("alice","单次 "+draft.task_id);
+  await run();
+  assert.deepEqual(actual,[["public:webgrab","network:internet"],["public:wechat-article","vault:wechat-article"]]);
+  assert.throws(()=>store.submit(cid,{...input,idempotency_key:"direct",requires:["vault:wechat-article"]}),/不可用/);
+  store.command("alice","隐藏 "+cid+" network:internet");
+  assert.ok(!store.capabilities(cid).skills.some(s => s.id === "public:webgrab"));
+});
+
 test("技能依赖递归解析并去重，批准入口不批准底层资源，空任务不继承", async t => {
   const {store,connect,options,notes} = fixture(t);
   options.publicSkills = () => [

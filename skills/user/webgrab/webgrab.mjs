@@ -176,7 +176,8 @@ function cmdPlain(url, opt) {
 
 function cmdJina(url, opt) {
   const key = process.env.JINA_API_KEY?.trim()
-  const proxy = key ? null : sharedProxy('jina')
+  // 委派任务只有获批的网络出口，不能向控制面申请共享保险箱票据。
+  const proxy = key || process.env.CATMAN_DELEGATE_PROXY === '1' ? null : sharedProxy('jina')
   // 代理拒绝路径中的编码斜杠。Jina 的表单接口可完整传递查询串和片段。
   const cfg = proxy
     ? [`url = ${q(proxy.url + '/')}`, `data = ${q('url=' + encodeURIComponent(url))}`]

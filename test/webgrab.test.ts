@@ -33,7 +33,7 @@ async function fixture(t: TestContext) {
   const run = (args: string[], env: NodeJS.ProcessEnv = {}) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [script, ...args], { cwd, env: { ...process.env,
       HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "",
-      CATMAN_API_BASE: "", CATMAN_RUNTIME_TOKEN: "", JINA_API_KEY: "", CF_BROWSER_ACCOUNT_ID: "", CF_BROWSER_API_TOKEN: "",
+      CATMAN_API_BASE: "", CATMAN_RUNTIME_TOKEN: "", CATMAN_DELEGATE_PROXY: "", JINA_API_KEY: "", CF_BROWSER_ACCOUNT_ID: "", CF_BROWSER_API_TOKEN: "",
       CNB_BROWSER_URL: "http://127.0.0.1:1", CNB_BROWSER_TOKEN: "local-test-only", ...env,
     } });
     let stdout = "", stderr = "";
@@ -106,6 +106,10 @@ fi
   assert.notEqual(denied.code, 0);
   assert.match(denied.stderr, /shared\/jina.*401/);
   assert.doesNotMatch(denied.stdout + denied.stderr, /test-runtime|anonymous reader/);
+  const delegated = await f.run(args, { ...env, CATMAN_DELEGATE_PROXY: "1", ISSUE_STATUS: "403" });
+  assert.equal(delegated.code, 0, delegated.stderr);
+  assert.match(delegated.stdout, /anonymous reader/);
+  assert.doesNotMatch(readFileSync(join(f.cwd, "request"), "utf8"), /test-runtime|Authorization|noproxy/);
 });
 
 test("webgrab：输出父目录缺失时在联网前失败，成功文件保存在 cwd", async t => {

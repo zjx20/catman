@@ -1,5 +1,8 @@
 ---
 name: webgrab
+catman:
+  requires:
+    - network:internet
 description: 获取网页正文、原始 HTML、截图，或使用远程真实浏览器处理 JS、登录和交互。用户要求访问链接、读取文章、使用浏览器，或普通抓取遇到反爬/空壳时使用。会员内容仍需要合法访问权限。
 ---
 
@@ -34,7 +37,9 @@ WG=/runtime/bin/skills/webgrab/webgrab
 | cnb 不可用，或需要 PDF/结构化 JSON | `cf` | 无状态、有额度限制；Medium 需要 `--chromium`，仍无法获得无权限的会员正文 |
 
 用户明确要求真实浏览器时先用 cnb。若改用 jina，说明是降级到阅读器，不要混报结果。
-网络默认继承代理；只有已知需要直连的国内站才用 `plain --noproxy`。
+MCP 委派时，选择本技能会一并申请公网访问。使用 `plain` 或匿名 `jina`，保留任务代理，
+国内站也不要加 `--noproxy`。公网授权不包含内网或共享浏览器凭据。
+普通环境默认继承代理；只有已知需要直连的国内站才用 `plain --noproxy`。
 外站连接失败时先查代理配置，不要盲目关闭代理再等一分钟。
 
 ```bash

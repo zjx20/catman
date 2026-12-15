@@ -206,6 +206,10 @@ catman:
 ---
 ```
 
+内置 `public:webgrab` 声明了 `network:internet`。外部客户端只需在 `uses` 里选择技能，审批时会列出公网访问。委派环境下的 `plain` 和匿名 `jina` 走任务代理，不能使用共享浏览器凭据。
+
+共享技能 `public:wechat-article` 在部署目录的 `SKILL.md` 中声明 `requires: [vault:wechat-article]`，对应本人的 HTTP 绑定 `me/wechat-article`。绑定缺失或被隐藏时，外部客户端看不到这个技能。该权限只提供保险箱代理，不会挂载本人的公众号配置，也不包含访问微信其他接口的公网权限。
+
 个人技能也可以依赖其他技能。下面的日报需要一个公共排版技能和父用户的只读项目。只有依赖均存在、未被隐藏且审批通过，才能启动。
 
 ```yaml
