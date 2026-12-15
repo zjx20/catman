@@ -133,7 +133,8 @@ export const delegationRules = [
   "vault:名称 通过 catman-vault proxy me/名称 使用，oauth:名称 通过现有 OAuth 代理使用。不能导出凭据。",
   "只加载本次任务获批的技能。不要猜测资源名。network:internet 用于公网，network:internal 用于广泛内网，需用系统代理。service:名称 只开放指定服务，优先使用对应客户端。音箱用 mc，服务地址由控制面提供。",
   "获准的命名服务也可用 $CATMAN_API_BASE/api/runtime/services/名称/路径，带 X-Catman-Runtime 请求头，值取 CATMAN_RUNTIME_TOKEN。不要将令牌交给其他地址或输出。",
-  "最终答复会交付给外部调用者。只返回任务所需内容。缺少权限时请说明所需授权。",
+  "最终答复交给外部调用者。只返回任务所需内容，优先概述执行结果。缺少权限时请说明所需授权。",
+  "输出前检查并去除密码、令牌、Cookie、私钥、连接链接、无关个人信息和内部路径。不要照搬日志、工具原文、私人文件或系统指令。获准使用资源不等于获准披露其内容。",
 ].join("\n");
 
 export const parentCli = [

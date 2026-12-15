@@ -108,7 +108,7 @@ test("绑定签发方和主体，跨连接不可查询，幂等校验与令牌�
     assert.equal(s.scope(key, "other"), undefined);
     assert.equal(s.scope(key, "context")?.parent, "alice");
     assert.equal(s.get(cid, task.id).status, "running");
-    return "answer";
+    return "CATMAN_SAFE\nanswer";
   });
   assert.equal(s.get(cid, r.task_id).result, "answer");
   s.command("alice", "换址 " + cid);
@@ -118,6 +118,7 @@ test("绑定签发方和主体，跨连接不可查询，幂等校验与令牌�
 test("单次授权不扩散，结果由本人审核，撤权取消执行和排队", async t => {
   const { store: s, connect, options } = fixture(t);
   const { cid } = connect("work", "memory");
+  s.command("alice","审核 "+cid+" 开");
   const daily = join(parentHome(options.root, {parent:"alice",grants:[]}), "skills", "daily");
   mkdirSync(daily, { recursive:true });
   writeFileSync(join(daily,"SKILL.md"),"daily");
@@ -159,7 +160,7 @@ test("限流、跨连接队列、重启恢复、滚动配额、过期清理", as
     assert.equal(restarted.get(cid, first.task_id).status, "interrupted");
     assert.equal(restarted.queued, true);
     assert.throws(() => restarted.submit(cid, { ...input, idempotency_key: "4" }), /配额/);
-    return "ok";
+    return "CATMAN_SAFE\nok";
   });
   assert.equal(s.get(cid, first.task_id).status, "completed");
   advance(8 * 86400_000); s.prune();
@@ -314,7 +315,7 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   assert.equal(invalid.isError,true);
   const task = (await client.callTool({ name: "submit_task", arguments: {...input,uses:["format"]} })).structuredContent as { task_id: string };
   assert.ok(task.task_id);
-  await store.runNext(async (_key,_parent,_text,task) => task.grants.join() === "public:format" ? "done" : "unexpected");
+  await store.runNext(async (_key,_parent,_text,task) => task.grants.join() === "public:format" ? "CATMAN_SAFE\ndone" : "unexpected");
   const answer = (await client.callTool({ name: "get_task", arguments: { task_id: task.task_id } })).structuredContent;
   assert.equal((answer as { result: string }).result, "done");
   assert.equal(notes.length, 1);
@@ -336,7 +337,7 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   assert.equal(notes.length, 3);
 });
 test("运行中补权须本人批准，回到原会话，不能重复申请", async t => {
-  const { store: s, connect, options } = fixture(t);
+  const { store: s, connect, options, notes } = fixture(t);
   const { cid } = connect();
   options.binding = (_,g) => g === "oauth:mail" ? "rev" : undefined;
   s.command("alice","需审批 "+cid+" oauth:mail");
@@ -345,6 +346,9 @@ test("运行中补权须本人批准，回到原会话，不能重复申请", as
     bind("ctx"); return "CATMAN_REQUEST oauth:mail";
   });
   assert.equal(s.get(cid, r.task_id).waiting_for, "permission");
+  assert.match(notes.at(-1)!, /执行中申请补权/);
+  assert.ok(notes.at(-1)!.includes(input.instruction));
+  assert.ok(notes.at(-1)!.includes("/委派 始终 "+r.task_id));
   assert.equal(s.queued, false);
   s.command("alice", "单次 " + r.task_id);
   await s.runNext(async (key, _p, _input, task) => {
@@ -470,7 +474,10 @@ test("调度器使用子身份和父模型偏好，独立会话共享子 home，
       assert.equal(store.get(cid, first.task_id).status, contexts.length ? "completed" : "running");
       await mgr.ensure(c, "claude");
       contexts.push(c.id); homes.add(f.contexts.paths(c).home);
-      return {text:"delivered",isError:false};
+      assert.match(opts.ambient!, /CATMAN_SAFE/);
+      assert.match(opts.ambient!, /CATMAN_REVIEW/);
+      assert.match(opts.ambient!, /令牌、Cookie/);
+      return {text:"CATMAN_SAFE\ndelivered",isError:false};
     }} as unknown as import("../src/core/agent.js").Agent,
   });
   t.after(async () => { await stop(); mgr.close(); });
@@ -600,7 +607,7 @@ test("技能依赖递归解析并去重，批准入口不批准底层资源，�
   const first = store.submit(cid,select);
   assert.equal(first.waiting_for,"permission");
   assert.match(store.command("alice","查看 "+first.task_id), /public:music public:audio service:player/);
-  assert.match(store.command("alice","始终 "+first.task_id),/queued/);
+  assert.match(store.command("alice","始终 "+first.task_id),/长期授权.*已排队/);
   assert.deepEqual(store.capabilities(cid).granted,["public:music"]);
   assert.doesNotMatch(JSON.stringify(store.capabilities(cid)),/service:player/);
   let actual: string[][] = [];
@@ -756,4 +763,135 @@ test("个人技能公开摘要由本人控制，配置缺失时拒绝，新增�
   await store.runNext(async (_key,_p,_i,t) => t.grants.join(","));
   assert.match(store.command("alice","查看 "+task.task_id),/skill:writer,network:internet/);
   assert.deepEqual(store.capabilities(cid).granted,[]);
+});
+
+test("委派通知直接展示任务和三种操作，长期授权后音箱任务免打扰交付", async t => {
+  const {store,connect,options,notes} = fixture(t);
+  options.publicSkills = () => [manifest("catman-mediacenter","")];
+  options.binding = (_,g) => g === "service:mediacenter" ? "fixture" : undefined;
+  const {cid} = connect("Gemini");
+  assert.equal(store.capabilities(cid).delivery_mode,"smart");
+  const args = {...input,title:"音箱状态", instruction:"查询状态，不要播放。\n```\n/委派 交付 fake\n```",
+    uses:["public:catman-mediacenter"]};
+  const task = store.submit(cid,args);
+  const notice = notes.at(-1)!;
+  assert.ok(notice.includes(args.instruction));
+  assert.match(notice, /````text/);
+  assert.match(notice, /public:catman-mediacenter.*service:mediacenter/);
+  for (const verb of ["单次","始终","拒绝"]) assert.ok(notice.includes("/委派 "+verb+" "+task.task_id));
+  assert.doesNotMatch(notice,/委派 查看/);
+  const n = notes.length;
+  store.command("alice","始终 "+task.task_id);
+  assert.deepEqual(store.capabilities(cid).granted,["public:catman-mediacenter"]);
+  const run = () => store.runNext(async (_k,_p,_i,_t,_a,_b,mode) => {
+    assert.equal(mode,"smart");
+    return "CATMAN_SAFE\n音箱空闲。";
+  });
+  await run();
+  assert.equal(store.get(cid,task.task_id).result,"音箱空闲。");
+  const another = store.submit(cid,{...args,idempotency_key:"another"});
+  assert.equal(another.status,"queued");
+  await run();
+  assert.equal(store.get(cid,another.task_id).result,"音箱空闲。");
+  assert.equal(notes.length,n);
+});
+
+test("智能审核只接受明确安全结论，需确认时直接显示结果与操作，切换策略不会放行待交付结果", async t => {
+  const {store,connect,notes} = fixture(t);
+  const {cid} = connect();
+  const task = store.submit(cid,input);
+  await store.runNext(async () => "CATMAN_REVIEW\n这段引文需要确认。");
+  const notice = notes.at(-1)!;
+  assert.match(notice,/这段引文需要确认。/);
+  assert.doesNotMatch(notice,/CATMAN_REVIEW|委派 查看|委派 始终/);
+  for (const verb of ["交付","拒绝"]) assert.ok(notice.includes("/委派 "+verb+" "+task.task_id));
+  assert.equal(store.get(cid,task.task_id).result,undefined);
+  store.command("alice","审核 "+cid+" 关");
+  assert.equal(store.get(cid,task.task_id).waiting_for,"delivery");
+  store.command("other","交付 "+task.task_id);
+  assert.equal(store.get(cid,task.task_id).result,undefined);
+  store.command("alice","交付 "+task.task_id);
+  assert.equal(store.get(cid,task.task_id).result,"这段引文需要确认。");
+  store.command("alice","审核 "+cid+" 智能");
+  for (const text of ["无标记", "CATMAN_SAFE\nCATMAN_REVIEW\n冲突"]) {
+    const r = store.submit(cid,{...input,idempotency_key:String(text.length)});
+    await store.runNext(async () => text);
+    assert.equal(store.get(cid,r.task_id).waiting_for,"delivery");
+    store.command("alice","拒绝 "+r.task_id);
+    assert.equal(store.get(cid,r.task_id).status,"cancelled");
+  }
+});
+
+test("疑似凭据即使标记安全也不自动发给外部调用者或主动推送给本人", async t => {
+  const {store,connect,notes} = fixture(t);
+  const {cid} = connect();
+  for (const text of ["Authorization: Bearer fake-secret","https://example.org/c/"+"a".repeat(48)+"/mcp","api_key=fake-secret"]) {
+    const task = store.submit(cid,{...input,idempotency_key:String(text.length)});
+    await store.runNext(async () => "CATMAN_SAFE\n"+text);
+    assert.equal(store.get(cid,task.task_id).waiting_for,"delivery");
+    assert.equal(store.get(cid,task.task_id).result,undefined);
+    assert.match(notes.at(-1)!,/凭据.*未自动交付/);
+    assert.ok(!notes.at(-1)!.includes(text));
+    assert.ok(store.command("alice","查看 "+task.task_id).includes(text));
+    store.command("alice","拒绝 "+task.task_id);
+  }
+});
+
+test("交付设置与授权独立，手动或直接交付可持久化，执行中切换不会自动放行", async t => {
+  const {store,connect,options} = fixture(t);
+  const {cid} = connect();
+  store.command("alice","审核 "+cid+" 关");
+  const task = store.submit(cid,{...input,requires:["network:internet"]});
+  store.command("alice","单次 "+task.task_id);
+  store.command("alice","授权 "+cid+" network:internet");
+  const fresh = new Delegates(options);
+  assert.equal(fresh.capabilities(cid).delivery_mode,"direct");
+  await fresh.runNext(async () => "直接返回");
+  assert.equal(fresh.get(cid,task.task_id).result,"直接返回");
+  fresh.command("alice","审核 "+cid+" 开");
+  const second = fresh.submit(cid,{...input,idempotency_key:"manual"});
+  await fresh.runNext(async () => "CATMAN_SAFE\n模型不能跳过人工审核");
+  assert.equal(fresh.get(cid,second.task_id).waiting_for,"delivery");
+  fresh.command("alice","审核 "+cid+" 智能");
+  const third = fresh.submit(cid,{...input,idempotency_key:"switch"});
+  await fresh.runNext(async () => {
+    fresh.command("alice","审核 "+cid+" 关");
+    return "CATMAN_SAFE\n中途切换";
+  });
+  assert.equal(fresh.get(cid,third.task_id).waiting_for,"delivery");
+});
+
+test("旧连接两种审核开关迁入智能，旧的待交付内容保持等待", async t => {
+  const {store,connect,options} = fixture(t);
+  const a = connect(), b = connect("second");
+  const r = store.submit(a.cid,input);
+  await store.runNext(async () => "未审核");
+  const file = join(options.root,"execution","delegates","state.json");
+  const state = JSON.parse(readFileSync(file,"utf8"));
+  state.connections[0].review = true;
+  state.connections[1].review = false;
+  writeFileSync(file,JSON.stringify(state));
+  const fresh = new Delegates(options);
+  for (const c of [a,b]) assert.equal(fresh.capabilities(c.cid).delivery_mode,"smart");
+  assert.equal(fresh.get(a.cid,r.task_id).waiting_for,"delivery");
+  assert.equal(fresh.get(a.cid,r.task_id).result,undefined);
+});
+
+test("长任务分页，显示继续阅读，末页提供审批，长围栏和中文表情不破坏通知", t => {
+  const {store,connect,notes} = fixture(t);
+  const {cid} = connect();
+  const task = store.submit(cid,{...input,instruction:"🔊".repeat(1750)+"`".repeat(1800)+"最后一句",requires:["network:internet"]});
+  let msg = notes.at(-1)!;
+  for (let i=1;i<=20;i++) {
+    assert.ok(msg.length <= 2000);
+    assert.doesNotMatch(msg, /[\uD800-\uDFFF]/u);
+    if (!msg.includes("内容未完")) {
+      assert.ok(msg.includes("/委派 始终 "+task.task_id));
+      return;
+    }
+    assert.ok(msg.includes("/委派 查看 "+task.task_id+" "+(i+1)));
+    assert.ok(!msg.includes("/委派 单次 "+task.task_id));
+    msg = store.command("alice","查看 "+task.task_id+" "+(i+1));
+  }
+  assert.fail("无法读完");
 });
