@@ -122,7 +122,7 @@ function userSkillBody(ctx: SettingContext): string {
 
 ## 外部 Agent 交接
 
-用户要创建 MCP 连接时，按他说的名称和授权范围生成由本人发送的硬指令，单独放在代码围栏里。/委派 创建 名称 默认不授予任务权限。/委派 能力 连接ID 看生效策略；/委派 需审批|授权|隐藏 连接ID 能力名 ... 设置可申请、按次选择免审、不可申请。public:目录 为公共技能，skill:目录 为个人技能。service:名称 只访问指定服务，优先于 network:internal 或 network:internet。外部 Agent 用 list_capabilities 查询，把本次技能 id 放进 uses，直接申请的资源放进 requires。依赖由 Catman 解析。长期授权包含该技能当时的依赖，仅当选用该技能时生效。网络请求、写入等可能立即生效。配对、授权和交付都必须由本人操作。详见 /委派 帮助。
+用户要创建 MCP 连接时，按他说的名称和授权范围生成由本人发送的硬指令，单独放在代码围栏里。/委派 创建 名称 默认不授予任务权限。/委派 能力 连接ID 看生效策略；/委派 需审批|授权|隐藏 连接ID 能力名 ... 设置可申请、按次选择免审、不可申请。public:目录 为公共技能，skill:目录 为个人技能。service:名称 只访问指定服务，优先于 network:internal 或 network:internet。外部 Agent 用 list_capabilities 查询，把本次技能 id 放进 uses，直接申请的资源放进 requires。依赖由 Catman 解析。长期授权包含该技能当时的依赖，仅当选用该技能时生效。网络请求、写入等可能立即生效。首次有效请求自动绑定 Cloudflare Access 账号，通知本人，无需确认配对或重连。提醒用户保密链接。/委派 列表 可核对邮箱，异常时先暂停。换址清除绑定但保留数据和权限，换人须新建连接。授权和交付审核仍由本人操作。详见 /委派 帮助。
 
 ## 凭据
 

@@ -24,19 +24,75 @@ function fixture(t: TestContext) {
   const options: Options = { root, origin: "https://m.example.org", now: () => now, allowed: () => true,
     cleanup() {}, notify: async (_, msg) => { notes.push(msg); } };
   const store = new Delegates(options);
-  function connect(name = "one", grants = "", parent = "alice") {
+  function create(name = "one", grants = "", parent = "alice") {
     if (grants.includes("memory")) mkdirSync(join(parentHome(root,{parent,grants:[]}),"memory"),{recursive:true});
     const created = store.command(parent, "创建 " + name + " " + grants);
-    const urlId = created.match(/\/c\/([a-f0-9]+)\//)![1]!;
-    assert.throws(() => store.authenticate(urlId, who), /确认配对/);
-    const cmd = notes.at(-1)!.match(/配对 [a-f0-9]{16}/)![0];
-    assert.doesNotMatch(store.command("outsider", cmd), /已配对/);
-    assert.match(store.command(parent, cmd), /已配对/);
-    return { cid: store.authenticate(urlId, who), urlId };
+    assert.match(created, /自动绑定/);
+    return { cid: created.match(/`([a-f0-9]{16})`/)![1]!, urlId: created.match(/\/c\/([a-f0-9]{48})\//)![1]! };
   }
-  return { store, connect, notes, options, advance: (n: number) => { now += n; } };
+  function connect(name = "one", grants = "", parent = "alice") {
+    const c = create(name, grants, parent);
+    assert.equal(store.authenticate(c.urlId, who), c.cid);
+    return c;
+  }
+  return { store, create, connect, notes, options, advance: (n: number) => { now += n; } };
 }
-test("配对绑定签发方和主体，跨连接不可查询，幂等校验与令牌轮换", async t => {
+test("首次请求自动绑定，仅通知连接所有者一次，重启与暂停恢复均保留身份", t => {
+  const {store, create, options, notes} = fixture(t);
+  const {cid, urlId} = create("Gemini");
+  options.notify = async (owner, text) => { assert.equal(owner, "alice"); notes.push(text); };
+  assert.match(store.command("alice", "列表"), /待首次连接/);
+  for (const change of [{iss:""}, {sub:""}, {email:""}]) assert.throws(() => store.authenticate(urlId, {...who,...change}));
+  options.allowed = () => false;
+  assert.throws(() => store.authenticate(urlId, who));
+  options.allowed = () => true;
+  assert.equal(notes.length, 0);
+  assert.equal(store.authenticate(urlId, who), cid);
+  assert.match(notes[0]!, /Gemini/);
+  assert.match(notes[0]!, /自动绑定.*a@example\.com/);
+  assert.ok(notes[0]!.includes("/委派 暂停 " + cid));
+  assert.ok(!notes[0]!.includes(urlId));
+  assert.doesNotMatch(notes[0]!, /配对|重新连接/);
+  assert.doesNotMatch(store.command("other", "列表"), /a@example\.com/);
+  const fresh = new Delegates(options);
+  const other = {...who,sub:"different"};
+  assert.throws(() => fresh.authenticate(urlId, other));
+  assert.equal(fresh.authenticate(urlId, who), cid);
+  fresh.command("alice", "暂停 " + cid);
+  assert.match(fresh.command("alice", "列表"), /暂停.*已绑定.*a@example\.com/);
+  assert.throws(() => fresh.authenticate(urlId, who));
+  fresh.command("alice", "恢复 " + cid);
+  assert.throws(() => fresh.authenticate(urlId, other));
+  assert.equal(fresh.authenticate(urlId, who), cid);
+  assert.equal(notes.length, 1);
+  const rotated = fresh.command("alice", "换址 " + cid).match(/\/c\/([a-f0-9]{48})\//)![1]!;
+  assert.notEqual(rotated, urlId);
+  assert.throws(() => fresh.authenticate(urlId, who));
+  assert.equal(fresh.authenticate(rotated, other), cid);
+  assert.throws(() => fresh.authenticate(rotated, who));
+  assert.throws(() => fresh.confirm(cid, urlId, other));
+  assert.equal(notes.length, 2);
+  fresh.command("alice", "撤销 " + cid);
+  assert.throws(() => fresh.authenticate(rotated, other));
+});
+test("旧待配对记录不能自动取得身份，废弃配对指令不能改变绑定", t => {
+  const {create, options, notes} = fixture(t);
+  const {cid,urlId} = create();
+  const file = join(options.root, "execution", "delegates", "state.json");
+  const state = JSON.parse(readFileSync(file, "utf8"));
+  const old = {...who,sub:"old",email:"old@example.com"};
+  state.connections[0].pending = {who:old, id:"1234567890abcdef", expires:600_000};
+  writeFileSync(file, JSON.stringify(state));
+  const fresh = new Delegates(options);
+  assert.ok(!("pending" in JSON.parse(readFileSync(file, "utf8")).connections[0]));
+  fresh.command("alice", "配对 1234567890abcdef");
+  assert.match(fresh.command("alice", "列表"), /待首次连接/);
+  assert.equal(notes.length, 0);
+  assert.equal(fresh.authenticate(urlId, who), cid);
+  assert.throws(() => fresh.authenticate(urlId, old));
+  assert.equal(notes.length, 1);
+});
+test("绑定签发方和主体，跨连接不可查询，幂等校验与令牌轮换", async t => {
   const { store: s, connect } = fixture(t);
   const { cid, urlId } = connect(), b = connect("two"), other = connect("one", "", "other");
   for (const change of [{ iss: "bad" }, { sub: "other" }, { sub: "" }]) assert.throws(() => s.authenticate(urlId, { ...who, ...change }));
@@ -165,13 +221,13 @@ test("委派 Worker 不挂父 home 和源码，禁用默认网段，失效立即
   } finally { f.cleanup(); }
 });
 test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、工具和交接", async t => {
-  const { store, connect, options } = fixture(t);
+  const { store, create, options, notes } = fixture(t);
   options.publicSkills = () => [{dirName:"format",canonicalName:"format",requires:[]}];
   options.defaults = ["public:format"];
-  const { urlId } = connect();
+  const { urlId } = create("Gemini");
   const cfg = accessConfig({ CATMAN_MCP_ORIGIN: "https://m.example.org", CATMAN_MCP_ISSUER: who.iss, CATMAN_MCP_AUD: "b".repeat(64) })!;
   const { publicKey, privateKey } = await generateKeyPair("RS256");
-  const sign = (aud: string, exp = "1h") => new SignJWT({ ...who, type: "app" }).setAudience(aud).setExpirationTime(exp)
+  const sign = (aud: string, exp = "1h", sub = who.sub) => new SignJWT({ ...who, sub, type: "app" }).setAudience(aud).setExpirationTime(exp)
     .setProtectedHeader({ alg: "RS256" }).sign(privateKey);
   const verify = verifier(cfg, async () => publicKey);
   await assert.rejects(verify(await sign("wrong")));
@@ -188,9 +244,26 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   assert.equal((await fetch(url, { method: "POST" })).status, 401);
   assert.equal((await fetch(url, { method: "POST", headers: { origin: "https://other.com" } })).status, 403);
   assert.equal((await fetch(new URL("/api/execution",url), { method: "POST" })).status, 404);
+  const post = async (url: URL, token: string, body: object, accept = "application/json, text/event-stream") => {
+    const res = await fetch(url, { method: "POST", headers: { "cf-access-jwt-assertion": token, accept,
+      "content-type": "application/json" }, body: JSON.stringify(body) });
+    await res.text();
+    return res.status;
+  };
+  const list = {jsonrpc:"2.0",id:1,method:"tools/list"};
+  const other = await sign(cfg.audience, "1h", "other");
+  assert.equal(await post(url, await sign("wrong"), list), 401);
+  assert.equal(await post(url, await sign(cfg.audience, "-1h"), list), 401);
+  for (const bad of [{}, {...list,method:"initialize"}, {jsonrpc:"2.0",method:"notifications/initialized"}]) {
+    assert.equal(await post(url, other, bad), 400);
+  }
+  assert.equal(await post(url, other, list, "*/*"), 406);
+  assert.equal(notes.length, 0);
   const client = new Client({ name: "test", version: "1" });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { "cf-access-jwt-assertion": jwt } } }));
+  assert.equal(notes.length, 1);
+  assert.equal(await post(url, other, list), 403);
   const tools = (await client.listTools()).tools;
   assert.deepEqual(tools.map(x=>x.name), ["submit_task", "get_task", "list_capabilities"]);
   assert.equal(tools[2]?.annotations?.readOnlyHint, true);
@@ -204,6 +277,15 @@ test("本机 MCP SDK 端到端，验证 Access 签名与 aud、Host、Origin、�
   await store.runNext(async (_key,_parent,_text,task) => task.grants.join() === "public:format" ? "done" : "unexpected");
   const answer = (await client.callTool({ name: "get_task", arguments: { task_id: task.task_id } })).structuredContent;
   assert.equal((answer as { result: string }).result, "done");
+  assert.equal(notes.length, 1);
+
+  // 两个有效 Access 身份同时首次访问，只有一个能绑定。后续请求仍逐次校验。
+  const race = new URL("/c/" + create("race").urlId + "/mcp", url);
+  const compete = () => Promise.all([jwt, other].map(token => post(race, token, list)));
+  const first = await compete();
+  assert.deepEqual([...first].sort(), [200,403]);
+  assert.deepEqual(await compete(), first);
+  assert.equal(notes.length, 2);
 });
 test("运行中补权须本人批准，回到原会话，不能重复申请", async t => {
   const { store: s, connect, options } = fixture(t);
@@ -544,7 +626,7 @@ test("管理员白名单只给显式空依赖免审，旧技能、缺失、禁�
   assert.match(store.command("alice","授权 "+cid+" public:no"),/不可用/);
 });
 
-test("旧版未完成任务不能复用整包权限，保留配对并重新审批旧授权", t => {
+test("旧版未完成任务不能复用整包权限，保留已绑定身份并重新审批旧授权", t => {
   const {store,connect,options} = fixture(t);
   const {cid,urlId} = connect();
   const task = store.submit(cid,input);

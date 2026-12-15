@@ -2,7 +2,8 @@ import { createServer, type IncomingMessage } from "node:http";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest, isJSONRPCRequest,
+  PingRequestSchema, SUPPORTED_PROTOCOL_VERSIONS, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { Delegates, Denied, type Identity, type Submission } from "./tasks.js";
 
 export interface AccessConfig { origin: string; issuer: string; audience: string; port: number }
@@ -83,6 +84,29 @@ async function read(req: IncomingMessage) {
   return value;
 }
 
+class InvalidFirstRequest extends Error {
+  constructor(readonly status: 400 | 406, message: string) { super(message); }
+}
+
+// 只有可被当前服务处理的 MCP 请求才能首次绑定。通知、探测和无效报文不能占用链接。
+// 已绑定的连接继续交由 SDK 处理所有消息，含 notifications/initialized。
+function validateFirstRequest(req: IncomingMessage, body: unknown) {
+  const accept = req.headers.accept;
+  if (!accept?.includes("application/json") || !accept.includes("text/event-stream")) {
+    throw new InvalidFirstRequest(406, "Accept 须包含 application/json 和 text/event-stream");
+  }
+  if (isJSONRPCRequest(body)) {
+    if (isInitializeRequest(body)) return;
+    const version = req.headers["mcp-protocol-version"];
+    if (version !== undefined && (typeof version !== "string" || !SUPPORTED_PROTOCOL_VERSIONS.includes(version))) {
+      throw new InvalidFirstRequest(400, "不支持的 MCP 协议版本");
+    }
+    if (ListToolsRequestSchema.safeParse(body).success || CallToolRequestSchema.safeParse(body).success ||
+        PingRequestSchema.safeParse(body).success) return;
+  }
+  throw new InvalidFirstRequest(400, "首次连接需要有效的 MCP 请求");
+}
+
 // 每次 HTTP 请求独立验证，不借用 MCP session 或客户端提供的租户标记。
 export function mcpServer(cfg: AccessConfig, store: Delegates, verify = verifier(cfg)) {
   const entries = registry(store);
@@ -108,8 +132,9 @@ export function mcpServer(cfg: AccessConfig, store: Delegates, verify = verifier
     let body;
     try { body = await read(req); } catch { return reject(400); }
     let cid: string;
-    try { cid = store.authenticate(match[1]!, who); }
+    try { cid = store.authenticate(match[1]!, who, () => validateFirstRequest(req, body)); }
     catch (e) {
+      if (e instanceof InvalidFirstRequest) return reject(e.status, e.message);
       if (e instanceof Denied && e.retry) { res.setHeader("Retry-After", e.retry); return reject(429, e.message); }
       return reject(403, e instanceof Denied ? e.message : undefined);
     }

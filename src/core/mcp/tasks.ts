@@ -10,7 +10,7 @@ import { Catalog, approve, isSkill, samePlan, unavailable, useId, type PolicyOpt
 export interface Identity { iss: string; sub: string; email: string }
 interface Connection extends ConnectionPolicy {
   id: string; key: string; urlId: string; name: string; paused: boolean; revoked?: boolean;
-  identity?: Identity; pending?: { id: string; who: Identity; expires: number };
+  identity?: Identity;
   offeredSkills?: string[]; // 仅用于读取旧版连接。
   review: boolean; daily: number; failures: number; last?: number;
 }
@@ -61,6 +61,8 @@ export class Delegates {
     this.dir = join(opts.root, "execution", "delegates");
     this.state = readExecutionState<State>(join(this.dir, "state.json"), { connections: [], tasks: [] });
     for (const c of this.state.connections) {
+      // 旧版 pending 仅是待确认请求，不能把它当成已经核实的身份。
+      if ("pending" in c) delete c.pending;
       c.grants = c.grants.map(migrateGrant);
       if (c.offeredSkills) {
         c.ask = [...new Set([...(c.ask ?? []), ...c.offeredSkills.map(s => "skill:" + s)])];
@@ -114,20 +116,20 @@ export class Delegates {
     if (hits.length >= n) throw new Denied("请求过于频繁", Math.ceil((hits[0]! + 60_000 - this.now()) / 1000));
     hits.push(this.now()); this.hits.set(key, hits);
   }
-  authenticate(urlId: string, who: Identity) {
+  authenticate(urlId: string, who: Identity, validateFirst?: () => void) {
     const c = this.state.connections.find(x => x.urlId === urlId && !x.revoked);
     check(c && this.enabled(c) && who.sub && who.iss && who.email);
     this.rate("http:" + c.id, 90);
-    if (!c.identity) {
-      if (!c.pending || c.pending.expires <= this.now()) {
-        c.pending = { id: id(8), who, expires: this.now() + 600_000 };
-        this.save();
-        this.note(c, "首次登录 " + inlineCode(who.email) + "。确认是本人后，10 分钟内发送\n\n" +
-          codeBlock("/委派 配对 " + c.pending.id) + "\n\n如非本人请忽略或发送\n\n" + codeBlock("/委派 拒绝 " + c.pending.id));
-      }
-      throw new Denied("等待本人在 Catman 确认配对，再重新连接");
+    if (c.identity) {
+      check(same(c.identity, who));
+    } else {
+      validateFirst?.();
+      // 单进程控制面中，首次检查、绑定、落盘之间不能 await。并发请求只能有一个身份胜出。
+      c.identity = { ...who };
+      this.save();
+      this.note(c, "已自动绑定 Cloudflare Access 账号 " + inlineCode(who.email) +
+        "，无需回复。若非本人操作，请立即暂停此连接\n\n" + codeBlock("/委派 暂停 " + c.id));
     }
-    check(same(c.identity, who));
     return c.id;
   }
   confirm(cid: string, urlId: string, who: Identity) {
@@ -285,16 +287,17 @@ export class Delegates {
     check(!delegated(parent) && !this.broken);
     const [verb, key, ...args] = arg.trim().split(/\s+/);
     const all = this.state.connections.filter(c => c.parent === parent && !c.revoked);
-    const url = (c: Connection) => codeBlock(this.opts.origin + "/c/" + c.urlId + "/mcp");
+    const url = (c: Connection) => (c.identity ? "已绑定 " + inlineCode(c.identity.email) + "。" :
+      "首次成功接入的 Cloudflare Access 账号会自动绑定，无需确认。") +
+      "请只把完整链接填入可信的 MCP 客户端。\n\n" + codeBlock(this.opts.origin + "/c/" + c.urlId + "/mcp");
     if (!verb || verb === "列表") return (all.map(c => {
       const count = this.state.tasks.filter(t => t.connection === c.id && this.now() - t.at < day).length;
       return "- " + inlineCode(c.id) + " " + inlineCode(c.name) + " · " +
-        (c.paused ? "暂停" : c.identity ? "已配对" : "待配对") + " · " + count + "/" + c.daily +
+        (c.paused ? "暂停 · " : "") + (c.identity ? "已绑定 " + inlineCode(c.identity.email) : "待首次连接") + " · " + count + "/" + c.daily +
         (c.last ? " · " + new Date(c.last).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "") +
         (c.review ? " · 审核交付" : "") + " · 长期记录 " + inlineCode(c.grants.join(" ") || "无") +
         (c.ask?.length ? " · 需审批 " + inlineCode(c.ask.join(" ")) : "") +
-        (c.hidden?.length ? " · 隐藏 " + inlineCode(c.hidden.join(" ")) : "") +
-        (c.pending && c.pending.expires > this.now() ? " 待配对 " + inlineCode(c.pending.who.email) + "\n\n" + codeBlock("/委派 配对 " + c.pending.id) : "");
+        (c.hidden?.length ? " · 隐藏 " + inlineCode(c.hidden.join(" ")) : "");
     }).join("\n") || "尚无子用户。") + "\n\n发送 " + inlineCode("/委派 帮助") + " 查看用法。";
     if (verb === "创建") {
       args.splice(0,args.length,...args.map(migrateGrant));
@@ -307,14 +310,8 @@ export class Delegates {
       approve(c,initial,c.grants);
       this.state.connections.push(c); this.save();
       return "已创建 " + inlineCode(key) + " · " + inlineCode(cid) + (c.review ? "，结果须本人审核" : "") +
-        "。复制到 MCP 客户端，首次登录后在这里确认配对。\n\n" + url(c) +
+        "。\n\n" + url(c) +
         (initial.grants.length ? detail(initial) : "");
-    }
-    const pending = all.find(c => c.pending?.id === key && c.pending);
-    if (pending?.pending && (verb === "配对" || verb === "拒绝")) {
-      check(!pending.paused && pending.pending.expires > this.now(), "配对请求已失效");
-      if (verb === "配对") pending.identity = pending.pending.who;
-      delete pending.pending; this.save(); return verb === "配对" ? "已配对，请重新连接。" : "已拒绝。";
     }
     if (verb === "任务") {
       const rows = this.state.tasks.filter(t => all.some(c => c.id === t.connection && (!key || c.id === key)));
@@ -367,7 +364,7 @@ export class Delegates {
         for (const f of ["input","result"]) rmSync(join(this.dir, t.id + "." + f), { force: true });
         t.title = ""; t.grants = []; t.missing = []; t.nonce = ""; t.hash = ""; delete t.context;
       }
-      old.revoked = true; old.name = ""; old.grants = []; old.urlId = ""; delete old.identity; delete old.pending; delete old.approvals; delete old.ask; delete old.hidden;
+      old.revoked = true; old.name = ""; old.grants = []; old.urlId = ""; delete old.identity; delete old.approvals; delete old.ask; delete old.hidden;
       this.save(); return "子用户已删除。";
     }
     const c = all.find(x => x.id === key);
@@ -378,8 +375,12 @@ export class Delegates {
       c.name = args[0]; this.save(); return "已改名为 " + inlineCode(c.name);
     }
     if (verb === "暂停" || verb === "撤销" || verb === "换址") {
-      this.stopAll(c); delete c.pending;
-      if (verb === "换址") { c.urlId = id(24); delete c.identity; this.save(); return url(c); }
+      this.stopAll(c);
+      if (verb === "换址") {
+        c.urlId = id(24); delete c.identity; this.save();
+        return "原链接和身份绑定已失效。此连接保留原有数据和权限，换人使用请新建连接。" +
+          (c.paused ? "连接仍暂停，恢复后才可接入。" : "") + "\n\n" + url(c);
+      }
       c.paused = true; c.revoked = verb === "撤销";
       if (c.revoked) { delete c.identity; c.urlId = ""; c.grants = []; delete c.approvals; delete c.ask; delete c.hidden; }
     } else if (verb === "恢复") { c.paused = false; c.failures = 0; }
@@ -435,4 +436,4 @@ const help = "每行代表一种用法，竖线分隔可选操作。\n\n" + code
   "/委派 任务 [连接ID]", "/委派 查看|记录 任务ID [页码]", "/委派 单次|始终|交付|取消|拒绝 任务ID",
 ].join("\n")) + "\n\n权限可用 " + inlineCode("memory preferences public:公共技能目录 skill:个人技能目录 project:只读项目 write:可写项目 personal:个人MCP mcp:公共MCP service:服务 vault:HTTP凭据 oauth:登录名") +
   "，另可申请 " + inlineCode(networkGrants.join(" ")) + "。" + networkWarning +
-  "长期授权只免审批，每次仍需选择。建议先预览依赖。隐藏同时阻止依赖使用，默认清除该项连接策略。暂停、隐藏、收回、默认、换址和撤销会取消未完成任务。";
+  "\n\n首次接入自动绑定 Access 账号。换址清除绑定，保留数据和权限。长期授权只免审批，每次仍需选择。建议先预览依赖。隐藏同时阻止依赖使用，默认清除该项连接策略。暂停、隐藏、收回、默认、换址和撤销会取消未完成任务。";
