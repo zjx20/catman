@@ -303,7 +303,9 @@ catman:
 
 - `service:mediacenter` 是权限名，`services` 是已有配置集合名。实际部署的音箱技能位于共享目录。为兼容旧文件头，控制面为 `public:catman-mediacenter` 补入这项依赖，并为委派提供示例中的默认地址。已登记的同名服务优先，`adminOnly: true` 可禁止委派。迁移共享技能时请把声明写入实际 `SKILL.md`。控制面检查绑定存在性，不在发现时发探测请求。
 - 常规服务走 `/api/runtime/services/名称/路径`。Worker 只向控制面提供运行时令牌，代理固定上游地址、校验路径和允许的方法、过滤请求头、拒绝重定向。音箱 `mc` 关闭了系统代理，单独用 `MC_URL` 经回环入口转入同一服务代理。单独授权音箱不会注入通用 HTTP 代理。
-- 广泛联网仅在明确批准后设置 `HTTP_PROXY` 和 `HTTPS_PROXY`，经 Worker 回环和本次任务独享的 Unix socket 代理。公网按解析结果检查并固定连接地址。当前部署的 `network:internal` 映射到 Docker 的 `mynet`，按任务启动时容器名和 IPv4 校验并复核 DNS，排除控制容器、`catman-*` 和 `catwalk`。这项映射不应出现在技能依赖中。
+- 广泛联网仅在明确批准后设置 `HTTP_PROXY` 和 `HTTPS_PROXY`，经 Worker 回环和本次任务独享的 Unix socket 代理。网络出口由控制面选择，任务不能指定。
+- `network:internet` 通过控制面可达的 `catwalk:1088` HTTP 代理发送 HTTP 80 和 HTTPS CONNECT 443。目标域名由出口解析，不使用本机 DNS 或 `NO_PROXY`，代理不可用时不回退直连。控制面拒绝非公网 IP 字面量、单标签主机名和常见本地域名。控制面看不到远端 DNS 结果，域名解析后的地址限制由出口负责。部署时要考虑出口能否访问服务端内网。
+- `network:internal` 映射到 Docker 的 `mynet`，按任务启动时容器名和 IPv4 校验并复核 DNS，排除控制容器、`catman-*` 和 `catwalk`。获批的内网容器请求不经公网出口。这项映射不应出现在技能依赖中。
 - Worker 始终留在 `catman-delegates`。模型和已授权服务代理仍可工作。代理不提供 UDP 或任意局域网访问。通用代理和音箱回环入口每任务最多同时 16 条连接，每分钟 120 次请求或隧道建立。CONNECT 只限制终点，无法限制隧道内容。注意受信任的服务自身也可能具备转发能力。
 
 ## 客户端协议与故障处理

@@ -4,7 +4,7 @@ import { once } from "node:events";
 export const proxyPort = 18792;
 export const proxyOrigin = "http://127.0.0.1:" + proxyPort;
 
-// 只在 Worker 回环地址提供标准代理入口。权限校验与目标地址解析均留在控制面。
+// 只在 Worker 回环地址提供标准代理入口。控制面校验权限并选择出口，公网域名在出口解析。
 export async function startDelegateProxy(socketPath: string, port = proxyPort) {
   const proxy = createServer(client => {
     const remote = connect(socketPath);

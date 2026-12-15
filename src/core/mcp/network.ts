@@ -22,6 +22,7 @@ export function networkPeers(list: string, control: string) {
 
 type Resolve = (host: string) => Promise<string[]>;
 const resolve: Resolve = async host => (await lookup(host, { all: true })).map(r => r.address);
+const catwalk = { host: "catwalk", port: 1088 };
 
 export async function networkTarget(url: URL, grants: readonly string[], peers: ReadonlyMap<string, string>, dns = resolve) {
   if (url.username || url.password || url.hash || !["http:", "https:"].includes(url.protocol)) throw Error();
@@ -32,14 +33,18 @@ export async function networkTarget(url: URL, grants: readonly string[], peers: 
   if (peer) {
     // 再核对名称解析，避免容器重建后继续访问已被复用的 IP。
     if (!grants.includes("network:internal") || !(await dns(host)).includes(peer)) throw Error();
-    return { address: peer, port };
+    return { kind: "internal" as const, host: peer, port };
   }
-  if (!grants.includes("network:internet") || url.port || (!isIP(host) && !host.includes("."))) throw Error();
-  const addresses = isIP(host) ? [host] : await dns(host);
-  if (!addresses.length) throw Error();
-  for (const address of addresses) requirePublicAddress(address);
-  // 连接使用已校验的地址，不允许 HTTP 库再次解析域名。
-  return { address: addresses.find(isIPv4) ?? addresses[0]!, port };
+  if (!grants.includes("network:internet") || url.port) throw Error();
+  // 只把规范化的公网目标交给 Catwalk。域名由出口解析，不能用本机 DNS 预查或回退直连。
+  if (isIP(host)) requirePublicAddress(host);
+  else {
+    const domain = host.replace(/\.$/, "");
+    if (domain.length > 253 || !domain.includes(".") ||
+        /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa|localdomain)$/.test(domain) ||
+        !domain.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) throw Error();
+  }
+  return { kind: "internet" as const, authority: url.hostname + ":" + port };
 }
 
 function headers(input: IncomingHttpHeaders) {
@@ -53,7 +58,8 @@ function headers(input: IncomingHttpHeaders) {
 // 每个任务单独的 Unix socket，仅挂入该 Worker 的只读投影。没有宿主监听端口或可转交的代理口令。
 export async function openNetwork(projection: string, scope: Delegation, peers: ReadonlyMap<string, string>,
   current: () => Delegation | undefined,
-  media?: (req: IncomingMessage, res: ServerResponse, path: string) => Promise<void>) {
+  media?: (req: IncomingMessage, res: ServerResponse, path: string) => Promise<void>,
+  proxy = catwalk) {
   const grants = [...networkGrants,"service:mediacenter"].filter(g => scope.grants.includes(g));
   if (!grants.length || scope.signal?.aborted) throw Error("网络未授权");
   const sockets = new Set<Socket>();
@@ -90,9 +96,11 @@ export async function openNetwork(projection: string, scope: Delegation, peers: 
       }
       if (!/^http:\/\//i.test(raw)) throw Error();
       const url = new URL(raw);
-      const { address, port } = await target(url);
+      const route = await target(url);
       if (res.destroyed) return;
-      const upstream = request({ host: address, port, agent: false, method: req.method, path: url.pathname + url.search,
+      const endpoint = route.kind === "internet" ? { ...proxy, path: url.href } :
+        { host: route.host, port: route.port, path: url.pathname + url.search };
+      const upstream = request({ ...endpoint, agent: false, method: req.method,
         headers: { ...headers(req.headers), host: url.host, connection: "close" } }, reply => {
         reply.on("error", () => res.destroy());
         if (!reply.statusCode || reply.statusCode < 200 || reply.statusCode > 599) {
@@ -110,18 +118,43 @@ export async function openNetwork(projection: string, scope: Delegation, peers: 
     try {
       const raw = req.url ?? "";
       if (!/^(?:\[[\da-f:]+\]|[\w.-]+):\d{1,5}$/i.test(raw)) throw Error();
-      const { address, port } = await target(new URL("https://" + raw));
+      const route = await target(new URL("https://" + raw));
       if (client.destroyed) return;
-      const upstream = connect(port, address);
-      client.on("close", () => upstream.destroy());
-      upstream.on("error", () => client.destroy()).on("close", () => client.destroy());
-      upstream.setTimeout(15_000, () => upstream.destroy());
-      upstream.once("connect", () => {
+      const tunnel = (upstream: Socket, extra?: Buffer) => {
+        if (client.destroyed || !allowed()) { upstream.destroy(); client.destroy(); return; }
+        client.once("close", () => upstream.destroy());
+        upstream.on("error", () => client.destroy()).on("close", () => client.destroy());
         upstream.setTimeout(200_000);
+        upstream.once("timeout", () => upstream.destroy());
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (extra?.length) client.write(extra);
         if (head.length) upstream.write(head);
         client.pipe(upstream).pipe(client);
+      };
+      if (route.kind === "internal") {
+        const peer = connect(route.port, route.host);
+        client.once("close", () => peer.destroy());
+        peer.once("error", () => client.destroy()).setTimeout(15_000, () => peer.destroy());
+        peer.once("connect", () => tunnel(peer));
+        return;
+      }
+      // 独立构造 CONNECT，绝不透传 Worker 提供的认证头。上游确认后才向 Worker 应答。
+      const pending = request({ ...proxy, method: "CONNECT", path: route.authority,
+        headers: { host: route.authority }, agent: false });
+      const cancel = () => pending.destroy();
+      client.once("close", cancel);
+      const unavailable = () => {
+        if (!client.destroyed && !client.writableEnded)
+          client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      };
+      pending.once("error", unavailable);
+      pending.setTimeout(15_000, () => pending.destroy(new Error("代理连接超时")));
+      pending.once("connect", (reply, socket, extra) => {
+        client.off("close", cancel);
+        if (reply.statusCode !== 200) { socket.destroy(); unavailable(); return; }
+        tunnel(socket, extra);
       });
+      pending.end();
     } catch { client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); }
   });
   server.maxConnections = 16;

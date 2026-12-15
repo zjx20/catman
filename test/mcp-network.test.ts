@@ -11,23 +11,87 @@ import { networkPeers, networkTarget, openNetwork } from "../src/core/mcp/networ
 import { executionFixture } from "./helpers/execution.js";
 
 const internet = ["network:internet"], local = ["network:internal"];
-test("公网和 mynet 分开授权，拒绝混合解析、私网地址、网关和非成员", async () => {
+test("公网域名仅交给出口解析，拒绝私网地址、网关和非成员，内网仍复核 DNS", async () => {
   const peers = networkPeers("audio 172.18.0.9/16\ncatman 172.18.0.2/16\ncatwalk 172.18.0.3/16\nctrl 172.18.0.4/16", "ctrl");
   assert.deepEqual([...peers], [["audio","172.18.0.9"]]);
   const check = (url: string, grants: string[], answers: string[] = []) =>
     networkTarget(new URL(url), grants, peers, async () => answers);
-  assert.deepEqual(await check("https://www.example.org", internet, ["1.1.1.1"]), {address:"1.1.1.1",port:443});
-  assert.deepEqual(await check("http://audio:8080", local, ["172.18.0.9"]), {address:"172.18.0.9",port:8080});
+  assert.deepEqual(await networkTarget(new URL("https://docs.google.com"),internet,peers,
+    async () => assert.fail("公网域名不能由本机解析")), {kind:"internet",authority:"docs.google.com:443"});
+  assert.deepEqual(await check("http://1.1.1.1", internet), {kind:"internet",authority:"1.1.1.1:80"});
+  assert.deepEqual(await check("http://audio:8080", local, ["172.18.0.9"]), {kind:"internal",host:"172.18.0.9",port:8080});
   for (const url of ["http://localhost","http://127.1","http://[::1]","http://[::ffff:10.0.0.1]",
     "https://192.168.1.2","http://172.18.0.9", "http://169.254.169.254", "https://100.64.0.1",
-    "http://catwalk:1088","http://catman","https://example.org:8080","ftp://example.org"]) {
+    "http://catwalk:1088","http://catman","https://example.org:8080","ftp://example.org",
+    "http://catwalk.","https://host.docker.internal","https://x.localhost.","http://router.lan","https://printer.local",
+    "https://host.home.arpa","http://bad..example.org","http://user@example.org","https://[2001::1]"]) {
     await assert.rejects(check(url,[...local,...internet],["1.1.1.1"]));
   }
-  await assert.rejects(check("https://example.org", internet, ["1.1.1.1","10.0.0.2"]));
+  await assert.rejects(check("https://docs.google.com", local));
   await assert.rejects(check("http://audio", local, ["172.18.0.8"]));
   await assert.rejects(check("http://audio", internet, ["172.18.0.9"]));
   await assert.rejects(check("http://example.org", local, ["1.1.1.1"]));
   await assert.rejects(check("https://example.org", [], ["1.1.1.1"]));
+});
+
+test("公网 HTTP 和 CONNECT 只经固定代理，过滤认证头，代理拒绝及断开不回退直连", {timeout:8000}, async t => {
+  const dir = mkdtempSync(join(tmpdir(),"mcp-out-"));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const received: {url?:string; host?:string; leaked:boolean}[] = [];
+  const observe = (req: import("node:http").IncomingMessage) => received.push({
+    url:req.url,host:req.headers.host,
+    leaked:!!(req.headers["proxy-authorization"] || req.headers["x-catman-runtime"]),
+  });
+  const proxy = createServer((req,res) => { observe(req); res.end("proxy"); });
+  proxy.on("connect",(req,socket) => {
+    observe(req);
+    if (req.url === "deny.invalid:443") {
+      socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      return;
+    }
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\nhello");
+    socket.on("data", data=>socket.write(data));
+  });
+  proxy.listen(0,"127.0.0.1");
+  await once(proxy,"listening");
+  const addr = proxy.address(); assert.ok(addr && typeof addr !== "string");
+  const abort = new AbortController();
+  const scope = {parent:"alice",grants:internet,signal:abort.signal};
+  const stop = await openNetwork(dir,scope,new Map(),()=>scope,undefined,{host:addr.address,port:addr.port});
+  t.after(()=>{ stop(); proxy.closeAllConnections(); proxy.close(); });
+  const socketPath = join(dir,"network.sock");
+  const get = (path:string) => new Promise<[number|undefined,string]>((resolve,reject) => {
+    request({socketPath,path,agent:false,headers:{host:"wrong","proxy-authorization":"fake","x-catman-runtime":"fake"}},
+      res=>{ let body=""; res.on("data",b=>body+=b).on("end",()=>resolve([res.statusCode,body])); })
+      .on("error",reject).end();
+  });
+  async function tunnel(authority:string, until:string) {
+    const client=connect(socketPath);
+    t.after(()=>{client.destroy();});
+    client.write("CONNECT "+authority+" HTTP/1.1\r\nHost: wrong\r\nProxy-Authorization: fake\r\nX-Catman-Runtime: fake\r\n\r\nprobe");
+    let message="";
+    while (!message.includes(until)) message += (await once(client,"data"))[0].toString();
+    return {client,message};
+  }
+  assert.equal((await get("http://127.0.0.1/"))[0],403);
+  assert.match((await tunnel("private.local:443","\r\n\r\n")).message,/^HTTP\/1.1 403/);
+  assert.equal(received.length,0);
+  const path="http://public.invalid/doc?a=1&b=%2F";
+  assert.deepEqual(await get(path),[200,"proxy"]);
+  assert.match((await tunnel("deny.invalid:443","\r\n\r\n")).message,/^HTTP\/1.1 502/);
+  const result=await tunnel("docs.google.com:443","probe");
+  assert.match(result.message,/^HTTP\/1.1 200 .*\r\n\r\nhelloprobe$/);
+  assert.deepEqual(received,[
+    {url:path,host:"public.invalid",leaked:false},
+    {url:"deny.invalid:443",host:"deny.invalid:443",leaked:false},
+    {url:"docs.google.com:443",host:"docs.google.com:443",leaked:false},
+  ]);
+  proxy.close();
+  assert.equal((await get(path))[0],502);
+  assert.match((await tunnel("public.invalid:443","\r\n\r\n")).message,/^HTTP\/1.1 502/);
+  const done=once(result.client,"close");
+  abort.abort();
+  await done;
 });
 
 test("任务独享代理转发 HTTP 和 CONNECT，收回时切断在途连接", { timeout: 8000 }, async t => {
