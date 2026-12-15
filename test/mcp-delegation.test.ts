@@ -367,7 +367,7 @@ test("委派控制面拦截管理操作，只按名称代理授权服务与登�
   const f = executionFixture();
   t.after(() => f.cleanup());
   const key = "delegate:abc:worker";
-  const d = { parent: "alice", grants: ["mcp:search","personal:mail","oauth:mail","vault:foo"] };
+  const d = { parent: "alice", bindings: {"vault:foo":"v1"}, grants: ["mcp:search","personal:mail","oauth:mail","vault:foo"] };
   const p = f.contexts.paths(f.contexts.chat("alice"));
   writeFileSync(join(p.home,"mcp.json"), JSON.stringify({
     mail: { type:"http",url:"https://example.org/mcp",headers:{ Authorization:"top-secret" } },
@@ -387,7 +387,7 @@ test("委派控制面拦截管理操作，只按名称代理授权服务与登�
   const vault = {
     proxyCredential(owner: string, scope: string, name: string) {
       assert.deepEqual([owner,scope,name],["alice","me","foo"]);
-      return { delivery: { kind: "http", inject: "bearer" } };
+      return { revision: "v1", delivery: { kind: "http", inject: "bearer" } };
     },
     oauth: { manage(owner: string, name: string, input: unknown) {
       assert.deepEqual([owner,name,input],["alice","mail",{action:"status"}]);
@@ -410,6 +410,8 @@ test("委派控制面拦截管理操作，只按名称代理授权服务与登�
   assert.equal(await call("runtime/vault/proxy",{scope:"shared",name:"foo"}),403);
   assert.equal(await call("runtime/vault/proxy",{scope:"me",name:"bar"}),403);
   assert.equal(await call("runtime/vault/proxy",{scope:"me",name:"foo"}),200);
+  d.bindings["vault:foo"] = "stale";
+  assert.equal(await call("runtime/vault/proxy",{scope:"me",name:"foo"}),403);
   assert.equal(await call("runtime/vault/oauth/mail",{action:"logout"}),403);
   assert.equal(await call("runtime/vault/oauth/mail",{action:"status"}),200);
   assert.equal(await call("runtime/vault/oauth/other",{action:"status"}),403);

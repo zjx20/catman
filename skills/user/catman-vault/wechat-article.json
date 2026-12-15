@@ -1,0 +1,11 @@
+{
+  "name": "wechat-article",
+  "scope": "me",
+  "kind": "http",
+  "upstream": "https://api.weixin.qq.com/cgi-bin/stable_token",
+  "inject": "json-proxy",
+  "fields": [
+    { "name": "appid", "label": "AppID", "secret": false },
+    { "name": "secret", "label": "AppSecret" }
+  ]
+}

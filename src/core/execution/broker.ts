@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Agent, EnvHttpProxyAgent, ProxyAgent, request, type Dispatcher } from "undici";
 import { VaultMcpSessions } from "./vault-mcp.js";
 import { checkPersonalUpstream, publicUpstreamAgent } from "./vault-http.js";
-import { VaultError, type VaultSecret } from "./vault-store.js";
+import { jsonValues, VaultError, type HttpDelivery, type VaultSecret } from "./vault-store.js";
 import { dirname, join } from "node:path";
 import { writeJsonFileAtomic } from "../file-store.js";
 import type { RuntimeManager, RuntimeRecord } from "./runtime.js";
@@ -52,7 +52,7 @@ function classifyUpstreamError(error: unknown): BrokerUpstreamError {
 interface VaultForward {
   signal?: AbortSignal;
   validate: () => void;
-  jsonSecret?: { field: string; value: string };
+  jsonSecret?: Record<string,string>;
   mcp?: ReturnType<VaultMcpSessions["begin"]>;
   timeoutMs?: number;
 }
@@ -68,12 +68,22 @@ const VAULT_RESPONSE_HEADERS = new Set([
 ]);
 
 // JSON 注入只处理小型单对象。重建请求体，避免字符串替换、重复字段和解析错误泄露密钥。
-function injectJson(body: Buffer, field: string, value: string): Buffer {
+function injectJson(body: Buffer, values: Record<string,string>): Buffer {
   try {
     const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
-    if (!data || typeof data !== "object" || Array.isArray(data) || Object.hasOwn(data, field)) throw new Error();
-    return Buffer.from(JSON.stringify({ ...data, [field]: value }));
+    if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(values).some(field => Object.hasOwn(data, field))) throw new Error();
+    return Buffer.from(JSON.stringify({ ...data, ...values }));
   } catch { throw new VaultError("需要 UTF-8 JSON 对象，且不能提交由保险箱注入的字段"); }
+}
+
+// 公众号业务调用只能选择脚本已使用的固定接口，不能传入任意路径、上游或代理。
+const wechatRoot = "https://api.weixin.qq.com/cgi-bin/";
+const wechatActions = new Set(["material/add_material?type=image", "material/batchget_material", "media/uploadimg",
+  "draft/add", "draft/update", "draft/get", "draft/batchget"]);
+export function wechatPair(name: string, delivery: HttpDelivery) {
+  return name === "wechat-article" && delivery.upstream === wechatRoot + "stable_token" &&
+    (delivery.inject === "json-proxy" || delivery.inject === "json") &&
+    delivery.fields?.map(f => f.name).sort().join(",") === "appid,secret";
 }
 
 /** Secrets stay in the control plane. A worker gets permission to invoke a named service. */
@@ -256,18 +266,31 @@ export class CapabilityBroker {
       }, signal: d.signal } : undefined);
   }
 
-  async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void, personalTicket?: string): Promise<void> {
+  async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void, personalTicket?: string, signal?: AbortSignal): Promise<void> {
     const { delivery, value: secret } = credential;
     if (delivery.kind !== "http") throw new VaultError("需要 HTTP 代理凭据");
     if (!["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"].includes(req.method ?? "")) throw new VaultError("请求方法无效", 405);
     const target = new URL(delivery.upstream);
     if (!trustedNetwork) checkPersonalUpstream(target);
     const json = delivery.inject === "json" || delivery.inject === "json-proxy";
+    const action = req.headers["x-catman-wechat-action"];
+    if (action !== undefined) {
+      const token = req.headers["x-catman-wechat-access"];
+      if (!personalTicket || !wechatPair(credential.name, delivery) || delivery.inject !== "json-proxy" ||
+          req.headers["x-catman-vault-revision"] !== credential.revision || typeof action !== "string" || !wechatActions.has(action) ||
+          typeof token !== "string" || !/^[\x21-\x7e]{1,2048}$/.test(token)) throw new VaultError("公众号操作未授权", 403);
+      target.href = wechatRoot + action;
+      target.searchParams.set("access_token",token);
+    }
     if (json) {
       // 固定完整端点，不附加斜杠、子路径或查询参数。
       if (req.method !== "POST") throw new VaultError("JSON 注入仅支持 POST", 405);
       if (suffix || url.search) throw new VaultError("JSON 注入必须使用绑定的固定地址");
-      if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "") || req.headers["content-encoding"]) {
+      const upload = typeof action === "string" && (action === "media/uploadimg" || action === "material/add_material?type=image");
+      if (upload) {
+        if (!/^multipart\/form-data;\s*boundary=[a-zA-Z0-9_-]{1,70}$/i.test(req.headers["content-type"] ?? "") || req.headers["content-encoding"])
+          throw new VaultError("需要未压缩的图片表单", 415);
+      } else if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "") || req.headers["content-encoding"]) {
         throw new VaultError("JSON 注入只接受未压缩的 application/json", 415);
       }
     } else {
@@ -292,8 +315,8 @@ export class CapabilityBroker {
       if (!this.outboundProxy) throw new VaultError("未配置控制面出口代理", 503);
       dispatcher = this.fixedDispatcher ??= new ProxyAgent(this.outboundProxy);
     }
-    const vault: VaultForward = { validate };
-    if (json) vault.jsonSecret = { field: delivery.field!, value: secret };
+    const vault: VaultForward = { validate, signal };
+    if (json && action === undefined) vault.jsonSecret = jsonValues(credential);
     if (personalTicket && delivery.inject === "bearer" && req.method === "POST") {
       if (target.pathname.endsWith("/mcp")) {
         vault.mcp = this.vaultMcp.begin(req, headers, personalTicket, credential.revision, target);
@@ -331,7 +354,7 @@ export class CapabilityBroker {
         chunks.push(buf);
       }
       requestBody = Buffer.concat(chunks);
-      if (jsonSecret) requestBody = injectJson(requestBody, jsonSecret.field, jsonSecret.value);
+      if (jsonSecret) requestBody = injectJson(requestBody, jsonSecret);
     }
     vault?.validate();
     let response: Awaited<ReturnType<typeof request>>;

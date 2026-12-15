@@ -210,7 +210,9 @@ catman:
 
 内置 `public:webgrab` 声明了 `network:internet`。外部客户端只需在 `uses` 里选择技能，审批时会列出公网访问。委派环境下的 `plain` 和匿名 `jina` 走任务代理，不能使用共享浏览器凭据。
 
-共享技能 `public:wechat-article` 在部署目录的 `SKILL.md` 中声明 `requires: [vault:wechat-article]`，对应本人的 HTTP 绑定 `me/wechat-article`。绑定缺失或被隐藏时，外部客户端看不到这个技能。该权限只提供保险箱代理，不会挂载本人的公众号配置，也不包含访问微信其他接口的公网权限。
+共享技能 `public:wechat-article` 在部署目录的 `SKILL.md` 中声明 `requires: [vault:wechat-article]`，对应本人的 HTTP 绑定 `me/wechat-article`。绑定缺失或被隐藏时，外部客户端看不到这个技能。委派环境不会挂载本人的公众号配置。用[组合凭据](../skills/user/catman-vault/SKILL.md#组合凭据)把 `appid` 和 `secret` 绑定到微信的 `stable_token` 接口。管理员的个人 `json-proxy` 绑定可让获批任务使用指定出口。公众号双字段绑定允许脚本通过同一出口调用固定的素材和草稿接口，无需广泛内网权限。微信返回的短期令牌可由任务使用，若同时批准联网，需考虑令牌被用于其他操作的风险。
+
+控制面按父用户、绑定名和任务获批的凭据版本核验委派票据及代理请求。变更凭据后旧任务无法继续使用，新任务需重新审批。
 
 个人技能也可以依赖其他技能。下面的日报需要一个公共排版技能和父用户的只读项目。只有依赖均存在、未被隐藏且审批通过，才能启动。
 

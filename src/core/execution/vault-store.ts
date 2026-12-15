@@ -3,7 +3,7 @@ import { constants, closeSync, fstatSync, mkdirSync, openSync, readSync, readdir
 import { dirname, join } from "node:path";
 import { Decrypter, Encrypter, generateIdentity, identityToRecipient } from "age-encryption";
 import { tenantId } from "./contexts.js";
-import { vaultDelivery, VaultError, type HttpDelivery, type VaultDelivery, type VaultMetadata, type VaultSecret } from "./vault-delivery.js";
+import { jsonFields, vaultDelivery, VaultError, type HttpDelivery, type VaultDelivery, type VaultMetadata, type VaultSecret } from "./vault-delivery.js";
 
 export { vaultDelivery, VaultError, type HttpDelivery, type VaultDelivery, type VaultMetadata, type VaultSecret };
 export type VaultPurpose = "session" | "release" | "http" | "shared-http" | "oauth";
@@ -16,10 +16,15 @@ export function credentialName(value: unknown): string {
   return value;
 }
 
-export function httpDelivery(upstream: unknown, inject: unknown, field: unknown): HttpDelivery {
+export function httpDelivery(upstream: unknown, inject: unknown, field: unknown, fields?: unknown): HttpDelivery {
   const url = typeof upstream === "string" && upstream.length <= 2048 ? URL.parse(upstream) : null;
   if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new VaultError("请填写固定 HTTP(S) 上游地址，不含凭据、查询串或片段");
+  }
+  if (fields !== undefined) {
+    if (field !== undefined || (inject !== "json" && inject !== "json-proxy")) throw new VaultError("多字段仅适用于 JSON 注入，不能同时指定 field");
+    if (inject === "json-proxy" && url.protocol !== "https:") throw new VaultError("固定出口代理需要 HTTPS 上游");
+    return { kind: "http", upstream: url.href, inject, fields: jsonFields(fields) };
   }
   if (inject === "bearer") return { kind: "http", upstream: url.href, inject };
   if ((inject !== "header" && inject !== "query" && inject !== "json" && inject !== "json-proxy") || typeof field !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(field)) {
@@ -65,6 +70,18 @@ function writePrivate(path: string, content: string): void {
 }
 
 
+// 沿用原密文封装，只有带 fields 的 JSON 凭据在密文内部存储序列化对象。
+export function jsonValues(credential: VaultSecret): Record<string, string> {
+  const { delivery, value } = credential;
+  if (delivery.kind !== "http" || !["json", "json-proxy"].includes(delivery.inject)) throw new VaultError("需要 JSON 凭据");
+  if (!delivery.fields) return { [delivery.field!]: value };
+  const data = JSON.parse(value);
+  if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length !== delivery.fields.length ||
+      !delivery.fields.every(({name}) => Object.hasOwn(data, name) && typeof data[name] === "string" && data[name].trim()))
+    throw new VaultError("凭据字段不完整", 503);
+  return data;
+}
+
 export class VaultStore {
   private readonly saving = new Map<string, Promise<void>>();
   constructor(private readonly dataDir: string, private readonly keyDir: string) {}
@@ -82,7 +99,7 @@ export class VaultStore {
         || typeof value.revision !== "string" || !/^[a-f0-9-]{36}$/.test(value.revision)) throw new Error();
       const saved = value.delivery;
       const delivery = saved.kind === "http"
-        ? httpDelivery(saved.upstream, saved.inject, saved.field)
+        ? httpDelivery(saved.upstream, saved.inject, saved.field, saved.fields)
         : vaultDelivery(saved.kind, saved.kind === "env" ? saved.envName : undefined);
       return { ...value, delivery };
     } catch {
@@ -96,14 +113,18 @@ export class VaultStore {
   }
 
   async save(userKey: string, name: string, delivery: VaultDelivery, value: unknown, replace: boolean, purpose: VaultPurpose = "session"): Promise<void> {
-    if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 32 * 1024 || value.includes("\0")) {
-      throw new VaultError("凭据须为非空文本且不超过 32 KiB");
-    }
+    const multi = delivery.kind === "http" && delivery.fields !== undefined
+      ? httpDelivery(delivery.upstream, delivery.inject, delivery.field, delivery.fields) : undefined;
     if ((delivery.kind === "http") !== (purpose === "http" || purpose === "shared-http" || purpose === "oauth")) throw new VaultError("HTTP 凭据须独立保存");
-    if (delivery.kind === "http" && (delivery.inject === "header" || delivery.inject === "bearer") && /[^\x20-\x7e]/.test(value)) throw new VaultError("HTTP 请求头凭据须为可打印 ASCII 字符");
-    if (delivery.kind === "ssh") {
-      if (!/^-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----\r?\n/.test(value)) throw new VaultError("请上传受 ssh-add 支持的 SSH 私钥");
-      value = value.replace(/\r\n/g, "\n").replace(/\n*$/, "\n");
+    if (!multi) {
+      if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 32 * 1024 || value.includes("\0")) {
+        throw new VaultError("凭据须为非空文本且不超过 32 KiB");
+      }
+      if (delivery.kind === "http" && (delivery.inject === "header" || delivery.inject === "bearer") && /[^\x20-\x7e]/.test(value)) throw new VaultError("HTTP 请求头凭据须为可打印 ASCII 字符");
+      if (delivery.kind === "ssh") {
+        if (!/^-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----\r?\n/.test(value)) throw new VaultError("请上传受 ssh-add 支持的 SSH 私钥");
+        value = value.replace(/\r\n/g, "\n").replace(/\n*$/, "\n");
+      }
     }
     // 已轮换的 refresh_token 必须落盘，不能因为同一用户正在录入另一份密钥而丢失。
     while (this.saving.has(userKey)) {
@@ -115,6 +136,26 @@ export class VaultStore {
     try {
       const current = this.read(userKey, name, purpose);
       if (current && !replace) throw new VaultError("该凭据名已存在，须明确选择替换", 409);
+      if (multi) {
+        const names = multi.fields!.map(f => f.name);
+        if (!value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length ||
+            Object.keys(value).some(k => !names.includes(k))) throw new VaultError("请仅填写已定义的 JSON 字段，至少更新一项");
+        const data = { ...value } as Record<string, unknown>;
+        // 在同一把写锁下读取旧值。不可借保留字段把密钥移到其他地址、注入方式或字段名。
+        if (names.some(k => !Object.hasOwn(data,k))) {
+          const old = current?.delivery;
+          if (!replace || !current || old?.kind !== "http" || old.inject !== multi.inject || old.upstream !== multi.upstream)
+            throw new VaultError("请填齐所有字段。只有替换相同地址和注入方式的凭据时才可保留原值");
+          const prior = jsonValues(await this.decrypt(userKey, current, purpose));
+          for (const k of names) if (!Object.hasOwn(data,k) && Object.hasOwn(prior,k)) data[k] = prior[k];
+        }
+        if (names.some(k => !Object.hasOwn(data,k) || typeof data[k] !== "string" || !data[k].trim() || data[k].includes("\0")))
+          throw new VaultError("所有 JSON 字段均须为非空文本，新增字段不能留空");
+        const encoded = JSON.stringify(data);
+        if (Buffer.byteLength(encoded) > 32 * 1024) throw new VaultError("组合凭据总大小不能超过 32 KiB");
+        value = encoded;
+        delivery = multi;
+      }
       const path = join(this.keyDir, `${tenantId(userKey)}.age-key`);
       let identity = readPrivate(path, 1024);
       if (!identity) {

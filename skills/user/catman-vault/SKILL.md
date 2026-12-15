@@ -71,7 +71,7 @@ HTTP 默认使用 Bearer。也可在地址后写 `header 字段名` 或 `query �
 /runtime/bin/catman-vault enroll http me/issuer https://issuer.example.com/token json secret
 ```
 
-JSON 绑定只允许向录入的精确地址发 POST。客户端向代理根路径发送未压缩的 `application/json`（UTF-8 对象，最多 64 KiB），省略待注入的顶层字段，不拼接子路径或查询参数。用 Bearer 请求头发送代理票据。管理员可用 `json-proxy 字段名` 为固定 HTTPS 地址强制使用控制面的出口代理，忽略 `NO_PROXY`。代理未配置时请求失败。
+JSON 绑定只向录入的精确地址注入凭据。客户端向代理根路径发送未压缩的 `application/json`（UTF-8 对象，最多 64 KiB），省略待注入的顶层字段，不拼接子路径或查询参数。用 Bearer 请求头发送代理票据。管理员可用 `json-proxy 字段名` 为固定 HTTPS 地址强制使用控制面的出口代理，忽略 `NO_PROXY`。代理未配置时请求失败。
 
 上游响应会返回调用方。只绑定不会回显密钥的可信端点。若响应含短期令牌，仅在进程内使用，不输出令牌、响应原文或带令牌的 URL。
 
@@ -94,3 +94,23 @@ JSON 绑定只允许向录入的精确地址发 POST。客户端向代理根路�
 个人 Bearer 绑定支持 POST 到以 `/mcp` 结尾的地址。客户端在后续请求带回初始化得到的 `Mcp-Session-Id`，不要记录或跨客户端复用。控制面按运行环境、凭据版本和目标地址隔离上游会话。会话失效须重新初始化，先核对前次操作的结果，避免重复扣费。
 
 长时间等待的个人 Bearer POST 可设置 `X-Catman-Vault-Timeout`（1–600 秒），仅用于本次代理请求的响应头与数据空闲超时，不传给上游。客户端自身也要设置超时。
+
+## 组合凭据
+
+`json` 和 `json-proxy` 支持 1–16 个顶层字符串字段。命令末尾逐项填写字段名，手工录入页用逗号分隔。例如管理员的个人公众号绑定：
+
+```sh
+/runtime/bin/catman-vault enroll http me/wechat-article https://api.weixin.qq.com/cgi-bin/stable_token json-proxy appid secret
+```
+
+自定义输入框时使用下方[字段定义文件](wechat-article.json)。只能写定义，不能写任何凭据值。
+
+```sh
+/runtime/bin/catman-vault enroll --config /runtime/bin/skills/catman-vault/wechat-article.json
+```
+
+`fields` 数组每项需有 `name`，可指定 `label` 和布尔值 `secret`。所有值均加密保存，`secret: false` 仅让本人在录入时看清输入。默认隐藏输入。
+
+新建请填齐所有字段。替换须勾选「替换同名凭据」，至少填写一项。仅当名称、范围、上游完整地址和注入方式都一致时，留空可沿用原同名字段。原来只注入 `secret` 的公众号绑定可只补填 `appid`。不要在聊天里索取凭据或打开旧凭证文件。变更后委派需重新审批。
+
+公众号使用上述双字段固定出口时，`wechat-article` 脚本还可经同一出口调用预设的素材和草稿接口。业务请求只携带微信短期令牌，AppID 和 AppSecret 仅注入 `stable_token`。旧单字段模式仍由脚本提供 AppID。

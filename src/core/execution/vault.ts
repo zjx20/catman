@@ -18,7 +18,7 @@ interface Grant extends VaultMetadata {
   state: Decision;
 }
 interface Group extends VaultScope { authId: string; touchedAt: number; grants: Map<string, Grant> }
-const ENROLL_FIELDS = ["name", "kind", "envName", "scope", "upstream", "inject", "field"] as const;
+const ENROLL_FIELDS = ["name", "kind", "envName", "scope", "upstream", "inject", "field", "fields"] as const;
 type Preset = { name: string; scope?: "me" | "shared" } & VaultDelivery;
 interface Entry { userKey: string; expiresAt: number; saving: boolean; releaseName?: string; preset?: Preset }
 
@@ -95,15 +95,15 @@ export class VaultService {
   }
 
   private target(userKey: string, fields: Partial<Record<typeof ENROLL_FIELDS[number], unknown>>) {
-    const { name, kind, envName, upstream, inject, field, scope = kind === "http" ? "me" : undefined } = fields;
+    const { name, kind, envName, upstream, inject, field, fields: definitions, scope = kind === "http" ? "me" : undefined } = fields;
     const alias = credentialName(name);
     if (kind !== "http") {
-      if (scope !== undefined || upstream !== undefined || inject !== undefined || field !== undefined) {
+      if (scope !== undefined || upstream !== undefined || inject !== undefined || field !== undefined || definitions !== undefined) {
         throw new VaultError("代理配置仅用于 HTTP 凭据");
       }
       return { alias, delivery: vaultDelivery(kind, envName) };
     }
-    const delivery = httpDelivery(upstream, inject, field);
+    const delivery = httpDelivery(upstream, inject, field, definitions);
     if (scope !== "me" && scope !== "shared") throw new VaultError("请选择个人或全局共享");
     if (scope === "shared" && !this.opts.isAdmin?.(userKey)) throw new VaultError("仅管理员可配置全局 HTTP 凭据", 403);
     if (delivery.inject === "json-proxy" && !this.opts.isAdmin?.(userKey)) throw new VaultError("仅管理员可以指定控制面出口代理", 403);

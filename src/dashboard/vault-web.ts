@@ -39,15 +39,18 @@ const PAGE = `<!doctype html>
   <div id="http-fields" hidden>
     <div id="http-config">
       <label for="scope">使用范围</label>
-      <select id="scope"><option value="me">个人聊天和定时任务</option><option value="shared">全局共享（仅管理员可录入）</option></select>
+      <select id="scope"><option value="me">个人（可授权委派）</option><option value="shared">全局共享（仅管理员可录入）</option></select>
       <label for="upstream">上游 Base URL（可含固定路径）</label>
       <input id="upstream" type="url" maxlength="2048" placeholder="https://api.example.com/v1/">
       <label for="inject">密钥注入位置</label>
       <select id="inject"><option value="bearer">Authorization: Bearer</option><option value="header">指定请求头</option><option value="query">指定查询参数</option><option value="json">JSON 顶层字段（仅 POST 到固定地址）</option><option value="json-proxy">JSON 顶层字段（固定 HTTPS 地址，强制出口代理，仅管理员）</option></select>
       <div id="field-row" hidden><label for="field">字段名</label><input id="field" maxlength="96"></div>
     </div>
-    <label for="http-value">上游 API 密钥</label>
-    <input id="http-value" type="password" maxlength="32768" autocomplete="new-password">
+    <div id="single-http">
+      <label for="http-value">上游 API 密钥</label>
+      <input id="http-value" type="password" maxlength="32768" autocomplete="new-password">
+    </div>
+    <div id="json-inputs" hidden></div>
   </div>
   <label class="replace" id="release-row"><input id="release" type="checkbox"> 自进化发布专用（须先配置绑定）</label>
   <label class="replace" id="replace-row"><input id="replace" type="checkbox"> 替换同名凭据</label>
@@ -91,6 +94,45 @@ const kind = get("kind");
 const file = get("ssh-file");
 const envName = get("env-name");
 const value = get("value");
+let inputs = [];
+function renderFields(fields) {
+  const box = get("json-inputs");
+  box.replaceChildren();
+  inputs = fields.map(({name,label,secret}, index) => {
+    const input = document.createElement("input");
+    input.id = "credential-" + index;
+    input.type = secret === false ? "text" : "password";
+    input.autocomplete = "new-password";
+    input.autocapitalize = "off";
+    input.spellcheck = false;
+    input.maxLength = 32768;
+    const caption = document.createElement("label");
+    caption.htmlFor = input.id;
+    caption.textContent = label && label !== name ? label + " (" + name + ")" : name;
+    box.append(caption,input);
+    return { name, input };
+  });
+  const hint = document.createElement("p");
+  hint.textContent = "新建时请填齐。勾选替换后，留空保留同地址、同注入方式的同名字段。原值不会显示。";
+  box.append(hint);
+  box.hidden = !fields.length;
+  get("single-http").hidden = !!fields.length;
+  get("http-value").required = !fields.length && kind.value === "http";
+  if (fields.length) get("replace-row").hidden = false;
+  get("http-value").value = "";
+}
+function manualFields() {
+  if (prefilled) return;
+  const json = kind.value === "http" && ["json", "json-proxy"].includes(get("inject").value);
+  const field = get("field");
+  field.maxLength = json ? 1600 : 96;
+  field.placeholder = json ? "多个字段用逗号分隔，如 appid,secret" : "字段名";
+  const names = json ? field.value.split(/[,，]/).map(v => v.trim()) : [];
+  if (names.length > 1 && names.length <= 16 && names.every(n => /^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(n)) && new Set(names).size === names.length) {
+    if (names.join() !== inputs.map(v => v.name).join()) renderFields(names.map(name => ({ name })));
+  } else if (inputs.length) renderFields([]);
+}
+get("field").oninput = manualFields;
 const update = () => {
   const ssh = kind.value === "ssh";
   get("ssh-fields").hidden = !ssh;
@@ -98,12 +140,14 @@ const update = () => {
   get("env-fields").hidden = kind.value !== "env";
   get("http-fields").hidden = !http;
   get("upstream").disabled = !http;
-  get("upstream").required = get("http-value").required = http;
+  get("upstream").required = http;
+  get("http-value").required = http && !inputs.length;
   get("field-row").hidden = !http || get("inject").value === "bearer";
   get("field").required = !get("field-row").hidden;
   get("release").disabled = !ssh;
   if (!ssh) get("release").checked = false;
   envName.required = value.required = kind.value === "env";
+  if (!prefilled && (http || inputs.length)) manualFields();
 };
 if (releaseName) {
   get("alias").value = releaseName;
@@ -147,10 +191,11 @@ function showPreset(data) {
   for (const id of ["alias", "kind", "env-name", "scope", "upstream", "inject", "field", "release"]) get(id).disabled = true;
   row("凭据名", data.scope ? data.scope + "/" + data.name : data.name);
   if (data.kind === "http") {
-    row("使用范围", data.scope === "shared" ? "全局共享，所有用户均可调用" : "仅你的聊天和定时任务");
+    row("使用范围", data.scope === "shared" ? "全局共享，所有用户均可调用" : "个人聊天、定时任务及经你授权的委派任务");
     row("上游 Base URL", data.upstream);
     row("密钥注入位置", data.inject === "bearer" ? "Authorization: Bearer" :
-      (data.inject === "header" ? "请求头 " : data.inject === "json-proxy" ? "固定地址 POST 经出口代理注入 JSON 字段 " : data.inject === "json" ? "固定地址 POST 的 JSON 顶层字段 " : "查询参数 ") + data.field);
+      (data.inject === "header" ? "请求头 " : data.inject === "json-proxy" ? "固定地址 POST 经出口代理注入 JSON 字段 " : data.inject === "json" ? "固定地址 POST 的 JSON 顶层字段 " : "查询参数 ") + (data.fields ? data.fields.map(f => f.name).join(", ") : data.field));
+    if (data.fields) renderFields(data.fields);
   } else {
     row("交付方式", data.kind === "env" ? "环境变量 " + data.envName : "SSH agent");
   }
@@ -191,7 +236,8 @@ form.addEventListener("submit", async event => {
   try {
     const mode = kind.value;
     const secret = mode === "ssh" ? await readSshKey() : mode === "env" ? value.value : get("http-value").value;
-    const input = { token, value: secret };
+    const multi = mode === "http" && inputs.length > 0;
+    const input = { token, value: multi ? Object.fromEntries(inputs.filter(f => f.input.value !== "").map(f => [f.name,f.input.value])) : secret };
     if (!get("replace-row").hidden && get("replace").checked) input.replace = true;
     if (!prefilled) {
       input.name = get("alias").value;
@@ -202,7 +248,8 @@ form.addEventListener("submit", async event => {
         input.scope = get("scope").value;
         input.upstream = get("upstream").value;
         input.inject = get("inject").value;
-        if (input.inject !== "bearer") input.field = get("field").value;
+        if (multi) input.fields = inputs.map(f => ({ name: f.name }));
+        else if (input.inject !== "bearer") input.field = get("field").value;
       }
     }
     const data = await post(input);

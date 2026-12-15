@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import dns from "node:dns";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { writeFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +13,9 @@ import { runInNewContext } from "node:vm";
 import { Decrypter } from "age-encryption";
 import { CapabilityBroker } from "../src/core/execution/broker.js";
 import { tenantId } from "../src/core/execution/contexts.js";
-import { parseVaultArgs, runWithVaultCredentials } from "../src/core/execution/vault-cli.js";
+import { enrollmentArgs, parseVaultArgs, runWithVaultCredentials } from "../src/core/execution/vault-cli.js";
 import { VaultMcpSessions } from "../src/core/execution/vault-mcp.js";
-import { VaultStore } from "../src/core/execution/vault-store.js";
+import { jsonValues, VaultStore } from "../src/core/execution/vault-store.js";
 import { VaultService } from "../src/core/execution/vault.js";
 import { TurnTokens } from "../src/core/turn-tokens.js";
 import { ExecutionApi } from "../src/dashboard/api-execution.js";
@@ -242,6 +243,10 @@ test("聊天 CLI 预填 HTTP 后仅向本人发链接，录入页展示固定配
     const config = vault.preview({ token: preset.token, preview: true });
     assert.deepEqual(config, { kind: "http", scope: "shared", name: "cf", upstream, inject: "json-proxy", field: "secret" });
     assert.match(script, /固定地址 POST 经出口代理注入 JSON 字段/);
+    await cli(chat.token, "json-proxy", "appid", "secret");
+    const pair = prefilledLink(f.notices.at(-1)!);
+    assert.deepEqual(vault.preview({token:pair.token}), { kind:"http", scope:"shared", name:"cf", upstream, inject:"json-proxy",
+      fields:[{name:"appid"},{name:"secret"}] });
   } finally { await close(control); await close(web); await broker.close(); execution.cleanup(); f.clean(); }
 });
 
@@ -666,6 +671,23 @@ test("个人 JSON 绑定只向完整端点 POST，聊天和 cron 都能换取令
       assert.equal((await fetch(base + config.path, { headers })).status, 405);
       assert.equal(calls.length, before);
     }
+    const fields = [{name:"appid",label:"AppID",secret:false},{name:"secret"}];
+    const pair = {field:undefined,fields,value:{appid:"fixture-id"},replace:true};
+    await enroll(alice.userKey,pair);
+    for (const r of [chat, cron]) {
+      const issued = await fetch(base + "/api/runtime/vault/proxy", {method:"POST",
+        headers:{"x-catman-runtime":r.token},body:JSON.stringify({scope:"me",name:"demo"})});
+      const config = await issued.json() as {ticket:string;path:string;delivery:object};
+      assert.deepEqual(config.delivery,{kind:"http",upstream:endpoint,inject:"json",fields});
+      assert.doesNotMatch(JSON.stringify(config),/fixture-id|fixture-密钥/);
+      const post = (data:object) => fetch(base+config.path,{method:"POST",body:JSON.stringify(data),
+        headers:{authorization:"Bearer "+config.ticket,"content-type":"application/json"}});
+      const n = calls.length;
+      for (const key of ["secret","appid"]) assert.equal((await post({[key]:null})).status,400);
+      assert.equal(calls.length,n);
+      assert.equal((await post({refresh:false})).status,200);
+      assert.deepEqual(JSON.parse(calls.at(-1)!.body),{appid:"fixture-id",secret:value,refresh:false});
+    }
   } finally { await close(control); await close(upstream); await broker.close(); execution.cleanup(); f.clean(); }
 });
 
@@ -790,4 +812,139 @@ test("保险箱 MCP 会话有容量和空闲限制，拒绝异常响应和迟到
   assert.doesNotThrow(() => begin(second));
   now += 30 * 60_000;
   assert.throws(() => begin(second), /过期/);
+});
+
+test("JSON 组合凭据支持声明文件、单字段补录及轮换，同名字段不能随地址迁移", async t => {
+  const f = fixture();
+  t.after(f.clean);
+  const vault = new VaultService({store:f.store,origin,notify(){},isAdmin:()=>true,
+    notifyEnrollment:async (_,msg)=>{f.notices.push(msg);}});
+  const owner = alice.userKey;
+  const base = {name:"wechat-article",kind:"http",scope:"me",upstream:"https://api.weixin.qq.com/cgi-bin/stable_token",inject:"json-proxy"};
+  const fields = [{name:"appid",label:"AppID",secret:false},{name:"secret",label:"AppSecret"}];
+  const def = {...base,fields};
+  const file = join(f.root,"definition.json");
+  writeFileSync(file,JSON.stringify(def));
+  assert.deepEqual(enrollmentArgs(["--config",file]),def);
+  for (const bad of [{value:"forbidden"}, {fields:[{name:"a",value:"forbidden"}]}, {fields:[]},
+    {fields:[{name:"constructor"}]}, {fields:[{name:"a"},{name:"a"}]}, {fields:[{name:"a",secret:"false"}]},
+    {fields:[{name:"nested.id"}]}, {fields:[{name:"a",label:"\n"}]}, {inject:"header"},{field:"extra"}]) {
+    writeFileSync(file,JSON.stringify({...def,...bad}));
+    assert.throws(()=>enrollmentArgs(["--config",file]),/配置文件/);
+    await assert.rejects(vault.sendPrefilledLink(owner,{...def,...bad}));
+  }
+  assert.equal(f.notices.length,0);
+  const old = "fixture-previous-key";
+  await vault.enroll({...base,token:new URL(vault.entryLink(owner)).hash.slice(1),field:"secret",value:old});
+  const binding = () => vault.proxyCredential(owner,"me",base.name);
+  const first = binding();
+  await vault.sendPrefilledLink(owner,def);
+  const {token} = prefilledLink(f.notices.at(-1)!);
+  assert.deepEqual(vault.preview({token}),def);
+  const value = {appid:"fixture-app-id"};
+  await assert.rejects(vault.enroll({token,value}),/替换/);
+  await assert.rejects(vault.enroll({token,value:{},replace:true}));
+  await assert.rejects(vault.enroll({token,value:{...value,unknown:"x"},replace:true}));
+  await assert.rejects(vault.enroll({token,value:{appid:""},replace:true}));
+  await vault.enroll({token,value,replace:true});
+  assert.notEqual(binding().revision,first.revision);
+  await assert.rejects(first.decrypt(),/变更/);
+  const raw = readFileSync(join(f.data,tenantId(owner),"http",base.name+".json"),"utf8");
+  assert.doesNotMatch(raw+f.notices.join(""),/fixture-previous-key|fixture-app-id/);
+  assert.deepEqual(jsonValues(await binding().decrypt()),{...value,secret:old});
+  const update = (override:object) => vault.enroll({...def,token:new URL(vault.entryLink(owner)).hash.slice(1),
+    replace:true,value:{secret:"new-key"},...override});
+  await assert.rejects(update({upstream:"https://elsewhere.invalid/"}),/填齐/);
+  await assert.rejects(update({inject:"json"}),/填齐/);
+  await assert.rejects(update({scope:"shared"}),/填齐/);
+  await update({});
+  assert.deepEqual(jsonValues(await binding().decrypt()),{...value,secret:"new-key"});
+});
+
+test("委派公众号固定出口绑定账号摘要和版本，只转发预定端点，撤权后不发请求",async t=>{
+  const f=fixture(), ex=executionFixture();
+  const {RuntimeManager}=await import("../src/core/execution/runtime.js");
+  const parent=alice.userKey;
+  const isAdmin=(user:string)=>user===parent;
+  const vault=new VaultService({store:f.store,origin,notify(){},isAdmin});
+  const name="wechat-article", appid="fixture-app-id";
+  const enroll=()=>vault.enroll({token:new URL(vault.entryLink(parent)).hash.slice(1),kind:"http",scope:"me",name,
+    upstream:"https://api.weixin.qq.com/cgi-bin/stable_token",inject:"json-proxy",fields:[{name:"appid"},{name:"secret"}],
+    replace:true,value:{appid,secret:"fixture-app-secret"}});
+  await enroll();
+  const revision=vault.proxyCredential(parent,"me",name).revision;
+  const d={parent,grants:["vault:"+name],bindings:{["vault:"+name]:revision}};
+  const mgr=new RuntimeManager(ex.config,ex.contexts,{...ex.options,delegation:()=>d,
+    docker:async (a,e)=>a[0]==="network"?"true":ex.options.docker(a,e)});
+  const hits:string[]=[];
+  const proxy=createServer();
+  proxy.on("connect",(req,socket)=>{hits.push(req.url!);socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");});
+  const uri=await listen(proxy),old=process.env;
+  process.env={...old,https_proxy:uri,HTTPS_PROXY:uri};
+  const broker=new CapabilityBroker(join(f.root,"tools.json"),mgr,isAdmin);
+  process.env=old;
+  const api=new ExecutionApi({...ex,runtimes:mgr,vault,broker,turns:new TurnTokens(),isAdmin});
+  const control=createServer((req,res)=>{void api.handle(req,res,new URL(req.url!,"http://localhost"),false);});
+  const base=await listen(control);
+  t.after(async()=>{await close(control);await close(proxy);await broker.close();mgr.close();ex.cleanup();f.clean();});
+  const r=await mgr.ensure(ex.contexts.chat("delegate:abc:worker"));
+  const issue=()=>fetch(base+"/api/runtime/vault/proxy",{method:"POST",headers:{"x-catman-runtime":r.token},body:JSON.stringify({scope:"me",name})});
+  const cfg=await (await issue()).json() as {account:string;revision:string;ticket:string;path:string};
+  assert.equal(cfg.account,createHash("sha256").update(appid).digest("hex").slice(0,16));
+  assert.equal(cfg.revision,revision);
+  assert.doesNotMatch(JSON.stringify(cfg),/fixture-app/);
+  const post=(action?:string,rev=revision)=>fetch(base+cfg.path,{method:"POST",headers:{authorization:"Bearer "+cfg.ticket,
+    "content-type":"application/json","x-catman-vault-revision":rev,...(action?{"x-catman-wechat-action":action,"x-catman-wechat-access":"fake-token"}:{})},body:"{}"});
+  for(const action of ["draft/delete","https://bad.invalid/","draft/get?x=1"]) assert.equal((await post(action)).status,403);
+  assert.equal((await post("draft/get","stale")).status,409);
+  assert.equal(hits.length,0);
+  assert.equal((await post()).status,502);
+  assert.equal((await post("draft/get")).status,502);
+  assert.deepEqual(hits,["api.weixin.qq.com:443","api.weixin.qq.com:443"]);
+  await enroll();
+  assert.equal((await issue()).status,403);
+  assert.equal((await post()).status,403);
+  assert.equal(hits.length,2);
+});
+
+test("保险箱录入页按字段生成输入框，保留已有密钥不回显，预填字段不可改", async t => {
+  const f = fixture();
+  const vault = new VaultService({ store:f.store, origin, notify(){},
+    notifyEnrollment: async (_,msg) => { f.notices.push(msg); } });
+  const web = createVaultWeb(vault);
+  const base = await listen(web);
+  t.after(async () => { await close(web); f.clean(); });
+  const def = {kind:"http", scope:"me", name:"pair", upstream:"https://api.example.invalid/token", inject:"json"};
+  await vault.enroll({...def,token:new URL(vault.entryLink(alice.userKey)).hash.slice(1),field:"secret",value:"old-value"});
+  await vault.sendPrefilledLink(alice.userKey,{...def,fields:[{name:"appid",label:"AppID",secret:false},{name:"secret"}]});
+  const {hash,token} = prefilledLink(f.notices.at(-1)!);
+  const script = await fetch(base+"/vault/enroll.js").then(res=>res.text());
+  const sent: unknown[] = [];
+  const elements: {id:string; type:string; value:string; textContent:string}[] = [];
+  let submit!: () => Promise<void>;
+  const nodes: Record<string,object> = {
+    enroll: { reset(){}, addEventListener(_:string, fn:(e:{preventDefault(): void})=>Promise<void>) {
+      submit = () => fn({preventDefault(){}});
+    } },
+    kind: {value:"ssh",addEventListener(){}}, summary: {append(){}},
+    "json-inputs": {replaceChildren(){},append(...els: typeof elements) { elements.push(...els); }},
+  };
+  await runInNewContext(script,{
+    location:{hash,pathname:"/vault/enroll"}, history:{replaceState(){}},
+    document:{getElementById:(id:string)=>(nodes[id]??={}),createElement:()=>({value:""})},
+    fetch:async(path:string,init:RequestInit)=>{
+      sent.push(JSON.parse(String(init.body)));
+      const response = await fetch(base+path,{...init,headers:{...init.headers,origin}});
+      assert.doesNotMatch(await response.clone().text(),/old-value|new-app/);
+      return response;
+    },
+  });
+  const inputs = elements.filter(el=>el.id);
+  assert.deepEqual(inputs.map(el=>[el.type,el.value]),[["text",""],["password",""]]);
+  assert.equal(elements[0]!.textContent,"AppID (appid)");
+  inputs[0]!.value="new-app";
+  Object.assign(nodes.replace!,{checked:true});
+  await submit();
+  assert.deepEqual(sent,[{token,preview:true},{token,replace:true,value:{appid:"new-app"}}]);
+  assert.deepEqual(jsonValues(await vault.proxyCredential(alice.userKey,"me","pair").decrypt()),{appid:"new-app",secret:"old-value"});
 });

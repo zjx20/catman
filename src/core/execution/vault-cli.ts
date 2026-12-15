@@ -1,29 +1,49 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, statSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { constants } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { vaultDelivery, type VaultSecret } from "./vault-delivery.js";
+import { jsonFields, vaultDelivery, type VaultSecret } from "./vault-delivery.js";
 
 const USAGE = [
   "catman-vault enroll ssh NAME",
   "catman-vault enroll env NAME ENV_VAR",
-  "catman-vault enroll http me/NAME|shared/NAME BASE_URL [bearer|header FIELD|query FIELD|json FIELD|json-proxy FIELD]",
+  "catman-vault enroll http me/NAME|shared/NAME BASE_URL [bearer|header FIELD|query FIELD|json FIELD …|json-proxy FIELD …]",
+  "catman-vault enroll --config FILE.json",
   "catman-vault proxy me/NAME|shared/NAME --base-url-env VAR [--api-key-env VAR] -- COMMAND [ARG …]",
   "catman-vault ask --auth-id ID --credential NAME [--auth-kind ssh|env] [--env-name NAME]",
   "catman-vault status --auth-id ID",
   "catman-vault use --auth-id ID --credential NAME [--credential NAME …] -- COMMAND [ARG …]",
 ].join("\n");
 
-function enrollmentArgs(args: string[]) {
+export function enrollmentArgs(args: string[]) {
+  if (args[0] === "--config") {
+    if (args.length !== 2) throw new Error(USAGE);
+    try {
+      const path = args[1]!;
+      const file = statSync(path);
+      if (!file.isFile() || file.size > 32768) throw new Error();
+      const data = JSON.parse(readFileSync(path, "utf8"));
+      if (Object.keys(data).some(k => !["name","scope","kind","upstream","inject","fields"].includes(k)) ||
+          data.kind !== "http" || !["json","json-proxy"].includes(data.inject) ||
+          !["me","shared"].includes(data.scope) || typeof data.name !== "string" || typeof data.upstream !== "string")
+        throw new Error();
+      return { ...data, fields: jsonFields(data.fields) };
+    } catch { throw new Error("请提供仅含 HTTP JSON 字段定义的配置文件，不要写入凭据值"); }
+  }
   const [kind, name, target, inject = "bearer", field] = args;
-  if (!name || args.length > 5) throw new Error(USAGE);
+  if (!name) throw new Error(USAGE);
   if (kind === "ssh" && args.length === 2) return { kind, name };
   if (kind === "env" && target && args.length === 3) return { kind, name, envName: target };
   const binding = /^(me|shared)\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$/.exec(name);
   if (kind !== "http" || !binding || !target) throw new Error(USAGE);
   if (inject === "bearer" ? field !== undefined : !["header", "query", "json", "json-proxy"].includes(inject) || !field) throw new Error(USAGE);
+  if (args.length > 5) {
+    if (inject !== "json" && inject !== "json-proxy") throw new Error(USAGE);
+    return { kind, scope: binding[1], name: binding[2], upstream: target, inject,
+      fields: jsonFields(args.slice(4).map(name => ({ name }))) };
+  }
   return { kind, scope: binding[1], name: binding[2], upstream: target, inject, field };
 }
 

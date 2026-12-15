@@ -1,18 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { mkdirSync, openSync, closeSync, copyFileSync, constants } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { Config } from "../config.js";
 import type { ContextStore } from "../core/execution/contexts.js";
 import type { RuntimeManager } from "../core/execution/runtime.js";
-import { BrokerUpstreamError, type CapabilityBroker, type SharedTools } from "../core/execution/broker.js";
+import { wechatPair, BrokerUpstreamError, type CapabilityBroker, type SharedTools } from "../core/execution/broker.js";
 import { isCodexBrokerPath } from "../core/execution/codex-broker.js";
 import type { TurnTokens } from "../core/turn-tokens.js";
 import type { VaultReleasePush } from "../core/execution/vault-release-push.js";
 import type { VaultService } from "../core/execution/vault.js";
 import { checkProxyPath, HTTP_PROXY_ROOT, proxyCaller, proxyTicket } from "../core/execution/vault-http.js";
-import { VaultError } from "../core/execution/vault-store.js";
+import { jsonValues, VaultError } from "../core/execution/vault-store.js";
 import type { OpsManager } from "../core/execution/ops.js";
 import { BUILTIN_ADMIN_USER_KEY } from "../core/identity.js";
 import { formatPrepareReport, readPrepareTail } from "../core/prepare-report.js";
@@ -31,6 +31,11 @@ function vaultOwner(d: Delegation | undefined, user: string, scope: string, name
   return d.parent;
 }
 
+function checkVaultVersion(d: Delegation | undefined, name: string, revision: string) {
+  if (d && (!revision || d.bindings?.["vault:" + name] !== revision))
+    throw new VaultError("委派凭据已变更，请重新授权", 403);
+}
+
 export class ExecutionApi {
   private preparing = false;
   private readonly notifyHits = new Map<string, number[]>();
@@ -46,16 +51,23 @@ export class ExecutionApi {
         const grant = delegated(runtime.userKey) ? this.opts.runtimes.delegation(runtime) : undefined;
         const owner = vaultOwner(grant, runtime.userKey, scope, name);
         const binding = vault.proxyCredential(owner, scope, name);
+        checkVaultVersion(grant, name, binding.revision);
+        const expected = req.headers["x-catman-vault-revision"];
+        if (expected !== undefined && expected !== binding.revision) throw new VaultError("凭据已变更，请重新请求", 409);
         if (native && (native.inject !== binding.delivery.inject || native.field !== binding.delivery.field)) {
           throw new VaultError("票据字段不匹配", 401);
         }
         const secret = await binding.decrypt();
-        const trustedNetwork = !grant && (scope === "shared" || this.opts.isAdmin(runtime.userKey));
+        // 仅允许已批准、绑定版本匹配的管理员固定 HTTPS 出口。不继承管理员的其他内网权限。
+        const trustedNetwork = grant
+          ? binding.delivery.inject === "json-proxy" && this.opts.isAdmin(owner)
+          : scope === "shared" || this.opts.isAdmin(runtime.userKey);
         await this.opts.broker.vaultProxy(req, res, url, suffix, secret, trustedNetwork, () => {
           if (!this.opts.runtimes.resolve(runtime.token)) throw new VaultError("运行环境已回收", 401);
           if (vault.proxyCredential(owner, scope, name).revision !== binding.revision) throw new VaultError("凭据已更新，请重新请求", 409);
-          if (scope === "me" && !this.opts.isAdmin(runtime.userKey) && trustedNetwork) throw new VaultError("代理权限已变更", 403);
-        }, scope === "me" ? proxyTicket(runtime, scope, name) : undefined);
+          if (grant) checkVaultVersion(this.opts.runtimes.delegation(runtime), name, binding.revision);
+          if (scope === "me" && !this.opts.isAdmin(owner) && trustedNetwork) throw new VaultError("代理权限已变更", 403);
+        }, scope === "me" ? proxyTicket(runtime, scope, name) : undefined, grant?.signal);
       } catch (error) {
         if (res.headersSent) res.destroy();
         else json(res, error instanceof VaultError || error instanceof BrokerUpstreamError ? error.status : 502,
@@ -151,9 +163,21 @@ export class ExecutionApi {
             }
             if (verb === "proxy") {
               const { scope, name } = await body(req);
-              if (grant) runtimes.delegation(runtime);
-              const { delivery } = vault.proxyCredential(vaultOwner(grant, runtime.userKey, scope, name), scope, name);
-              json(res, 200, { path: HTTP_PROXY_ROOT + scope + "/" + name + "/", ticket: proxyTicket(runtime, scope, name),
+              const live = runtimes.delegation(runtime);
+              const owner = vaultOwner(live, runtime.userKey, scope, name);
+              const binding = vault.proxyCredential(owner, scope, name);
+              const { delivery, revision } = binding;
+              checkVaultVersion(live, name, revision);
+              let account: string | undefined;
+              if (scope === "me" && wechatPair(name, delivery)) {
+                // 与旧版脚本的草稿回执目录一致。只给账号摘要，不回传任何原值。
+                const fields = jsonValues(await binding.decrypt());
+                if (!runtimes.resolve(runtime.token) || vault.proxyCredential(owner,scope,name).revision !== revision)
+                  throw new VaultError("运行环境或凭据已变更", 409);
+                checkVaultVersion(runtimes.delegation(runtime), name, revision);
+                account = createHash("sha256").update(fields.appid!).digest("hex").slice(0,16);
+              }
+              json(res, 200, { ...(account ? { account, revision } : {}), path: HTTP_PROXY_ROOT + scope + "/" + name + "/", ticket: proxyTicket(runtime, scope, name),
                 ...(delivery.inject === "json" || delivery.inject === "json-proxy" ? { delivery } : {}) });
               return true;
             }
