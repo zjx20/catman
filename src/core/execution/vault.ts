@@ -1,3 +1,4 @@
+import type { SshTarget } from "./vault-delivery.js";
 import { OAuthVault } from "./vault-oauth.js";
 import { randomBytes } from "node:crypto";
 import { checkPersonalUpstream } from "./vault-http.js";
@@ -21,6 +22,12 @@ interface Group extends VaultScope { authId: string; touchedAt: number; grants: 
 const ENROLL_FIELDS = ["name", "kind", "envName", "scope", "upstream", "inject", "field", "fields"] as const;
 type Preset = { name: string; scope?: "me" | "shared" } & VaultDelivery;
 interface Entry { userKey: string; expiresAt: number; saving: boolean; releaseName?: string; preset?: Preset }
+
+function sshLabel(target: SshTarget): string {
+  const host = target.host.includes(":") ? `[${target.host}]` : target.host;
+  const verification = target.trustAlways ? "**始终信任，不校验服务器身份**" : `校验指纹 ${inlineCode(target.fingerprint)}`;
+  return `SSH 默认目标 ${inlineCode(`${target.user}@${host}:${target.port}`)}，${verification}`;
+}
 
 function groupId(value: unknown): string {
   if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(value)) {
@@ -152,13 +159,18 @@ export class VaultService {
   }
 
   async enroll(input: unknown): Promise<{ name: string; delivery: VaultMetadata["delivery"]; purpose?: "release"; scope?: "me" | "shared" }> {
-    const fields = object(input, ["token", "value", "replace", "purpose", ...ENROLL_FIELDS]);
+    const fields = object(input, ["token", "value", "replace", "purpose", "target", ...ENROLL_FIELDS]);
     const { token, value, replace, purpose } = fields;
     if (typeof token !== "string") throw new VaultError("录入链接已失效，请在 Catman 重新申请", 404);
     const entry = this.entry(token);
-    if (entry.preset) object(input, ["token", "value", "replace"]);
+    if (entry.preset) object(input, ["token", "value", "replace", "target"]);
     if (replace !== undefined && typeof replace !== "boolean") throw new VaultError("替换参数无效");
-    const { alias, delivery, scope } = this.target(entry.userKey, entry.preset ?? fields);
+    const { alias, delivery: base, scope } = this.target(entry.userKey, entry.preset ?? fields);
+    // 连接信息由本人在录入页填写，预填请求不能代选“始终信任”。
+    if (fields.target !== undefined && (base.kind !== "ssh" || purpose !== undefined || entry.releaseName)) {
+      throw new VaultError("服务器信息仅用于普通 SSH 凭据");
+    }
+    const delivery = fields.target === undefined ? base : vaultDelivery("ssh", undefined, fields.target);
     const shared = scope === "shared";
     if (entry.releaseName && (purpose !== "release" || alias !== entry.releaseName)) throw new VaultError("这个链接只用于录入指定的发布专用凭据", 403);
     if (purpose !== undefined && purpose !== "release") throw new VaultError("凭据用途无效");
@@ -173,7 +185,7 @@ export class VaultService {
       let label: string;
       if (delivery.kind === "http") label = "HTTP 代理 " + inlineCode(`${scope}/${alias}`);
       else if (delivery.kind === "env") label = "环境变量 " + inlineCode(delivery.envName);
-      else label = purpose === "release" ? "自进化发布专用" : "SSH agent";
+      else label = purpose === "release" ? "自进化发布专用" : delivery.target ? sshLabel(delivery.target) : "SSH agent";
       void this.opts.notifyEnrollment?.(entry.userKey, `保险箱已保存凭据 ${inlineCode(alias)}，交付方式为 ${label}。`)
         .catch(() => console.error("[vault] 录入回执发送失败"));
       return { name: alias, delivery, ...(scope ? { scope } : {}), ...(purpose ? { purpose } : {}) };
@@ -189,7 +201,8 @@ export class VaultService {
     if (!metadata) throw new VaultError("此保险箱没有该凭据，请让用户通过录入网页添加", 404);
     const requested = kind ?? metadata.delivery.kind;
     if (requested !== metadata.delivery.kind) throw new VaultError("交付方式须与凭据登记的类型一致");
-    const delivery = vaultDelivery(requested, envName ?? (metadata.delivery.kind === "env" ? metadata.delivery.envName : undefined));
+    const delivery = vaultDelivery(requested, envName ?? (metadata.delivery.kind === "env" ? metadata.delivery.envName : undefined),
+      metadata.delivery.kind === "ssh" ? metadata.delivery.target : undefined);
     let group = this.groups.get(key);
     const previous = group?.grants.get(name);
     if (previous?.revision === metadata.revision) {
@@ -212,6 +225,9 @@ export class VaultService {
     this.opts.notify(scope, [
       "**保险箱使用申请**",
       `凭据 ${inlineCode(name)} · 申请组 ${inlineCode(id)} · 会话 ${inlineCode(scope.contextId)}`,
+      ...(delivery.kind === "ssh" && delivery.target ? [
+        sshLabel(delivery.target) + "。仅 `ssh` 子命令使用此配置。授权也允许 `use` 加载私钥，由调用程序另选目标和校验方式。",
+      ] : []),
       `交付方式为${deliveryText}。授权限用一次，申请组空闲 10 分钟失效。`,
       "批准请发送", codeBlock(`${canonicalOf("approveVault")} ${grant.requestId}`),
       "拒绝请发送", codeBlock(`${canonicalOf("denyVault")} ${grant.requestId}`),
@@ -222,8 +238,10 @@ export class VaultService {
     return this.view(grant);
   }
 
-  private view(grant: Grant): { name: string; state: Decision; requestId: string; delivery: VaultMetadata["delivery"] } {
-    return { name: grant.name, state: grant.state, requestId: grant.requestId, delivery: grant.delivery };
+  private view({ name, state, requestId, delivery }: Grant) {
+    // 审批前只告诉 worker 该凭据是否支持 ssh 子命令。
+    if (delivery.kind === "ssh" && delivery.target) return { name, state, requestId, delivery: { kind: "ssh" }, sshConfigured: true };
+    return { name, state, requestId, delivery };
   }
 
   status(scope: VaultScope, input: unknown): object {
@@ -261,7 +279,8 @@ export class VaultService {
   }
 
   async take(scope: VaultScope, input: unknown, isCurrent: () => boolean): Promise<VaultSecret[]> {
-    const { authId, credentials } = object(input, ["authId", "credentials"]);
+    const { authId, credentials, ssh } = object(input, ["authId", "credentials", "ssh"]);
+    if (ssh !== undefined && ssh !== true) throw new VaultError("SSH 领取参数无效");
     const id = groupId(authId);
     if (!Array.isArray(credentials) || !credentials.length || credentials.length > MAX_CREDENTIALS) {
       throw new VaultError("请选择 1–16 项凭据");
@@ -281,6 +300,12 @@ export class VaultService {
       if (this.claiming.has(grant)) throw new VaultError("凭据正在被另一条命令领取", 409);
       return grant;
     });
+    if (ssh) {
+      const delivery = grants[0]!.delivery;
+      if (grants.length !== 1 || delivery.kind !== "ssh" || !delivery.target) {
+        throw new VaultError("ssh 需要一份带服务器信息的 SSH 凭据。可用 use 加载私钥，或在录入页补充服务器信息");
+      }
+    }
     const envNames = grants.flatMap(grant => grant.delivery.kind === "env" ? [grant.delivery.envName] : []);
     if (new Set(envNames).size !== envNames.length) throw new VaultError("多项凭据使用了同一个环境变量名", 409);
 
@@ -289,7 +314,8 @@ export class VaultService {
       const secrets: VaultSecret[] = [];
       for (const grant of grants) {
         const secret = await this.opts.store.decrypt(scope.userKey, grant);
-        secrets.push({ ...secret, delivery: grant.delivery });
+        const delivery = grant.delivery.kind === "ssh" && !ssh ? { kind: "ssh" as const } : grant.delivery;
+        secrets.push({ ...secret, delivery });
       }
       // Revalidate after async decryption, then consume the entire bundle before responding.
       this.prune();

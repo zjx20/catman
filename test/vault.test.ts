@@ -369,6 +369,166 @@ test("SSH 表单支持粘贴或上传，空值、双份输入和超长粘贴不�
   } finally { await close(server); f.clean(); }
 });
 
+test("SSH 目标只允许本人录入，默认严格核对 SHA256，发布凭据与其他交付方式隔离", async t => {
+  const f = fixture();
+  t.after(f.clean);
+  const vault = new VaultService({ store: f.store, origin, notify() {}, mayEnrollRelease: () => true });
+  const token = new URL(vault.entryLink(alice.userKey)).hash.slice(1);
+  const target = { host: "2001:db8::1", user: "opc", fingerprint: "SHA256:" + "A".repeat(43) };
+  const input = { token, name: "tokyo", kind: "ssh", target, value: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n" };
+  for (const bad of [
+    { host: "-oProxyCommand=evil" }, { host: "host,other" }, { host: "10.0.0.1/24" }, { host: "host\n" },
+    { host: "user@host" }, { host: "a:22" }, { host: "" }, { user: "-l" }, { user: "user\n" },
+    { port: 0 }, { port: 65536 }, { port: 22.5 }, { port: "22" }, { fingerprint: "" }, { fingerprint: "MD5:x" },
+    { fingerprint: undefined }, { trustAlways: true }, { fingerprint: undefined, trustAlways: "true" }, { extra: true },
+  ]) await assert.rejects(vault.enroll({ ...input, target: { ...target, ...bad } }));
+  await assert.rejects(vault.sendPrefilledLink(alice.userKey, { name: "tokyo", kind: "ssh", target }), /参数无效/);
+  await assert.rejects(vault.enroll({ ...input, kind: "env", envName: "TOKEN" }), /普通 SSH/);
+  await assert.rejects(vault.enroll({ ...input, purpose: "release" }), /普通 SSH/);
+  await assert.rejects(vault.enroll({ ...input, value: "", replace: true }), /没有可沿用/);
+  const saved = await vault.enroll(input);
+  assert.deepEqual(saved.delivery, { kind: "ssh", target: { ...target, port: 22 } });
+  const grant = ask(vault, "tokyo");
+  await vault.enroll({ ...input, token: new URL(vault.entryLink(alice.userKey)).hash.slice(1), replace: true,
+    value: "", target: { host: "changed.example.org", user: "opc", trustAlways: true } });
+  assert.throws(() => vault.decide(alice.userKey, grant.requestId, true), /已变更/);
+});
+
+test("SSH 预填页可补录同名私钥的登录信息，始终信任须主动选择，审批展示目标与校验方式", async t => {
+  const f = fixture();
+  const vault = new VaultService({ store: f.store, origin, notify: (_, text) => f.notices.push(text),
+    notifyEnrollment: async (_, text) => { f.notices.push(text); } });
+  const server = createVaultWeb(vault);
+  const url = await listen(server);
+  t.after(async () => { await close(server); f.clean(); });
+  const page = await fetch(url + "/vault/enroll").then(res => res.text());
+  assert.match(page, /ssh-keygen -E sha256 -lf \/etc\/ssh\/ssh_host_ed25519_key.pub/);
+  assert.match(page, /即使主机密钥改变/);
+  const script = await fetch(url + "/vault/enroll.js").then(res => res.text());
+  const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n";
+  const name = "tokyo";
+  await f.store.save(alice.userKey, name, { kind: "ssh" }, key, false);
+  const fingerprint = "SHA256:" + "A".repeat(43);
+  for (const trust of [false, true]) {
+    await vault.sendPrefilledLink(alice.userKey, { name, kind: "ssh" });
+    const { hash } = prefilledLink(f.notices.at(-1)!);
+    let submit!: () => Promise<void>;
+    const login = { checked: false, onchange() {} }, always = { checked: true, onchange() {} };
+    const replace = { checked: false }, form = { hidden: true, reset() {},
+      addEventListener(_: string, fn: (e: { preventDefault(): void }) => Promise<void>) {
+        submit = () => fn({ preventDefault() {} });
+      } };
+    const nodes: Record<string, object> = {
+      enroll: form, replace, kind: { value: "ssh", addEventListener() {} }, summary: { append() {} },
+      "ssh-login": login, "ssh-trust": always, "ssh-host": { value: "tokyo.example.org" }, "ssh-user": { value: "opc" },
+      "ssh-port": { value: "2222" }, "ssh-fingerprint": { value: fingerprint }, "ssh-value": { value: "" }, "ssh-file": { files: [] },
+    };
+    await runInNewContext(script, {
+      document: { getElementById: (id: string) => (nodes[id] ??= {}), createElement: () => ({}) },
+      history: { replaceState() {} }, location: { hash, pathname: "/vault/enroll" }, TextEncoder,
+      fetch: (path: string, init: RequestInit) => fetch(url + path, { ...init, headers: { ...init.headers, origin } }),
+    });
+    assert.equal(form.hidden, false);
+    login.checked = true;
+    login.onchange();
+    assert.equal(always.checked, false);
+    assert.equal(Reflect.get(nodes["ssh-fingerprint"]!, "required"), true);
+    always.checked = trust;
+    always.onchange();
+    assert.equal(Reflect.get(nodes["ssh-warning"]!, "hidden"), !trust);
+    assert.equal(Reflect.get(nodes["ssh-fingerprint"]!, "disabled"), trust);
+    replace.checked = true;
+    await submit();
+    assert.equal(form.hidden, true);
+    const restored = f.service();
+    const grant = ask(restored, name);
+    assert.equal(Reflect.get(grant, "sshConfigured"), true);
+    assert.doesNotMatch(JSON.stringify(restored.status(alice, { authId: "task" })), /tokyo.example.org/);
+    const approval = f.notices.at(-1)!;
+    assert.match(approval, /opc@tokyo.example.org:2222/);
+    assert.match(approval, trust ? /始终信任/ : /校验指纹/);
+    assert.match(approval, /use/);
+    assert.doesNotMatch(f.notices.join(""), /fixture/);
+    restored.decide(alice.userKey, grant.requestId, true);
+    const [secret] = await restored.take(alice, { ...use([name]), ssh: true }, () => true);
+    assert.equal(secret?.value, key);
+    assert.deepEqual(secret?.delivery, { kind: "ssh", target: { host: "tokyo.example.org", user: "opc", port: 2222,
+      ...(trust ? { trustAlways: true } : { fingerprint }) } });
+    await assert.rejects(restored.take(alice, use([name]), () => true), /used/);
+  }
+});
+
+test("ssh 子命令复用一次性授权，校验通过才执行，配置目标后仍可用 use 启动纯 agent", async t => {
+  const f = fixture(), vault = f.service();
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    assert.equal(req.url, "/api/runtime/vault/use");
+    res.end(JSON.stringify(await vault.take(alice, JSON.parse(body), () => true)));
+  });
+  const url = await listen(server);
+  t.after(async () => { await close(server); f.clean(); });
+  const key = join(f.root, "client");
+  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
+  const privateKey = readFileSync(key, "utf8");
+  const publicKey = readFileSync(key + ".pub", "utf8").split(" ").slice(0, 2).join(" ");
+  const fingerprint = execFileSync("ssh-keygen", ["-lf", key + ".pub"], { encoding: "utf8" }).split(" ")[1]!;
+  const name = "tokyo";
+  await f.store.save(alice.userKey, name, { kind: "ssh" }, privateKey, false);
+  const approve = () => vault.decide(alice.userKey, ask(vault, name).requestId, true);
+  approve();
+  await assert.rejects(vault.take(alice, { ...use([name]), ssh: true }, () => true), /服务器信息/);
+  assert.equal(ask(vault, name).state, "approved");
+  assert.throws(() => parseVaultArgs(["ssh", "--auth-id", "task"]), /catman-vault/);
+  const base = { host: "host.example.org", user: "opc", port: 2222 };
+  const cli = (...args: string[]) => promisify(execFile)(process.execPath, ["--import", "tsx", "src/core/execution/vault-cli.ts", ...args],
+    { env: { PATH: f.root + ":" + process.env.PATH, CATMAN_RUNTIME_TOKEN: "test", CATMAN_API_BASE: url } });
+  const ssh = () => cli("ssh", "--auth-id", "task", name, "df -h && echo ok");
+  writeFileSync(join(f.root, "ssh-keyscan"), `#!/bin/sh
+set -eu
+test "$*" = "-T 5 -p 2222 -t ed25519,ecdsa,rsa host.example.org"
+echo "other ssh-ed25519 AAAA"
+echo "host ${publicKey}"
+`, { mode: 0o700 });
+  writeFileSync(join(f.root, "ssh"), `#!/bin/sh
+set -eu
+ssh-add -l >/dev/null
+printf '%s\\n' "$SSH_AUTH_SOCK" "$@"
+for arg do
+  case "$arg" in
+    UserKnownHostsFile=*) cat "\${arg#*=}" ;;
+  esac
+done
+`, { mode: 0o700 });
+  await f.store.save(alice.userKey, name, { kind: "ssh", target: { ...base, fingerprint } }, "", true);
+  approve();
+  const { stdout } = await ssh();
+  assert.match(stdout, /StrictHostKeyChecking=yes/);
+  assert.match(stdout, /ForwardAgent=no/);
+  assert.match(stdout, /-p\n2222\n-l\nopc\n--\nhost.example.org\ndf -h && echo ok\n/);
+  assert.ok(stdout.endsWith("catman-vault-target " + publicKey + "\n"));
+  assert.doesNotMatch(stdout, /other ssh-ed25519|PRIVATE KEY/);
+  assert.throws(() => statSync(stdout.split("\n")[0]!), /ENOENT/);
+  assert.throws(() => statSync(stdout.match(/UserKnownHostsFile=(.*)/)![1]!), /ENOENT/);
+  assert.equal(ask(vault, name).state, "used");
+  await f.store.save(alice.userKey, name, { kind: "ssh", target: { ...base, fingerprint: "SHA256:" + "A".repeat(43) } }, "", true);
+  approve();
+  await assert.rejects(ssh(), /指纹不匹配/);
+  assert.equal(ask(vault, name).state, "used");
+  writeFileSync(join(f.root, "ssh-keyscan"), "#!/bin/sh\nexit 1\n");
+  await f.store.save(alice.userKey, name, { kind: "ssh", target: { ...base, trustAlways: true } }, "", true);
+  approve();
+  const trusted = await ssh();
+  assert.match(trusted.stderr, /未校验/);
+  assert.match(trusted.stdout, /StrictHostKeyChecking=no/);
+  assert.match(trusted.stdout, /UserKnownHostsFile=\/dev\/null/);
+  const another = vault.ask(alice, { authId: "use-again", credential: name }) as { requestId: string };
+  vault.decide(alice.userKey, another.requestId, true);
+  const fallback = await cli("use", "--auth-id", "use-again", "--credential", name, "--", "ssh-add", "-l");
+  assert.ok(fallback.stdout.includes(fingerprint));
+  assert.equal(fallback.stderr, "");
+});
+
 test("实际 CLI 经受限运行身份领取两份凭据，使用临时 SSH agent 并保留命令退出码", async () => {
   const f = fixture(), execution = executionFixture();
   const vault = f.service();

@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { sshCommand } from "./vault-ssh.js";
 import { jsonFields, vaultDelivery, type VaultSecret } from "./vault-delivery.js";
 
 const USAGE = [
@@ -14,6 +15,7 @@ const USAGE = [
   "catman-vault proxy me/NAME|shared/NAME --base-url-env VAR [--api-key-env VAR] -- COMMAND [ARG …]",
   "catman-vault ask --auth-id ID --credential NAME [--auth-kind ssh|env] [--env-name NAME]",
   "catman-vault status --auth-id ID",
+  "catman-vault ssh --auth-id ID NAME [REMOTE_COMMAND …]",
   "catman-vault use --auth-id ID --credential NAME [--credential NAME …] -- COMMAND [ARG …]",
 ].join("\n");
 
@@ -48,11 +50,16 @@ export function enrollmentArgs(args: string[]) {
 }
 
 type Request = {
-  verb: "ask" | "status" | "use"; authId: string; credentials: string[]; command: string[]; kind?: string; envName?: string;
+  verb: "ask" | "status" | "use" | "ssh"; authId: string; credentials: string[]; command: string[]; kind?: string; envName?: string;
 };
 
 export function parseVaultArgs(argv: string[]): Request {
   const [verb, ...args] = argv;
+  if (verb === "ssh") {
+    const [option, authId, name, ...command] = args;
+    if (option !== "--auth-id" || !authId || authId.startsWith("-") || !name || name.startsWith("-")) throw new Error(USAGE);
+    return { verb, authId, credentials: [name], command };
+  }
   if (verb !== "ask" && verb !== "status" && verb !== "use") throw new Error(USAGE);
   const separator = args.indexOf("--");
   const options = separator === -1 ? args : args.slice(0, separator);
@@ -88,10 +95,9 @@ async function addIdentity(value: string, env: NodeJS.ProcessEnv): Promise<void>
   if (await result !== 0) throw new Error("无法加载 SSH 私钥，请核对私钥格式并使用无口令的专用密钥");
 }
 
-export async function runWithVaultCredentials(secrets: VaultSecret[], [program, ...args]: string[], options?: {
+export async function runWithVaultCredentials(secrets: VaultSecret[], command: string[] | { ssh: string[] }, options?: {
   env: NodeJS.ProcessEnv; beforeSpawn: () => void; timeout: number; inheritStdio?: boolean; onOutput?: (chunk: string) => void;
 }): Promise<number> {
-  if (!program) throw new Error(USAGE);
   const env: NodeJS.ProcessEnv = Object.assign(Object.create(null), options?.env ?? process.env);
   delete env.CATMAN_RUNTIME_TOKEN;
   delete env.CATMAN_SESSION_TOKEN;
@@ -106,9 +112,17 @@ export async function runWithVaultCredentials(secrets: VaultSecret[], [program, 
   process.on("SIGTERM", signal);
   process.on("SIGHUP", signal);
   try {
-    if (ssh.length) {
-      // Unix socket paths are limited even when the caller sets a long workspace TMPDIR.
-      directory = mkdtempSync("/tmp/catman-vault-");
+    // Unix socket 路径有长度限制，不能依赖 workspace 的 TMPDIR。
+    if (ssh.length) directory = mkdtempSync("/tmp/catman-vault-");
+    if (!Array.isArray(command)) {
+      const delivery = secrets[0]?.delivery;
+      if (!directory || secrets.length !== 1 || delivery?.kind !== "ssh" || !delivery.target) throw new Error("凭据缺少 SSH 连接信息");
+      command = await sshCommand(delivery.target, command.ssh, directory);
+      if (interruption) return 128 + constants.signals[interruption];
+    }
+    const [program, ...args] = command;
+    if (!program) throw new Error(USAGE);
+    if (directory) {
       const socket = join(directory, "agent");
       agent = spawn("ssh-agent", ["-D", "-a", socket, "-t", "1h"], { stdio: "ignore" });
       let stopped = false;
@@ -205,6 +219,7 @@ async function main(argv: string[]): Promise<void> {
 }
 
 function credentialRequest({ verb, authId, credentials, command, kind, envName }: Request) {
+  if (verb === "ssh") return { verb: "use" as const, body: { authId, credentials, ssh: true }, command: { ssh: command } };
   const body = verb === "use" ? { authId, credentials } : verb === "ask" ? { authId, credential: credentials[0], kind, envName } : { authId };
   return { verb, body, command };
 }

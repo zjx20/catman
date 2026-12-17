@@ -23,6 +23,33 @@ const PAGE = `<!doctype html>
     <select id="kind"><option value="ssh">SSH agent</option><option value="env">环境变量</option><option value="http">HTTP 代理</option></select>
   </div>
   <div id="ssh-fields">
+    <div id="ssh-login-row">
+      <label class="replace"><input id="ssh-login" type="checkbox"> 保存服务器信息，按凭据名登录</label>
+      <div id="ssh-target" hidden>
+        <label for="ssh-host">服务器地址</label>
+        <input id="ssh-host" maxlength="253" placeholder="域名或 IP，不含端口" spellcheck="false" autocapitalize="off">
+        <div class="ssh-pair">
+          <div><label for="ssh-user">登录用户名</label>
+            <input id="ssh-user" maxlength="64" placeholder="opc" spellcheck="false" autocapitalize="off"></div>
+          <div><label for="ssh-port">端口</label>
+            <input id="ssh-port" type="number" min="1" max="65535" value="22" inputmode="numeric"></div>
+        </div>
+        <div id="ssh-check">
+          <label for="ssh-fingerprint">服务器主机公钥指纹</label>
+          <input id="ssh-fingerprint" placeholder="SHA256:…" spellcheck="false" autocapitalize="off" aria-describedby="ssh-help">
+          <div id="ssh-help">
+            从云厂商控制台或已验证的终端登录服务器，执行
+            <pre><code>ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub</code></pre>
+            只复制输出中以 <code>SHA256:</code> 开头的一段。若没有此文件，可改用 <code>ssh_host_ecdsa_key.pub</code> 或 <code>ssh_host_rsa_key.pub</code>。请勿使用个人登录密钥的指纹。
+          </div>
+        </div>
+        <label class="replace"><input id="ssh-trust" type="checkbox" aria-describedby="ssh-warning"> 始终信任此服务器，不校验指纹</label>
+        <p id="ssh-warning" role="alert" hidden>即使主机密钥改变也会继续连接。冒充服务器的人可能获取你发送的命令和数据。</p>
+        <p>地址、用户名、端口和校验设置会作为明文配置保存在保险箱中。私钥单独加密保护。</p>
+        <p>登录信息仅供 <code>catman-vault ssh</code> 使用。通过 <code>use</code> 加载私钥时，由调用程序选择目标并校验。</p>
+        <p>补充或修改连接信息时，可勾选下方「替换同名凭据」并留空私钥，沿用原 SSH 私钥。</p>
+      </div>
+    </div>
     <label for="ssh-value">粘贴 SSH 私钥（无口令）</label>
     <textarea id="ssh-value" rows="6" maxlength="32768" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
     <label for="ssh-file">或上传 SSH 私钥文件</label>
@@ -70,6 +97,11 @@ h1 { font-size: 1.6rem; }
 label, input:not([type=checkbox]), textarea, select, button { display: block; }
 label { margin: 1rem 0 .4rem; font-weight: 600; }
 input:not([type=checkbox]), textarea, select, button { box-sizing: border-box; max-width: 100%; width: 100%; padding: .6rem; font: inherit; }
+.ssh-pair { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: .75rem; }
+#ssh-target { padding: 0 .9rem .2rem; border: 1px solid #8886; border-radius: .6rem; }
+#ssh-help, #ssh-target p { font-size: .9rem; line-height: 1.5; margin-top: .6rem; overflow-wrap: anywhere; }
+#ssh-help pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: .65rem; background: #8882; user-select: all; }
+#ssh-warning { border-inline-start: .25rem solid #e59425; padding-inline-start: .6rem; font-weight: 600; }
 textarea { resize: vertical; font-family: monospace; }
 .replace { font-weight: 400; }
 #summary { border-block: 1px solid #8886; padding: 1rem 0; }
@@ -144,8 +176,21 @@ const update = () => {
   get("http-value").required = http && !inputs.length;
   get("field-row").hidden = !http || get("inject").value === "bearer";
   get("field").required = !get("field-row").hidden;
-  get("release").disabled = !ssh;
+  get("release").disabled = !ssh || prefilled || !!releaseName;
   if (!ssh) get("release").checked = false;
+  const canLogin = ssh && !get("release").checked;
+  get("ssh-login-row").hidden = !canLogin;
+  const login = canLogin && get("ssh-login").checked;
+  get("ssh-target").hidden = !login;
+  if (!login) get("ssh-trust").checked = false;
+  const trust = get("ssh-trust").checked;
+  get("ssh-check").hidden = trust;
+  get("ssh-warning").hidden = !trust;
+  for (const id of ["ssh-host", "ssh-user", "ssh-port", "ssh-fingerprint"]) {
+    const enabled = login && !(id === "ssh-fingerprint" && trust);
+    get(id).disabled = !enabled;
+    get(id).required = !!enabled;
+  }
   envName.required = value.required = kind.value === "env";
   if (!prefilled && (http || inputs.length)) manualFields();
 };
@@ -158,7 +203,7 @@ if (releaseName) {
   document.querySelector("h1").textContent = "录入发布专用凭据";
 }
 update();
-if (releaseName) get("release").disabled = true;
+for (const id of ["release", "ssh-login", "ssh-trust"]) get(id).onchange = update;
 kind.addEventListener("change", update);
 get("inject").onchange = update;
 async function post(data) {
@@ -188,6 +233,7 @@ function showPreset(data) {
   update();
   get("replace").checked = false;
   for (const id of ["details", "env-config", "http-config", "release-row", "replace-row"]) get(id).hidden = true;
+  if (data.kind === "ssh") get("replace-row").hidden = false;
   for (const id of ["alias", "kind", "env-name", "scope", "upstream", "inject", "field", "release"]) get(id).disabled = true;
   row("凭据名", data.scope ? data.scope + "/" + data.name : data.name);
   if (data.kind === "http") {
@@ -216,11 +262,21 @@ async function openForm() {
   button.disabled = false;
 }
 
-async function readSshKey() {
+function readSshTarget() {
+  if (get("ssh-target").hidden) return;
+  const target = { host: get("ssh-host").value.trim(), user: get("ssh-user").value.trim(), port: Number(get("ssh-port").value) };
+  if (get("ssh-trust").checked) target.trustAlways = true;
+  else target.fingerprint = get("ssh-fingerprint").value.trim();
+  return target;
+}
+
+async function readSshKey(keepKey) {
   const pasted = get("ssh-value").value.trim();
   const selected = file.files[0];
   if (pasted && selected) throw new Error("请只粘贴私钥或上传文件，两者选一。");
+  if (keepKey && !pasted && !selected) return "";
   if (!pasted && !selected) throw new Error("请粘贴 SSH 私钥或选择私钥文件。");
+  if (selected && selected.size === 0) throw new Error("SSH 私钥文件为空。");
   if (selected && selected.size > 32768) throw new Error("SSH 私钥不能超过 32 KiB。");
   const key = selected ? await selected.text() : pasted;
   if (new TextEncoder().encode(key).length > 32768) throw new Error("SSH 私钥不能超过 32 KiB。");
@@ -235,10 +291,13 @@ form.addEventListener("submit", async event => {
   let saved = false;
   try {
     const mode = kind.value;
-    const secret = mode === "ssh" ? await readSshKey() : mode === "env" ? value.value : get("http-value").value;
+    const target = mode === "ssh" ? readSshTarget() : undefined;
+    const replace = !get("replace-row").hidden && get("replace").checked;
+    const secret = mode === "ssh" ? await readSshKey(target && replace) : mode === "env" ? value.value : get("http-value").value;
     const multi = mode === "http" && inputs.length > 0;
     const input = { token, value: multi ? Object.fromEntries(inputs.filter(f => f.input.value !== "").map(f => [f.name,f.input.value])) : secret };
-    if (!get("replace-row").hidden && get("replace").checked) input.replace = true;
+    if (target) input.target = target;
+    if (replace) input.replace = true;
     if (!prefilled) {
       input.name = get("alias").value;
       input.kind = mode;
@@ -258,6 +317,8 @@ form.addEventListener("submit", async event => {
     form.hidden = true;
     const delivery = data.delivery.kind === "http" ? "HTTP 代理 " + data.scope + "/" + data.name : data.purpose === "release" ? "自进化发布专用" : data.delivery.kind === "env" ? "环境变量 " + data.delivery.envName : "SSH agent";
     result.textContent = "凭据「" + data.name + "」已加密保存，交付方式为 " + delivery + "。";
+    if (data.delivery.target) result.textContent += data.delivery.target.trustAlways
+      ? "已保存登录信息。始终信任服务器，未启用指纹校验。" : "已保存登录信息，将校验服务器指纹。";
   } catch (error) {
     result.textContent = error.message || "保存失败，请重试。";
   } finally {

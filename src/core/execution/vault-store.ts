@@ -100,7 +100,7 @@ export class VaultStore {
       const saved = value.delivery;
       const delivery = saved.kind === "http"
         ? httpDelivery(saved.upstream, saved.inject, saved.field, saved.fields)
-        : vaultDelivery(saved.kind, saved.kind === "env" ? saved.envName : undefined);
+        : vaultDelivery(saved.kind, saved.kind === "env" ? saved.envName : undefined, saved.kind === "ssh" ? saved.target : undefined);
       return { ...value, delivery };
     } catch {
       throw new VaultError("凭据库记录无法读取", 503);
@@ -116,7 +116,12 @@ export class VaultStore {
     const multi = delivery.kind === "http" && delivery.fields !== undefined
       ? httpDelivery(delivery.upstream, delivery.inject, delivery.field, delivery.fields) : undefined;
     if ((delivery.kind === "http") !== (purpose === "http" || purpose === "shared-http" || purpose === "oauth")) throw new VaultError("HTTP 凭据须独立保存");
-    if (!multi) {
+    if (delivery.kind === "ssh" && delivery.target !== undefined) {
+      if (purpose !== "session") throw new VaultError("服务器信息仅用于普通 SSH 凭据");
+      delivery = vaultDelivery("ssh", undefined, delivery.target);
+    }
+    const keepKey = delivery.kind === "ssh" && delivery.target && replace && value === "";
+    if (!multi && !keepKey) {
       if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 32 * 1024 || value.includes("\0")) {
         throw new VaultError("凭据须为非空文本且不超过 32 KiB");
       }
@@ -136,6 +141,11 @@ export class VaultStore {
     try {
       const current = this.read(userKey, name, purpose);
       if (current && !replace) throw new VaultError("该凭据名已存在，须明确选择替换", 409);
+      if (keepKey) {
+        // 只在本人明确替换同名普通 SSH 凭据时，在写锁内沿用私钥。发布凭据不参与。
+        if (current?.delivery.kind !== "ssh") throw new VaultError("没有可沿用的同名 SSH 私钥，请填写私钥");
+        value = (await this.decrypt(userKey, current, purpose)).value;
+      }
       if (multi) {
         const names = multi.fields!.map(f => f.name);
         if (!value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length ||
