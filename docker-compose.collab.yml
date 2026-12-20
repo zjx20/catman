@@ -1,0 +1,13 @@
+# Standalone collaboration without the public MCP listener. The MCP overlay
+# already supplies this network, so use only one of these overlays.
+services:
+  catman:
+    networks:
+      default: {}
+      delegates:
+        aliases: [catman]
+networks:
+  delegates:
+    name: catman-delegates
+    internal: true
+    driver: bridge

@@ -212,7 +212,7 @@ export class ContextStore {
     );
   }
   sessions(userKey?: string): SessionSummary[] {
-    return this.all(userKey).flatMap(c => {
+    return this.all(userKey).filter(c => !c.userKey.startsWith("delegate:collab:")).flatMap(c => {
       const p = this.paths(c);
       const projectDir = encodeProjectDir(p.work);
       const merged = new Map<string, SessionSummary>();
@@ -230,6 +230,7 @@ export class ContextStore {
   }
   read(sessionId: string, userKey?: string) {
     for (const c of this.all(userKey)) {
+      if (c.userKey.startsWith("delegate:collab:")) continue;
       const p = this.paths(c);
       const recorded = readFlatSession(p.transcripts, sessionId);
       if (recorded.length) return recorded;
@@ -239,7 +240,7 @@ export class ContextStore {
     return [];
   }
   search(query: string, userKey?: string) {
-    return this.all(userKey).flatMap(c => {
+    return this.all(userKey).filter(c => !c.userKey.startsWith("delegate:collab:")).flatMap(c => {
       const p = this.paths(c);
       const seen = new Set<string>();
       const out: Array<SearchHit & { userKey: string }> = [];

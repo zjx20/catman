@@ -28,6 +28,7 @@
 | `config/` | 人格服务维护 `settings.json`、`prefs.json` | 受限备份 |
 | `state/` | 程序持久化用户登记、会话引用、Dashboard 缓冲、令牌、发布与通知状态。只有信使负责 `accounts.json`，离线扫码工具不可与信使并发写 | 受限备份，令牌和账号文件 0600 |
 | `execution/` | 执行控制面管理 schema、注册表、运行事件、续接、能力配置、模型缓存、临时运维、证书、投影、启动包装、制备日志和巡检状态 | 备份注册表、配置、迁移标记和密钥。投影与包装可再生。不得放任务脚本、手工报告或服务备份 |
+| `execution/collaboration/inbox.sqlite` | 主人格控制面持有的审批、消息、结果、消费游标和预算，含用户材料 | 目录 0700，不挂进 worker。按会话保留期清理，使用 SQLite 一致性备份 |
 | `execution/harness/<引擎>/` | 控制面引擎探测、配置与认证状态。当前只有 Claude 需要持久目录 | 严格限制访问，按需创建，不移动上下文 SDK |
 | `harness/` | 管理员安装引擎和依赖 | 固定版本，可按版本重新安装 |
 | `tenants/<租户>/` | `home/` 仅本人共享，`contexts/<id>/{work,sdk,tasks,transcripts}` 分属业务、引擎、任务管理和控制面记录 | 按租户隔离备份。不可将 SDK 数据库、WAL、任务日志当普通临时文件删 |

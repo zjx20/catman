@@ -116,7 +116,7 @@ rl.on("line", async (line) => {
 
   if (msg.method === "initialize") {
     const imageCap = mode !== "no-image-cap";
-    const resumeCap = mode === "load-replay" ? undefined : {};
+    const resumeCap = mode === "load-replay" || mode === "no-resume" ? undefined : {};
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -1260,5 +1260,19 @@ rl.on("line", async (line) => {
       harnessBin: undefined,
       acpCommand: [process.execPath, fakeAgyScript],
     });
+  });
+});
+
+test("协作严格恢复在 ACP 不支持 resume/load 时拒绝发送正文或新建会话", async () => {
+  await withTempDir(async dir => {
+    const script=writeMockAcpAgentScript(dir);
+    const file=join(dir,"requests.json");
+    const session=new AcpSession(()=>spawnAcpSubprocess([process.execPath,script],{
+      cwd:dir,env:{...process.env,MOCK_ACP_MODE:"no-resume",MOCK_ACP_LOG:file}
+    }),{cwd:dir,resumeSessionId:"original",strictResume:true,onClose:()=>{},stopAgent:async()=>{}});
+    try {
+      await assert.rejects(session.run({prompt:"never sent",attachments:[]}),/CONTEXT_LOST/);
+      assert.doesNotMatch(readFileSync(file,"utf8"),/session\/new|never sent/);
+    } finally { session.close(); }
   });
 });

@@ -48,6 +48,7 @@ export interface BindMountSpec {
 }
 
 export interface HarnessTurnInput {
+  onModel?: (id: string) => void;
   prompt: string;
   attachments: readonly Attachment[];
   ambient?: string;
@@ -59,6 +60,7 @@ export interface HarnessTurnInput {
 }
 
 export interface HarnessTurnResult {
+  partial?: boolean;
   text: string;
   sessionId: string;
   isError: boolean;
@@ -75,6 +77,7 @@ export interface HarnessSession {
 }
 
 export interface OpenHarnessSessionInput {
+  strictResume?: boolean;
   config: Config;
   context: ExecutionContext;
   paths: ContextPaths;
@@ -323,6 +326,7 @@ class ClaudeSessionAdapter implements HarnessSession {
         if ("session_id" in sdkMsg && sdkMsg.session_id) {
           turn.onSessionId?.(sdkMsg.session_id);
         }
+        if (sdkMsg.type === "system" && sdkMsg.subtype === "init") turn.onModel?.(sdkMsg.model);
         const trace = describeSdkMessage(sdkMsg);
         if (trace && (trace.level === "always" || AGENT_TRACE)) {
           console.info(`[agent ${this.contextId}] ${trace.text}`);
@@ -545,6 +549,7 @@ export const agyHarness: AgentHarness = {
       {
         cwd: paths.work,
         attachmentFallbackDir: join(paths.work, ".catman-attachments"),
+        strictResume: input.strictResume,
         ...(context.sdkStarted ? { resumeSessionId: context.sdkSessionId } : {}),
         model: model ?? config.model,
         effort,
@@ -673,6 +678,7 @@ export const genericAcpHarness: AgentHarness = {
       {
         cwd: paths.work,
         attachmentFallbackDir: join(paths.work, ".catman-attachments"),
+        strictResume: input.strictResume,
         ...(context.sdkStarted ? { resumeSessionId: context.sdkSessionId } : {}),
         model: model ?? config.model,
         effort,

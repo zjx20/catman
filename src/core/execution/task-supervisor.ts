@@ -36,6 +36,7 @@ export class TaskSupervisor {
   }
   list(): TaskRecord[] { return [...this.tasks.values()].map(t => ({ ...t })); }
   start(input: TaskRequest): TaskRecord {
+    if (process.env.CATMAN_COLLAB_MEMBER === "1") throw new Error("协作成员不可登记后台任务");
     if (this.closed) throw new Error("运行环境正在关闭");
     if (!Array.isArray(input.cmd) || !input.cmd.length || input.cmd.length > 128 || input.cmd.some(s => typeof s !== "string" || s.includes("\0") || s.length > 16384)) throw new Error("cmd 必须为命令参数数组");
     const max = Math.min(this.opts.maxTaskMs ?? MAX_TASK_MS, MAX_TASK_MS);

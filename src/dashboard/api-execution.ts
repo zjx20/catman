@@ -13,6 +13,8 @@ import type { VaultReleasePush } from "../core/execution/vault-release-push.js";
 import type { VaultService } from "../core/execution/vault.js";
 import { checkProxyPath, HTTP_PROXY_ROOT, proxyCaller, proxyTicket } from "../core/execution/vault-http.js";
 import { jsonValues, VaultError } from "../core/execution/vault-store.js";
+import type { CollaborationManager } from "../core/collaboration/manager.js";
+import { CollabError, internal as collabKey } from "../core/collaboration/store.js";
 import type { OpsManager } from "../core/execution/ops.js";
 import { BUILTIN_ADMIN_USER_KEY } from "../core/identity.js";
 import { formatPrepareReport, readPrepareTail } from "../core/prepare-report.js";
@@ -39,7 +41,7 @@ function checkVaultVersion(d: Delegation | undefined, name: string, revision: st
 export class ExecutionApi {
   private preparing = false;
   private readonly notifyHits = new Map<string, number[]>();
-  constructor(readonly opts: { config: Config; contexts: ContextStore; runtimes: RuntimeManager; broker: CapabilityBroker; turns: TurnTokens; ops?: OpsManager; vault?: VaultService; releasePush?: VaultReleasePush | undefined; isAdmin: (userKey: string) => boolean }) {}
+  constructor(readonly opts: { config: Config; contexts: ContextStore; runtimes: RuntimeManager; broker: CapabilityBroker; turns: TurnTokens; collab?: CollaborationManager; ops?: OpsManager; vault?: VaultService; releasePush?: VaultReleasePush | undefined; isAdmin: (userKey: string) => boolean }) {}
   async handle(req: IncomingMessage, res: ServerResponse, url: URL, staticAdmin: boolean): Promise<boolean> {
     const path = url.pathname;
     if (path.startsWith(HTTP_PROXY_ROOT)) {
@@ -94,6 +96,15 @@ export class ExecutionApi {
     if (!principal) { json(res, 401, { error: "需要有效的执行身份" }); return true; }
     try {
       const grant = delegated(principal) && runtime ? runtimes.delegation(runtime) : undefined;
+      if (collabKey(principal)) {
+        const provider = runtime?.harness==="claude" ? "anthropic" : runtime?.harness==="agy" ? "gemini" :
+          runtime?.harness==="acp" ? this.opts.config.acpUpstream : "none";
+        const route = path.slice("/api/runtime/model/".length).split("/")[0];
+        const actual = route==="v1" ? "anthropic" : route==="v1beta" ? "gemini" : route;
+        if (!path.startsWith("/api/runtime/model/") || provider==="none" || actual!==provider) {
+          json(res,403,{error:"协作成员仅允许对应引擎的模型调用"}); return true;
+        }
+      }
       if (delegated(principal)) {
         if (!grant || !runtime) { json(res, 403, { error: "委派已结束" }); return true; }
         if (path === "/api/runtime/parent/write" && req.method === "POST") {
@@ -108,6 +119,18 @@ export class ExecutionApi {
       }
       if (path.startsWith("/api/runtime/")) {
         if (!runtime) { json(res, 401, { error: "需要有效的运行环境身份" }); return true; }
+        const prefix = "/api/runtime/collab/";
+        if (path.startsWith(prefix)) {
+          const manager = this.opts.collab;
+          if (!manager) { json(res,404,{error:"协作未启用"}); return true; }
+          const input = req.method === "POST" ? await body(req) : {};
+          if (runtimes.resolve(runtime.token)?.container !== runtime.container ||
+            !this.opts.turns.allFor(principal).some(t => t.contextId===runtime.contextId && t.progress.running!==undefined && !t.abort.signal.aborted)) {
+            json(res,403,{error:"请从当前主会话的在飞回合调用"}); return true;
+          }
+          const result = manager.api(runtime,req.method ?? "",path.slice(prefix.length),input,Number(url.searchParams.get("after")));
+          json(res,req.method==="POST" ? 202 : 200,result); return true;
+        }
         if (path.startsWith("/api/runtime/vault/")) {
           res.setHeader("cache-control", "no-store");
           const vault = this.opts.vault;
@@ -318,13 +341,15 @@ export class ExecutionApi {
       if (match && req.method === "POST") {
         const input = await body(req);
         if (match[2] === "extend") json(res, 200, { deadlineAt: runtimes.extend(principal, match[1]!, input.minutes) });
-        else { await runtimes.reclaim(principal, match[1]!); json(res, 200, { ok: true }); }
+        else { if (contexts.get(match[1]!,principal)) this.opts.collab?.pause(match[1]!); await runtimes.reclaim(principal, match[1]!); json(res, 200, { ok: true }); }
         return true;
       }
       json(res, 404, { error: "没有这个执行接口" });
     } catch (error) {
       if (!res.headersSent) {
-        if (error instanceof BrokerUpstreamError) {
+        if (error instanceof CollabError) {
+          json(res,error.status,{error:error.message,code:error.code,retryable:error.status===503});
+        } else if (error instanceof BrokerUpstreamError) {
           json(res, error.status, {
             error: {
               code: error.status,

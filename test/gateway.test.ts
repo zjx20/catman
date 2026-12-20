@@ -3129,3 +3129,31 @@ test("回合被中止:被切走的回合写 history,不能顶掉用户刚切过�
   const last = agent.calls.at(-1);
   assert.notEqual(last?.resume, "sess-后台", "后台那段不该顶掉当前会话");
 });
+
+test("协作续接独立于后台 3 次额度，互斥且不会抢回已切走的会话", async () => {
+  const {f,h}=continuationGateway();
+  try {
+    await h.channel.receive(U1,"原问题");
+    const raw=f.contexts.all(U1)[0]!;
+    const ctx=raw;
+    await h.channel.receive(U1,"/新会话");
+    await h.channel.receive(U1,"另一问题");
+    const id=h.sessions.currentOf(U1)!.sessionId;
+    const wake=()=>h.gw.wakeCollaboration(ctx,"成员已返回",()=>true,new AbortController().signal);
+    for(let i=0;i<5;i++) {
+      const result=wake();
+      assert.ok(result);
+      assert.equal(wake(),undefined);
+      assert.equal(await result,true);
+      assert.equal(h.agent.calls.at(-1)?.resume,ctx.sdkSessionId);
+      assert.equal(h.agent.calls.at(-1)?.maxTurns,undefined);
+      assert.equal(h.agent.calls.at(-1)?.maxBudgetUsd,undefined);
+      assert.equal(h.sessions.currentOf(U1)?.sessionId,id);
+    }
+    for(let i=0;i<4;i++){
+      f.runtimes.notifyUser(U1,ctx.id,"后台结果",false,"task");
+      await h.gw.flushContinuations();
+    }
+    assert.equal(h.agent.calls.length,10);
+  } finally { await h.gw.stop(); f.cleanup(); }
+});

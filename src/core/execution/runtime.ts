@@ -91,6 +91,7 @@ export class RuntimeManager {
     notify: (userKey: string, text: string) => Promise<void>;
     delegation?: (key: string, id: string) => Delegation | undefined;
     media?: (r: RuntimeRecord, req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, path: string) => Promise<void>;
+    collaborationBusy?: (contextId: string) => boolean;
     harnessFor?: (userKey: string) => Config["harness"];
     disabledSkills?: () => readonly string[];
     docker?: DockerCommand; now?: () => number;
@@ -278,6 +279,7 @@ export class RuntimeManager {
       const env: NodeJS.ProcessEnv = { ...(scope ? {} : networkEnvironment(this.config.apiBase, codex?.codexModelApiBase, codex?.codexAccountApiBase)), PATH: "/runtime/bin:/usr/local/bin:/usr/bin:/bin", HOME: p.sdk,
         ...harness.containerEnv(p), CATMAN_CONTEXT_DIR: p.work, CATMAN_USER_PRIVATE_DIR: "/user", TINI_SUBREAPER: "1", CATMAN_TASKS_DIR: p.tasks,
         CATMAN_API_BASE: this.config.apiBase, CATMAN_RUNTIME_TOKEN: r.token, TZ: this.config.tz };
+      if (context.userKey.startsWith("delegate:collab:")) env.CATMAN_COLLAB_MEMBER = "1";
       const general = scope && networkGrants.some(g => scope.grants.includes(g));
       const media = scope?.grants.includes("service:mediacenter");
       if (scope && (general || media)) {
@@ -418,6 +420,8 @@ esac
 `, { mode: 0o644 });
     const launcher = '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/task-cli.js "$@"\n';
     for (const name of ["catman-task", "catman-notify"]) writeFileSync(join(target, name), launcher, { mode: 0o755 });
+    if (!scope && context.kind==="chat" && this.config.persona==="primary")
+      writeFileSync(join(target,"catman-collab"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/collaboration/cli.js "$@"\n', {mode:0o755});
     writeFileSync(join(target, "catman-ops"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/ops-cli.js "$@"\n', { mode: 0o755 });
     writeFileSync(join(target, "catman-vault"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/vault-cli.js "$@"\n', { mode: 0o755 });
     return { projection: target, skillGroups };
@@ -693,6 +697,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
         const expired = r.tasks.find(t => !t.endedAt && this.now() >= t.deadlineAt + 5000);
         if (expired) { await this.stop(r.contextId, `后台任务「${expired.name}」超时且未退出`); continue; }
         const registeredUntil = Math.max(0, ...r.tasks.filter(t => t.status === "running").map(t => t.deadlineAt));
+        if (this.opts.collaborationBusy?.(r.contextId)) continue;
         const noActiveWork = snapshot.agents?.length === 0 && snapshot.unmanaged?.length === 0 && !r.tasks.some(t => t.endedAt === undefined) && ![...this.retainers].some(retain => retain(r));
         if (noActiveWork && (r.harness ?? "claude") !== expectedHarness) {
           await this.stop(r.contextId, "执行引擎已切换", true); continue;

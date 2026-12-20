@@ -61,6 +61,7 @@ export const BUILTIN_SKILLS: readonly string[] = [
   ...GENERATED_SKILLS,
   OPS_SKILL,
   WEBGRAB_SKILL,
+  "catman-collab",
   VAULT_SKILL,
 ];
 

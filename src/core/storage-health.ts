@@ -14,7 +14,7 @@ const check = (path: string) => lstat(path).catch((e: NodeJS.ErrnoException) => 
 });
 const knownExecution = new Set(["contexts.json", "runtimes.json", "events.json", "schema.json",
   "storage-bridge", "storage-health.json", "generated-skills", "ops", "wrappers", "builds", "projections",
-  "codex-ca", "harness", "continuations.json", "model-catalog.json", "codex-models.json", "shared-tools.json",
+  "codex-ca", "harness", "continuations.json", "collaboration", "model-catalog.json", "codex-models.json", "shared-tools.json",
   "cron-handles.json"]);
 type Report = { at: number; warnings: string[]; cacheKiB: Record<string, number>; truncated: boolean };
 

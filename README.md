@@ -1439,3 +1439,15 @@ catman-vault ssh --auth-id tokyo-check opc-tokyo 'df -h'
 管理员在 Git 托管平台把公钥登记为目标仓库的专用 deploy key，并为它开启写权限。然后在 Catman 使用 `/设置发布密钥`，查看绑定的仓库、分支和凭据名，并复制消息代码块里的网址，在浏览器中上传或粘贴对应私钥。再次运行该指令，看到「远端代码同步已就绪」后再发布。专用凭据只能由发布任务领取。
 
 绑定所有者的 `/发布` 一次批准部署和观察期之后的快进推送。审批绑定目标 SHA、远端、分支、凭据版本和可信主机公钥，跨发布重启保留。其他管理员发布到本机。部署失败、回滚、配置变更或超时使该次推送授权失效。推送失败独立报告，线上发布照常完成。
+
+## 跨引擎会话协作
+
+普通主人格聊天可用内置 `catman-collab` Skill，参见 [申请和派单示例](skills/user/catman-collab/SKILL.md)。控制面使用 Node 22.13+ 的 `node:sqlite`，消息数据库位于 `execution/collaboration/`，不向 worker 挂载。只在普通聊天的在飞回合接受运行时 API。成员使用独立委派身份、隔离网络及空授权清单，不接收主用户的目录、运维权限或个人服务。
+
+部署需让控制服务接入名为 `catman-delegates` 的 internal 网络。已使用 `docker-compose.mcp.yml` 时可直接复用。否则在部署现有 Compose 文件的基础上叠加 `docker-compose.collab.yml`，保留原有主网络，确认控制面与模型代理可从该网络解析。无需公网 MCP 服务。没有隔离网络时成员启动失败，不回退到普通网络。
+
+- 用户用 `/批准协作` 或 `/拒绝协作` 加组 ID 决定申请，5 分钟未批则过期。审批绑定原会话、模型和用途。查看 `/协作状态`，用 `/结束协作` 加组 ID 主动终止。
+- 同一主会话一组，一至两名成员。为小内存设备全站一次只启动一个成员回合，仍共享全局推理名额。每轮释放成员容器，下一次恢复同一 SDK 工作目录与会话。无法恢复的 ACP 引擎会返回 CONTEXT_LOST。主会话可独立休眠，原聊天被切走时以后台方式交付。
+- 主动回收主容器仅暂停唤醒，原会话新输入可解除。取消会暂停整组并取消未完成请求，需 `/继续协作` 加组 ID 明确恢复。控制面重启后未知结果标为 interrupted，不自动重跑。
+- 协作派单、协作唤醒次数和执行时长没有默认硬上限，默认每 30 次启动提醒一次（可用 `CATMAN_COLLAB_REMINDER_EVERY` 调整）。模型自身、用户配额、全局并发和容器资源限制仍适用。连续唤醒失败 3 次暂停并保留结果。普通后台任务的续接额度和超时不受影响。
+- `/api/runtime/collab/` 下 GET models、groups、groups/{id}、groups/{id}/events?after=N、groups/{id}/messages/{messageId}，POST requests、groups/{id}/batches、groups/{id}/messages/{messageId}/cancel、groups/{id}/members/{memberId}/close、groups/{id}/close。HTTP 不提供批准接口。回滚至不支持协作的版本前先结束现有协作组。

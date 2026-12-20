@@ -108,6 +108,7 @@ interface AcpConfigOption {
 }
 
 export interface AcpTurnInput {
+  onModel?: (id: string) => void;
   prompt: string;
   attachments: readonly Attachment[];
   ambient?: string;
@@ -119,6 +120,7 @@ export interface AcpTurnInput {
 }
 
 export interface AcpTurnResult {
+  partial?: boolean;
   text: string;
   sessionId: string;
   isError: boolean;
@@ -129,6 +131,7 @@ export interface AcpSessionOptions {
   cwd: string;
   /** 用于不支持内联 image 块的 ACP 服务端回退写入附件并发送 resource_link。 */
   attachmentFallbackDir?: string;
+  strictResume?: boolean;
   resumeSessionId?: string;
   model?: string;
   effort?: string;
@@ -506,6 +509,8 @@ export class AcpSession {
           assertSafeSessionId(targetResume);
           if (this.caps.sessionCapabilities?.resume) {
             setupRes = await this.rpc("session/resume", { sessionId: targetResume, ...commonParams });
+            if (this.opts.strictResume && setupRes?.sessionId && setupRes.sessionId !== targetResume)
+              throw Error("CONTEXT_LOST: 恢复会话 ID 不匹配");
             this.sessionId = targetResume;
           } else if (this.caps.loadSession) {
             this.replaying = true;
@@ -514,8 +519,11 @@ export class AcpSession {
             } finally {
               this.replaying = false;
             }
+            if (this.opts.strictResume && setupRes?.sessionId && setupRes.sessionId !== targetResume)
+              throw Error("CONTEXT_LOST: 恢复会话 ID 不匹配");
             this.sessionId = targetResume;
           } else {
+            if (this.opts.strictResume) throw Error("CONTEXT_LOST: 引擎不支持恢复原会话");
             setupRes = await this.rpc("session/new", commonParams);
             this.sessionId = assertSafeSessionId(String(setupRes?.sessionId ?? ""));
           }
@@ -570,6 +578,7 @@ export class AcpSession {
           choices.find((c) => c.value === target) ??
           choices.find((c) => c.value.toLowerCase() === target.toLowerCase() || c.name.toLowerCase() === target.toLowerCase());
         const valueToSet = hit ? hit.value : choices.length === 0 ? target : undefined;
+        if (!valueToSet && this.opts.strictResume) throw Error("ENGINE_UNAVAILABLE: 模型不受支持");
         if (valueToSet && valueToSet !== modelOpt.currentValue) {
           const res = await this.rpc<{ configOptions?: AcpConfigOption[] }>("session/set_config_option", {
             sessionId: this.sessionId,
@@ -926,6 +935,8 @@ export class AcpSession {
         void (async () => {
           try {
             await this.ensureInitialized(turn.onSessionId);
+            const chosen = this.configOptions.find(o => o.category === "model" || o.id === "model");
+            if (typeof chosen?.currentValue === "string") turn.onModel?.(chosen.currentValue);
             this.opts.transcript?.recordUser(this.sessionId, turn.prompt, turn.attachments);
 
             let nextPrompt: { prompt: string; attachments: readonly Attachment[]; ambient?: string } | undefined = {
@@ -933,6 +944,7 @@ export class AcpSession {
               attachments: turn.attachments,
               ambient: turn.ambient,
             };
+            let partial = false;
             let isError = false;
 
             while (nextPrompt && !state.cancelling && !this.closed) {
@@ -982,6 +994,7 @@ export class AcpSession {
                 break;
               }
               if (stopReason === "max_turn_requests" || stopReason === "max_tokens") {
+                partial = true;
                 if (!state.replies.length) {
                   isError = true;
                   state.replies.push(`回合触及模型上限(${stopReason})`);
@@ -1005,6 +1018,7 @@ export class AcpSession {
               text,
               sessionId: this.sessionId,
               isError,
+              ...(partial ? { partial } : {}),
               turns: Math.max(1, state.modelSteps),
             });
           } catch (err) {

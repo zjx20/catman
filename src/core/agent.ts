@@ -18,6 +18,7 @@ import { neutralizeControlTags } from "./untrusted-content.js";
  */
 
 export interface AgentReply {
+  partial?: boolean;
   /** 要发回给用户的最终文本。 */
   text: string;
   /** 本轮的 session id;供会话层记录以便下次 resume。 */
@@ -102,6 +103,8 @@ export class ProgressFan {
 export type AgentFeed = (prompt: string, attachments: readonly Attachment[]) => boolean;
 
 export interface AgentRunOptions {
+  onModel?: (id: string) => void;
+  strictResume?: boolean;
   context?: ExecutionContext;
   /** 由 cron 执行器生成的单次结果路径，不从任务输入透传任意环境变量。 */
   cronResultFile?: string;
@@ -328,10 +331,15 @@ export class Agent {
       ? { ...this.config, harness: opts.harness }
       : this.config;
     const harness = resolveHarness(effectiveConfig);
+    if (opts.strictResume && context.sdkStarted &&
+      (context.sdkSessionId !== opts.resumeSessionId || (context.harness ?? "claude") !== harness.id)) throw Error("CONTEXT_LOST");
     e.runtimes.activity(context.id);
     const runtime = await e.runtimes.ensure(context, harness.id);
     const paths = e.contexts.paths(context);
     let activeContext = e.contexts.get(context.id, context.userKey) ?? context;
+    if (opts.strictResume && (activeContext.sdkSessionId !== context.sdkSessionId ||
+      activeContext.sdkStarted !== context.sdkStarted)) throw Error("CONTEXT_LOST");
+    if (opts.abortController?.signal.aborted) throw Error("已取消");
     let entry = this.live.get(activeContext.id);
     if (entry && !entry.session.alive) { this.live.delete(activeContext.id); entry = undefined; }
     let harnessSwitchNote = "";
@@ -393,6 +401,7 @@ export class Agent {
       const session = harness.openSession({
         config: codex ? { ...effectiveConfig, model: startupModel } : effectiveConfig,
         context: activeContext,
+        strictResume: opts.strictResume,
         paths,
         wrapperPath: e.runtimes.wrapper(activeContext, runtime),
         env,
@@ -436,9 +445,11 @@ export class Agent {
       ...(ambient ? { ambient } : {}),
       signal: opts.abortController?.signal,
       onSessionId: id => {
+        if (opts.strictResume && activeContext.sdkStarted && id !== activeContext.sdkSessionId) throw Error("CONTEXT_LOST");
         e.contexts.started(activeContext.id, id, harness.id);
         opts.onSessionId?.(id);
       },
+      onModel: opts.onModel,
       onAlive: () => opts.onAlive?.(),
       onProgress: ev => {
         e.runtimes.activity(activeContext.id);

@@ -1,3 +1,5 @@
+import { CollaborationManager } from "./core/collaboration/manager.js";
+import { internal as collabKey } from "./core/collaboration/store.js";
 import { delegated, validGrant } from "./core/mcp/delegation.js";
 import type { Delegates } from "./core/mcp/tasks.js";
 import { scheduleStorageHealth } from "./core/storage-health.js";
@@ -129,12 +131,14 @@ async function main(): Promise<void> {
 
   let gatewayRef: Gateway | undefined;
   const contexts = new ContextStore(config.dataDir);
+  let collab: CollaborationManager | undefined;
   let delegates: Delegates | undefined;
   const runtimes = new RuntimeManager(config, contexts, {
-    delegation: (key, id) => delegates?.scope(key, id),
+    delegation: (key, id) => collabKey(key) ? collab?.scope(key,id) : delegates?.scope(key, id),
     media: (r, req, res, path) => broker.proxy(req,res,r,path),
     isAdmin: userKey => settings.isAdmin(userKey),
-    harnessFor: userKey => prefs.effective(userKey).harness,
+    collaborationBusy: id => !!collab?.executing(id),
+    harnessFor: userKey => collab?.harness(userKey) ?? prefs.effective(userKey).harness,
     disabledSkills: () => settings.effective().disabledSkills,
     notify: async (userKey, text) => {
       if (!gatewayRef) throw new Error("渠道尚未启动");
@@ -303,9 +307,18 @@ async function main(): Promise<void> {
     },
     (userKey) => gatewayRef?.detachUser(userKey),
   );
+  if (config.persona==="primary") collab = new CollaborationManager({
+    contexts, runtimes, agent, catalog: modelCatalog, reminderEvery: config.collabReminderEvery,
+    currentHarness: user => prefs.effective(user).harness,
+    admitted:user => admission(user).ok,
+    allowlist:()=>settings.hasExplicitModelAllowlist() ? settings.effective().modelAllowlist : undefined,
+    slot:()=>gatewayRef?.delegateSlot(),
+    wake:(ctx,text,begin,signal)=>gatewayRef?.wakeCollaboration(ctx,text,begin,signal),
+    notify:(user,text)=>gatewayRef!.push(user,text,"announce"),
+  });
   const gateway = new Gateway({
     delegateCommand: (parent, arg) => delegates?.command(parent, arg) ?? "当前未启用 MCP 委派。",
-    execution,
+    execution: {...execution,collab},
     modelCatalog,
     channel,
     agent,
@@ -391,7 +404,7 @@ async function main(): Promise<void> {
     ...(bridgeClient ? { accounts: new IpcAccountsProxy(bridgeClient) } : {}),
     chat,
     contexts,
-    executionApi: new ExecutionApi({ config, contexts, runtimes, broker, turns, ops, vault, releasePush, isAdmin: userKey => settings.isAdmin(userKey) }),
+    executionApi: new ExecutionApi({ config, collab, contexts, runtimes, broker, turns, ops, vault, releasePush, isAdmin: userKey => settings.isAdmin(userKey) }),
     selfApi: { turns, prefs, users, sessions, settings, configDir, contexts, modelCatalog },
     notifyApi: {
       tokens: notifyTokens,
@@ -426,7 +439,9 @@ async function main(): Promise<void> {
     const deletedSessionIds: string[] = [];
     let cleanedContexts = 0;
     const active = new Set(runtimes.all().map(runtime => runtime.contextId));
+    const keep = collab?.prune(settings.effective().retentionMs);
     for (const context of contexts.all()) {
+      if (collabKey(context.userKey) || keep?.has(context.id)) continue;
       if (context.kind === "chat" && !active.has(context.id) && Date.now() - context.lastActivityAt > settings.effective().retentionMs) {
         deletedSessionIds.push(context.sdkSessionId, ...(context.previousSessionIds ?? []));
         contexts.remove(context.id);
@@ -455,6 +470,7 @@ async function main(): Promise<void> {
   const stopStorageHealth = config.persona === "primary" ? scheduleStorageHealth(config.dataDir, contexts) : undefined;
   let stopDelegates: (() => Promise<void>) | undefined;
   const shutdown = async () => {
+    collab?.stop();
     await stopDelegates?.();
     stopStorageHealth?.();
     console.info("正在关闭 catman…");
@@ -496,6 +512,7 @@ async function main(): Promise<void> {
   cron?.scheduler.start();
   runtimes.start();
   ops.start();
+  collab?.start();
   vault?.start();
   releasePush?.start();
 

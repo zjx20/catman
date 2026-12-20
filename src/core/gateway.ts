@@ -1,8 +1,9 @@
-import type { ContextStore } from "./execution/contexts.js";
+import type { ContextStore, ExecutionContext } from "./execution/contexts.js";
 import type { RuntimeManager } from "./execution/runtime.js";
 import type { VaultReleasePush } from "./execution/vault-release-push.js";
 import type { VaultService } from "./execution/vault.js";
 import { VaultError } from "./execution/vault-store.js";
+import type { CollaborationManager } from "./collaboration/manager.js";
 import type { OpsManager } from "./execution/ops.js";
 import type { ModelCatalog } from "./execution/model-catalog.js";
 import { BackgroundContinuations, CONTINUATION_TIMEOUT_MS, CONTINUATION_MAX_TURNS, CONTINUATION_MAX_USD, CHAT_MAX_TURNS } from "./execution/continuations.js";
@@ -158,7 +159,7 @@ const QUOTA_TIMEOUT_MS = 2_000;
 
 export interface GatewayOptions {
   delegateCommand?: (parent: string, arg: string) => string;
-  execution?: { contexts: ContextStore; runtimes: RuntimeManager; ops?: OpsManager; vault?: VaultService };
+  execution?: { contexts: ContextStore; runtimes: RuntimeManager; collab?: CollaborationManager; ops?: OpsManager; vault?: VaultService };
   /** 动态模型目录与各引擎就绪状态中心；用于 /引擎、/模型 跨引擎自动路由与故障切换引导。 */
   modelCatalog?: ModelCatalog;
   releasePush?: VaultReleasePush;
@@ -736,6 +737,24 @@ export class Gateway {
     if (this.queued || this.pending.size || !this.semaphore.available) return;
     return this.semaphore.acquire();
   }
+  // Reserve synchronously before the first await, just like a background continuation.
+  wakeCollaboration(context: ExecutionContext, text: string, begin: () => boolean, signal: AbortSignal) {
+    const user = context.userKey;
+    const ready = () => this.admission(user).ok && !this.pending.has(user) && !this.queues.has(user)
+      && !this.execution?.runtimes.all(user).some(r => r.contextId === context.id && r.sdkTasks.length);
+    if (!this.semaphore.available || this.queued || this.pending.size || !ready() || this.turns.allFor(user).some(t => t.contextId === context.id)) return;
+    const prefs = this.prefs.effective(user);
+    if (prefs.harness !== (context.harness ?? "claude")) return;
+    const cwd = this.users.ensureWorkspace(user);
+    const turn = this.turns.mint(user);
+    turn.ctx.contextId = context.id;
+    turn.ctx.detached = this.sessions.currentOf(user)?.sessionId !== context.sdkSessionId;
+    const abort = () => turn.ctx.abort.abort();
+    signal.addEventListener("abort",abort,{once:true});
+    return this.runTurn(user,text,[],cwd,prefs,{isNew:false,resumeSessionId:context.sdkSessionId},
+      turn,{events:[],collab:true,begin:()=>ready() && begin()})
+      .finally(()=>signal.removeEventListener("abort",abort));
+  }
   constructor(opts: GatewayOptions) {
     this.delegateCommand = opts.delegateCommand;
     this.execution = opts.execution;
@@ -1208,6 +1227,7 @@ export class Gateway {
           } else {
             if (!this.execution.contexts.get(id, userKey)) throw new Error("没有这个执行环境");
             this.continuations?.pause(id);
+            this.execution.collab?.pause(id);
             await this.execution.runtimes.reclaim(userKey, id);
             await this.trySend(userKey, `执行环境 ${id} 已回收，工作目录保留。`, "回收确认");
           }
@@ -1248,6 +1268,7 @@ export class Gateway {
         const current = this.sessions.currentOf(userKey);
         const contextId = this.turns.foregroundFor(userKey)?.contextId ?? (current && this.execution?.contexts.bySession(userKey, current.sessionId)?.id);
         if (contextId) this.continuations?.pause(contextId);
+        const pausedGroup = contextId && this.execution?.collab?.pause(contextId,true);
         // 还在聚合窗口里的消息也算"正在处理" —— 用户看不见队列,他要取消的是
         // 刚发出去的那几条,不管它们变没变成回合。
         const dropped = this.dropPending(userKey);
@@ -1257,7 +1278,7 @@ export class Gateway {
         if (!fg) {
           await this.trySend(
             userKey,
-            dropped ? "好,刚发的还没开始处理,已经丢掉了。" : "现在没有正在跑的任务。",
+            pausedGroup ? "已暂停协作并取消未完成的请求。" : dropped ? "好,刚发的还没开始处理,已经丢掉了。" : "现在没有正在跑的任务。",
             "取消确认",
           );
           return;
@@ -1285,6 +1306,14 @@ export class Gateway {
     moreInputAfter: boolean,
   ): Promise<boolean> {
     switch (cmd.name) {
+      case "approveCollab":
+      case "denyCollab":
+      case "collabStatus":
+      case "resumeCollab":
+      case "endCollab": {
+        await this.trySend(userKey, this.execution?.collab?.command(userKey, cmd.name, arg.trim()) ?? "当前未启用协作。", "协作");
+        return true;
+      }
       case "delegates": {
         await this.trySend(userKey, this.delegateCommand?.(userKey, arg) ?? "当前未启用 MCP 委派。", "委派");
         return true;
@@ -2018,14 +2047,14 @@ export class Gateway {
     prefs: EffectiveUserPrefs,
     decision: Decision,
     turn: MintedTurn,
-    continuation?: { events: RuntimeEvent[]; begin: () => boolean },
+    continuation?: { events: RuntimeEvent[]; begin: () => boolean; collab?: boolean },
   ): Promise<boolean> {
     // 在首个 await（发回执 / 会话切换说明）前同步绑定 contextId 并重置续接预算：
     // 否则在等待回执发出的窗口内，后台续接定时器看不到这个已签发的前台回合，
     // 会并发拉起同一上下文的续接回合，撞上 maxTurns 差异把对方会话关掉。
     const context = this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
     if (context) turn.ctx.contextId = context.id;
-    if (context && !continuation) this.continuations?.reset(context.id);
+    if (context && !continuation) { this.continuations?.reset(context.id); this.execution?.collab?.userInput(context.id); }
     const pre = { cwd: context ? this.execution!.contexts.paths(context).work : cwd };
 
     // 本回合发出的所有回执(首条 + 每次追加输入各一条),收尾时一起撤回。
@@ -2130,8 +2159,10 @@ export class Gateway {
       if (continuation) {
         if (turn.ctx.abort.signal.aborted || !continuation.begin()) return false;
         isAdmin = this.settings.isAdmin(userKey);
-        automaticTimeout = setTimeout(() => { automaticTimedOut = true; turn.ctx.abort.abort(new Error("后台自动续接超过 5 分钟，已停止")); }, CONTINUATION_TIMEOUT_MS);
-        automaticTimeout.unref();
+        if (!continuation.collab) {
+          automaticTimeout = setTimeout(() => { automaticTimedOut = true; turn.ctx.abort.abort(new Error("后台自动续接超过 5 分钟，已停止")); }, CONTINUATION_TIMEOUT_MS);
+          automaticTimeout.unref();
+        }
       }
       if (this.modelCatalog) {
         const readiness = this.modelCatalog.checkAvailability(prefs.harness);
@@ -2174,7 +2205,11 @@ export class Gateway {
         ...(context ? { context } : {}),
         ...(ambient ? { ambient } : {}),
         resumeSessionId: decision.isNew ? undefined : decision.resumeSessionId,
-        ...(continuation ? { maxTurns: continuationTurns, maxBudgetUsd: CONTINUATION_MAX_USD, backgroundEventIds: continuation.events.map(e => e.id) } : {}),
+        ...(continuation?.collab ? { strictResume: true, backgroundEventIds: [] } : {}),
+        ...(continuation && !continuation.collab ? {
+          maxTurns: continuationTurns, maxBudgetUsd: CONTINUATION_MAX_USD,
+          backgroundEventIds: continuation.events.map(e => e.id),
+        } : {}),
         ...(prefs.model ? { model: prefs.model } : {}),
         ...(prefs.effort ? { effort: prefs.effort } : {}),
         env: this.childEnv(isAdmin, turn.token, userKey),
@@ -2241,7 +2276,7 @@ export class Gateway {
       });
       // 记这一回合用掉了多少步：下一次续接据此算"用户那份额度还剩多少"。
       // 用户回合和续接都要记，只记续接的话剩额度永远是满的。
-      if (context && typeof reply.turns === "number") this.continuations?.addTurns(context.id, reply.turns);
+      if (!continuation?.collab && context && typeof reply.turns === "number") this.continuations?.addTurns(context.id, reply.turns);
       // 产出记到哪,取决于这一轮还是不是前台:
       //   前台 → record() 写 current(常规路径);
       //   已被切走 → archiveTurn() 只更新 history —— 写 current 会把用户
@@ -2332,7 +2367,7 @@ export class Gateway {
       );
     } finally {
       if (automaticTimeout) clearTimeout(automaticTimeout);
-      if (continuation && turn.ctx.abort.signal.aborted && context) this.continuations?.pause(context.id);
+      if (continuation && !continuation.collab && turn.ctx.abort.signal.aborted && context) this.continuations?.pause(context.id);
       // 先摘掉 feed 再 revoke:此后到达的消息一律另起一轮。
       turn.ctx.feed = undefined;
       turn.revoke();

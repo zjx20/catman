@@ -28,6 +28,11 @@
  */
 
 export type CommandName =
+  | "approveCollab"
+  | "denyCollab"
+  | "collabStatus"
+  | "resumeCollab"
+  | "endCollab"
   | "delegates"
   | "setupReleaseVault"
   | "openVault"
@@ -107,6 +112,11 @@ export interface CommandDef {
 }
 
 export const COMMAND_TABLE: readonly CommandDef[] = [
+  { name: "approveCollab", canonical: "/批准协作", aliases: [], desc: "批准指定协作申请", immediate: false, takesArg: true, argHint: "组ID" },
+  { name: "denyCollab", canonical: "/拒绝协作", aliases: [], desc: "拒绝协作申请", immediate: false, takesArg: true, argHint: "组ID" },
+  { name: "collabStatus", canonical: "/协作状态", aliases: [], desc: "查看协作组与待审批请求", immediate: false, takesArg: true, argHint: "组ID" },
+  { name: "resumeCollab", canonical: "/继续协作", aliases: [], desc: "恢复指定协作组", immediate: false, takesArg: true, argHint: "组ID" },
+  { name: "endCollab", canonical: "/结束协作", aliases: [], desc: "停止协作组及其自动唤醒", immediate: false, takesArg: true, argHint: "组ID" },
   { name: "delegates", canonical: "/委派", aliases: ["/mcp"], desc: "管理 MCP 子用户、权限与任务", immediate: false, takesArg: true, argHint: "帮助" },
   { name: "setupReleaseVault", canonical: "/设置发布密钥", aliases: ["/保险箱发布设置", "/vault-release-setup"], desc: "查看远端代码仓库同步设置，获取发布密钥的录入网址", immediate: false, adminOnly: true },
   { name: "openVault", canonical: "/保险箱录入", aliases: ["/vault-enroll"], desc: "获取录入个人保险箱凭据的短期链接", immediate: false },

@@ -130,6 +130,7 @@ export interface Config {
   maxConcurrentTurns: number;
   /** 全部活跃上下文的容器数量上限，包含后台任务。 */
   maxActiveRuntimes: number;
+  collabReminderEvery?: number;
   /** 无用户交互或助手响应的回收期限，提前十分钟预告。 */
   runtimeIdleMs: number;
   /** 每个上下文容器的内存上限。 */
@@ -290,6 +291,7 @@ export function loadConfig(): Config {
     hostDataDir,
     tz: str("TZ", "UTC"),
     maxActiveRuntimes: boundedNum("CATMAN_MAX_ACTIVE_RUNTIMES", persona === "rescue" ? 1 : 3, 1, 16),
+    collabReminderEvery: boundedNum("CATMAN_COLLAB_REMINDER_EVERY", 30, 1, 100000),
     runtimeIdleMs: boundedNum("CATMAN_RUNTIME_IDLE_MS", HOUR, 10 * 60_000, 7 * DAY),
     sessionMemoryLimit: str("CATMAN_SESSION_MEMORY", "700m"),
     sessionImage: str("CATMAN_SESSION_IMAGE", "catman-env:1"),
