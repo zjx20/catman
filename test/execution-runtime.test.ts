@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DockerFailure, RuntimeManager, dockerCommand } from "../src/core/execution/runtime.js";
 import { ContextStore } from "../src/core/execution/contexts.js";
@@ -258,6 +258,97 @@ test("任务数超过运行态缓存后，重复巡检仍只生成一条最终�
     assert.equal(f.notices.length, tasks.length, "重复快照和渠道重试都不能重建结果事件");
   } finally { manager.close(); f.cleanup(); }
 });
+test("任务状态和事件分别持久化，重复上报和重复确认都不重写文件", async () => {
+  const f = executionFixture();
+  try {
+    const c = f.contexts.chat("alice"), r = await f.runtimes.ensure(c);
+    const records = join(f.config.dataDir, "execution/runtimes.json"), events = join(f.config.dataDir, "execution/events.json");
+    f.runtimes.report(c.id, "notice", "once");
+    utimesSync(events, 1, 1);
+    const task = { id: `t_${randomUUID()}`, name: "live", command: "node", status: "running" as const,
+      startedAt: f.time(), deadlineAt: f.time() + 1000 };
+    f.runtimes.taskEvent(r.token, task, "");
+    assert.equal(JSON.parse(readFileSync(records, "utf8"))[0].tasks[0].id, task.id);
+    assert.equal(statSync(events).mtimeMs, 1000);
+    utimesSync(records, 1, 1);
+    f.runtimes.taskEvent(r.token, task, "");
+    f.runtimes.acknowledge(["once"]);
+    assert.equal(JSON.parse(readFileSync(events, "utf8"))[0].consumed, true);
+    utimesSync(events, 1, 1);
+    f.runtimes.acknowledge(["once"]);
+    f.runtimes.report(c.id, "duplicate", "once");
+    for (const file of [records, events]) assert.equal(statSync(file).mtimeMs, 1000, file);
+  } finally { f.cleanup(); }
+});
+
+test("152 条终态超过缓存，控制面重启后重复巡检不落盘，仍能补报窗口外的新结果", async () => {
+  const f = executionFixture();
+  let restarted: RuntimeManager | undefined;
+  try {
+    const c = f.contexts.chat("alice"), r = await f.runtimes.ensure(c);
+    const history = Array.from({ length: 152 }, (_, i) => ({
+      id: `t_${randomUUID()}`, name: `old ${i}`, command: "node", status: "completed" as const,
+      startedAt: f.time(), deadlineAt: f.time() + 1000, endedAt: f.time(),
+    }));
+    f.tasks.push(...history);
+    f.runtimes.close();
+    const records = join(f.config.dataDir, "execution/runtimes.json"), events = join(f.config.dataDir, "execution/events.json");
+    writeFileSync(records, JSON.stringify([{ ...r, tasks: history.slice(-100) }]));
+    writeFileSync(events, JSON.stringify(history.map((task, i) => ({
+      id: i === 0 ? `task:${r.container}:${task.id}:completed` : `task:${c.id}:${task.id}`,
+      contextId: c.id, userKey: c.userKey, delivered: true, consumed: true, text: "done", at: f.time(),
+    }))));
+    restarted = new RuntimeManager(f.config, f.contexts, f.options);
+    await restarted.ensure(c);
+    // 用固定的旧时间检测原子替换，即使写回内容完全相同也会被发现。
+    for (const file of [records, events]) utimesSync(file, 1, 1);
+    await restarted.tick();
+    f.tasks.reverse();
+    await restarted.tick();
+    for (const file of [records, events]) assert.equal(statSync(file).mtimeMs, 1000, file);
+    assert.equal(f.notices.length, 0);
+
+    const missed = { ...history[0]!, id: `t_${randomUUID()}`, name: "missed" };
+    f.tasks.unshift(missed);
+    writeFileSync(join(f.contexts.paths(c).tasks, `${missed.id}.log`), "recovered output");
+    await restarted.tick();
+    await restarted.tick();
+    assert.equal(f.notices.length, 1);
+    assert.match(f.notices[0]!, /recovered output/);
+    assert.equal(restarted.continuations().length, 1);
+    assert.equal(restarted.all()[0]!.tasks.length, 100);
+  } finally { restarted?.close(); f.cleanup(); }
+});
+
+test("大量终态不能挤掉运行中和等待退出的任务，重复快照不写盘", async () => {
+  const f = executionFixture();
+  try {
+    const c = f.contexts.cron("alice", "history"), r = await f.runtimes.ensure(c);
+    const running = { id: `t_${randomUUID()}`, name: "live", command: "node", status: "running" as const,
+      startedAt: f.time(), deadlineAt: f.time() + 1000 };
+    const stopping = { ...running, id: `t_${randomUUID()}`, status: "timeout" as const };
+    f.tasks.push(running, stopping);
+    for (let i = 0; i < 110; i++) {
+      const id = `t_${randomUUID()}`;
+      f.runtimes.ownCronTask(r, id);
+      f.tasks.push({ ...running, id, status: "completed", endedAt: f.time() + i });
+    }
+    await f.runtimes.tick();
+    const saved = f.runtimes.all()[0]!.tasks;
+    assert.equal(saved.length, 100);
+    assert.deepEqual(saved.filter(t => t.endedAt === undefined), [running, stopping]);
+    const path = join(f.config.dataDir, "execution/runtimes.json");
+    utimesSync(path, 1, 1);
+    await f.runtimes.tick();
+    assert.equal(statSync(path).mtimeMs, 1000);
+    assert.equal(f.notices.length, 0);
+    f.tasks[1] = { ...stopping, endedAt: f.time() + 1001 };
+    await f.runtimes.tick();
+    assert.equal(f.notices.length, 1);
+    assert.match(f.notices[0]!, /超过执行时限/);
+  } finally { f.cleanup(); }
+});
+
 test("通知渠道阻塞也不延迟容器截止回收", async () => {
   const f = executionFixture(); let release!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });
