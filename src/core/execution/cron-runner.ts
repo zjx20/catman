@@ -3,10 +3,10 @@ import { ContextStore, readTenantFile } from "./contexts.js";
 import { RuntimeManager } from "./runtime.js";
 import type { CronStore } from "../cron/store.js";
 import type { LaunchSpec, PollResult, ScriptRunner } from "../cron/runner.js";
-import type { TaskRecord } from "./task-supervisor.js";
+import { resultName, type TaskRecord } from "./task-supervisor.js";
 import { readJsonFile, writeJsonFileAtomic } from "../file-store.js";
 
-interface Handle { run: string; contextId: string; taskId: string; userKey: string }
+interface Handle { version?: 2; run: string; contextId: string; taskId: string; userKey: string }
 /** Both script and agent cron use the owner's persistent cron context and home. */
 export class ContextScriptRunner implements ScriptRunner {
   private handles: Handle[];
@@ -28,28 +28,31 @@ export class ContextScriptRunner implements ScriptRunner {
       const task = await this.runtimes.startCronTask(runtime, {
         name: job.name, cmd: [...spec.cmd], env: spec.env, cwd: this.contexts.paths(context).work, timeoutMs: job.timeoutMs,
       });
-      this.handles.push({ run: spec.container, contextId: context.id, taskId: task.id, userKey: job.userKey }); this.save();
+      this.handles.push({ version: runtime.taskProtocol, run: spec.container, contextId: context.id, taskId: task.id, userKey: job.userKey }); this.save();
       return { ok: true };
     } catch (error) { return { ok: false, error: String(error) }; }
   }
   async poll(run: string): Promise<PollResult> {
     const handle = this.handles.find(h => h.run === run); if (!handle) return { state: "gone" };
     const runtime = this.runtimes.all(handle.userKey).find(r => r.contextId === handle.contextId);
-    // 容器消失不等于任务没跑完:执行环境有空闲回收(15 秒巡检,任务一结束就可能被删),
-    // 而调度器 30 秒才收一次结果,慢一点也不稀奇。supervisor 会把终态写进 tasks.json,
-    // 容器已经不在时改读盘上这份,否则一次成功的执行会被记成 interrupted。
-    const tasks: TaskRecord[] = runtime
-      ? JSON.parse(await this.runtimes.rpc(runtime, "/tasks"))
-      : this.persistedTasks(handle);
-    const task = tasks.find(t => t.id === handle.taskId);
-    if (!task) return { state: "gone" };
-    // 还挂着 running 却没有容器:现场确实丢了,让调度器照实记。
-    if (task.status === "running") return runtime ? { state: "running" } : { state: "gone" };
+    // 终态先于通知落盘。即使 worker 已确认、回收或替换，也能按 ID 取回结果。
+    const c = this.contexts.get(handle.contextId, handle.userKey);
+    if (!c) return { state: "gone" };
+    const dir = this.contexts.paths(c).tasks;
+    const data = readTenantFile(dir, resultName(handle.taskId));
+    let task: TaskRecord | undefined = data ? JSON.parse(data) : undefined;
+    if (!task && runtime) {
+      if (runtime.taskProtocol === 2) task = JSON.parse(await this.runtimes.rpc(runtime, `/tasks/${handle.taskId}`));
+      else task = (JSON.parse(await this.runtimes.rpc(runtime, "/tasks")) as TaskRecord[]).find(t => t.id === handle.taskId);
+    }
+    // 仅升级前还未收走的 cron 句柄可能需要这份旧文件。新任务不扫描旧历史。
+    if (!task && !handle.version) {
+      const old: TaskRecord[] = JSON.parse(readTenantFile(dir, "tasks.json") ?? "[]");
+      task = old.find(t => t.id === handle.taskId);
+    }
+    if (!task || task.id !== handle.taskId) return { state: "gone" };
+    if (task.endedAt === undefined) return runtime ? { state: "running" } : { state: "gone" };
     return { state: "exited", exitCode: task.status === "completed" ? 0 : task.exitCode || 1 };
-  }
-  private persistedTasks(handle: Handle): TaskRecord[] {
-    const c = this.contexts.get(handle.contextId, handle.userKey); if (!c) return [];
-    return readJsonFile<TaskRecord[]>(join(this.contexts.paths(c).tasks, "tasks.json"), []);
   }
   async logs(run: string): Promise<string> {
     const handle = this.handles.find(h => h.run === run); if (!handle) return "";

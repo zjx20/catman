@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DockerFailure, RuntimeManager, dockerCommand } from "../src/core/execution/runtime.js";
 import { ContextStore } from "../src/core/execution/contexts.js";
@@ -169,22 +169,22 @@ test("已完成任务不随容器重建重播；旧运行任务转为中断后�
   } finally { f.cleanup(); }
 });
 
-test("历史终态按建容器前的快照识别，不依赖时钟先后；重启认领保留基线并接收停机期间的新结果", async () => {
+test("新容器忽略旧任务和事件，重启认领仍接收停机期间的新结果", async () => {
   const f = executionFixture();
   let restarted: RuntimeManager | undefined;
   try {
     const c = f.contexts.cron("alice", "checkin"), dir = f.contexts.paths(c).tasks;
-    // A clock adjustment can make an old terminal timestamp look newer than the new runtime.
+    // 超过 readTenantFile 单文件上限也不应影响创建容器。
     const history = Array.from({ length: 105 }, () => ({ id: `t_${randomUUID()}`, name: "old checkin", command: "node", status: "completed" as const, startedAt: f.time(), deadlineAt: f.time() + 1000, endedAt: f.time() + 20 }));
     const running = { ...history[0]!, id: `t_${randomUUID()}`, status: "running" as const, endedAt: undefined };
-    writeFileSync(join(dir, "tasks.json"), JSON.stringify([...history, running]));
+    writeFileSync(join(dir, "tasks.json"), " ".repeat(1024 * 1024) + JSON.stringify([...history, running]));
     const runtime = await f.runtimes.ensure(c);
-    assert.equal(runtime.inheritedTaskIds?.length, history.length);
-    for (const task of history) f.runtimes.taskEvent(runtime.token, task, "old result");
+    assert.equal("inheritedTaskIds" in runtime, false);
+    assert.deepEqual(runtime.tasks, []);
     assert.equal(f.runtimes.pending(c.id).length, 0);
     f.runtimes.close();
     const current = { ...running, status: "completed" as const, endedAt: f.time() + 30 };
-    writeFileSync(join(dir, "tasks.json"), JSON.stringify([...history, current]));
+    writeFileSync(join(f.config.dataDir, "execution/events.json"), JSON.stringify([{ id: "old", contextId: c.id, text: "ignored", wake: "task" }]));
     restarted = new RuntimeManager(f.config, f.contexts, f.options);
     const adopted = await restarted.ensure(c);
     assert.equal(adopted.container, runtime.container);
@@ -200,41 +200,41 @@ test("收到超时中的快照后仍接受最终退出事件，只在确认退�
     const task = { id: `t_${randomUUID()}`, name: "slow", command: "node", status: "timeout" as const, startedAt: f.time(), deadlineAt: f.time() + 1000 };
     f.runtimes.taskEvent(r.token, task, ""); assert.equal(f.runtimes.pending(c.id).length, 0);
     f.runtimes.taskEvent(r.token, { ...task, endedAt: f.time() + 1001 }, "stopped");
-    assert.equal(f.runtimes.all()[0]?.tasks[0]?.endedAt, f.time() + 1001);
+    assert.deepEqual(f.runtimes.all()[0]?.tasks, []);
     assert.equal(f.runtimes.pending(c.id).length, 1);
   } finally { f.cleanup(); }
 });
 
-for (const legacy of [false, true]) {
-  test(`通知身份跨容器和控制面重启稳定，已消费结果不重新入队（${legacy ? "旧版事件键" : "当前事件键"}）`, async () => {
+for (const deliveredFirst of [false, true]) {
+  test(`两边确认后才清除正文，跨容器和重启去重（先${deliveredFirst ? "投递" : "消费"}）`, async () => {
     const f = executionFixture();
     let restarted: RuntimeManager | undefined;
     try {
-      const c = f.contexts.chat("alice"), first = await f.runtimes.ensure(c);
-      const task = { id: `t_${randomUUID()}`, name: "download", command: "curl", status: "completed" as const, startedAt: f.time(), deadlineAt: f.time() + 1000, endedAt: f.time() };
-      f.runtimes.taskEvent(first.token, task, "already delivered");
-      await f.runtimes.tick();
-      f.runtimes.acknowledge(f.runtimes.pending(c.id).map(e => e.id));
+      const c = f.contexts.chat("alice"), r = await f.runtimes.ensure(c);
+      const task = { id: `t_${randomUUID()}`, name: "download", command: "curl", status: "completed" as const,
+        startedAt: f.time(), deadlineAt: f.time() + 1000, endedAt: f.time() };
+      f.runtimes.taskEvent(r.token, task, "sensitive output");
+      const file = join(f.config.dataDir, "execution/pending-v2/0000000000000001.json");
+      const ids = f.runtimes.pending(c.id).map(e => e.id);
+      if (deliveredFirst) await f.runtimes.tick(); else f.runtimes.acknowledge(ids);
+      assert.match(readFileSync(file, "utf8"), /sensitive output/);
+      if (deliveredFirst) f.runtimes.acknowledge(ids); else await f.runtimes.tick();
+      assert.equal(existsSync(file), false);
       await f.runtimes.stop(c.id, "recreate", true);
       f.runtimes.close();
-      if (legacy) {
-        const path = join(f.config.dataDir, "execution/events.json");
-        const events = JSON.parse(readFileSync(path, "utf8"));
-        events[0].id = `task:${first.container}:${task.id}:${task.status}`;
-        writeFileSync(path, JSON.stringify(events));
-      }
       restarted = new RuntimeManager(f.config, f.contexts, f.options);
       const second = await restarted.ensure(c);
-      assert.equal(second.createdAt, task.endedAt, "用同毫秒场景验证稳定身份，而不依赖时间过滤");
       restarted.taskEvent(second.token, task, "should not replay");
+      restarted.taskEvent(second.token, { ...task, endedAt: undefined, status: "running" }, "");
       await restarted.tick();
       assert.equal(restarted.pending(c.id).length, 0);
+      assert.equal(restarted.all()[0]!.tasks.length, 0);
       assert.equal(f.notices.length, 1);
     } finally { restarted?.close(); f.cleanup(); }
   });
 }
 
-test("任务数超过运行态缓存后，重复巡检仍只生成一条最终事件，渠道失败可继续投递原事件", async () => {
+test("大量结果同时到达，重复巡检仍只生成一条最终事件，渠道失败可继续投递原事件", async () => {
   const f = executionFixture();
   let fail = true;
   const manager = new RuntimeManager(f.config, f.contexts, { ...f.options, notify: async (_user, text) => { if (fail) throw new Error("channel unavailable"); f.notices.push(text); } });
@@ -253,7 +253,7 @@ test("任务数超过运行态缓存后，重复巡检仍只生成一条最终�
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.notices.length, tasks.length);
     await manager.tick();
-    const events = JSON.parse(readFileSync(join(f.config.dataDir, "execution/events.json"), "utf8"));
+    const events = readdirSync(join(f.config.dataDir, "execution/pending-v2"));
     assert.equal(events.length, tasks.length);
     assert.equal(f.notices.length, tasks.length, "重复快照和渠道重试都不能重建结果事件");
   } finally { manager.close(); f.cleanup(); }
@@ -262,7 +262,7 @@ test("任务状态和事件分别持久化，重复上报和重复确认都不�
   const f = executionFixture();
   try {
     const c = f.contexts.chat("alice"), r = await f.runtimes.ensure(c);
-    const records = join(f.config.dataDir, "execution/runtimes.json"), events = join(f.config.dataDir, "execution/events.json");
+    const records = join(f.config.dataDir, "execution/runtimes.json"), events = join(f.config.dataDir, "execution/pending-v2/0000000000000001.json");
     f.runtimes.report(c.id, "notice", "once");
     utimesSync(events, 1, 1);
     const task = { id: `t_${randomUUID()}`, name: "live", command: "node", status: "running" as const,
@@ -273,7 +273,7 @@ test("任务状态和事件分别持久化，重复上报和重复确认都不�
     utimesSync(records, 1, 1);
     f.runtimes.taskEvent(r.token, task, "");
     f.runtimes.acknowledge(["once"]);
-    assert.equal(JSON.parse(readFileSync(events, "utf8"))[0].consumed, true);
+    assert.equal(JSON.parse(readFileSync(events, "utf8")).consumed, true);
     utimesSync(events, 1, 1);
     f.runtimes.acknowledge(["once"]);
     f.runtimes.report(c.id, "duplicate", "once");
@@ -281,7 +281,7 @@ test("任务状态和事件分别持久化，重复上报和重复确认都不�
   } finally { f.cleanup(); }
 });
 
-test("152 条终态超过缓存，控制面重启后重复巡检不落盘，仍能补报窗口外的新结果", async () => {
+test("升级时已有旧 worker 的 152 条历史终态不重播，活动任务仍能补报，重复巡检不落盘", async () => {
   const f = executionFixture();
   let restarted: RuntimeManager | undefined;
   try {
@@ -293,22 +293,20 @@ test("152 条终态超过缓存，控制面重启后重复巡检不落盘，仍�
     f.tasks.push(...history);
     f.runtimes.close();
     const records = join(f.config.dataDir, "execution/runtimes.json"), events = join(f.config.dataDir, "execution/events.json");
-    writeFileSync(records, JSON.stringify([{ ...r, tasks: history.slice(-100) }]));
-    writeFileSync(events, JSON.stringify(history.map((task, i) => ({
-      id: i === 0 ? `task:${r.container}:${task.id}:completed` : `task:${c.id}:${task.id}`,
-      contextId: c.id, userKey: c.userKey, delivered: true, consumed: true, text: "done", at: f.time(),
-    }))));
+    const running = { ...history[0]!, id: `t_${randomUUID()}`, status: "running", endedAt: undefined };
+    writeFileSync(records, JSON.stringify([{ ...r, taskProtocol: undefined, tasks: [...history.slice(-99), running], inheritedTaskIds: history.map(t => t.id) }]));
+    writeFileSync(events, "[]");
     restarted = new RuntimeManager(f.config, f.contexts, f.options);
     await restarted.ensure(c);
-    // 用固定的旧时间检测原子替换，即使写回内容完全相同也会被发现。
     for (const file of [records, events]) utimesSync(file, 1, 1);
     await restarted.tick();
     f.tasks.reverse();
     await restarted.tick();
     for (const file of [records, events]) assert.equal(statSync(file).mtimeMs, 1000, file);
     assert.equal(f.notices.length, 0);
-
-    const missed = { ...history[0]!, id: `t_${randomUUID()}`, name: "missed" };
+    assert.equal(restarted.all()[0]!.tasks.length, 1);
+    assert.equal("inheritedTaskIds" in restarted.all()[0]!, false);
+    const missed = { ...history[0]!, id: running.id, name: "missed" };
     f.tasks.unshift(missed);
     writeFileSync(join(f.contexts.paths(c).tasks, `${missed.id}.log`), "recovered output");
     await restarted.tick();
@@ -316,8 +314,29 @@ test("152 条终态超过缓存，控制面重启后重复巡检不落盘，仍�
     assert.equal(f.notices.length, 1);
     assert.match(f.notices[0]!, /recovered output/);
     assert.equal(restarted.continuations().length, 1);
-    assert.equal(restarted.all()[0]!.tasks.length, 100);
+    assert.equal(restarted.all()[0]!.tasks.length, 0);
   } finally { restarted?.close(); f.cleanup(); }
+});
+
+test("高频进度在内存立即生效，运行态和上下文的活动时间合并落盘，关闭时补刷", async () => {
+  const f = executionFixture();
+  try {
+    const c = f.contexts.chat("alice");
+    await f.runtimes.ensure(c);
+    const files = ["runtimes.json", "contexts.json"].map(name => join(f.config.dataDir, "execution", name));
+    for (const path of files) utimesSync(path, 1, 1);
+    for (let i = 0; i < 50; i++) { f.advance(100); f.runtimes.activity(c.id); }
+    assert.equal(f.contexts.get(c.id)!.lastActivityAt, f.time());
+    assert.equal(f.runtimes.all()[0]!.lastInteractionAt, f.time());
+    for (const path of files) assert.equal(statSync(path).mtimeMs, 1000);
+    f.advance(30000);
+    await f.runtimes.tick();
+    for (const path of files) assert.ok(statSync(path).mtimeMs > 1000);
+    f.runtimes.activity(c.id);
+    f.runtimes.close();
+    assert.equal(JSON.parse(readFileSync(files[0]!, "utf8"))[0].lastInteractionAt, f.time());
+    assert.equal(new ContextStore(f.config.dataDir).get(c.id)!.lastActivityAt, f.time());
+  } finally { f.cleanup(); }
 });
 
 test("大量终态不能挤掉运行中和等待退出的任务，重复快照不写盘", async () => {
@@ -335,7 +354,7 @@ test("大量终态不能挤掉运行中和等待退出的任务，重复快照�
     }
     await f.runtimes.tick();
     const saved = f.runtimes.all()[0]!.tasks;
-    assert.equal(saved.length, 100);
+    assert.equal(saved.length, 2);
     assert.deepEqual(saved.filter(t => t.endedAt === undefined), [running, stopping]);
     const path = join(f.config.dataDir, "execution/runtimes.json");
     utimesSync(path, 1, 1);
@@ -571,4 +590,28 @@ test("dockerCommand 执行 logs 时合并 stderr，其他命令保持只返回 s
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("补报落盘后才确认，确认连接中断后重试不重复通知，活跃任务不被确认", async () => {
+  const f = executionFixture(), acks: string[][] = [];
+  const manager = new RuntimeManager(f.config, f.contexts, { ...f.options, docker: async (args, env) => {
+    if (!args.includes("/tasks/ack")) return f.options.docker(args, env);
+    const file = join(f.config.dataDir, "execution/pending-v2/0000000000000001.json");
+    assert.match(readFileSync(file, "utf8"), /recovered/);
+    acks.push(JSON.parse(args.at(-1)!).ids);
+    if (acks.length === 1) throw new Error("模拟确认丢失");
+    return "{}";
+  } });
+  try {
+    const c = f.contexts.chat("alice");
+    await manager.ensure(c);
+    const done = { id: `t_${randomUUID()}`, name: "recovered", command: "node", status: "completed" as const,
+      startedAt: f.time(), deadlineAt: f.time() + 1000, endedAt: f.time() };
+    f.tasks.push(done, { ...done, id: `t_${randomUUID()}`, status: "running", endedAt: undefined });
+    await manager.tick();
+    await manager.tick();
+    assert.deepEqual(acks, [[done.id], [done.id]]);
+    assert.equal(manager.all()[0]!.tasks.length, 1);
+    assert.equal(f.notices.length, 1);
+  } finally { manager.close(); f.cleanup(); }
 });

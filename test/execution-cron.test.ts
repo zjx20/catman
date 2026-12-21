@@ -33,7 +33,7 @@ test("cron 入口任务先登记通知归属，立即结束、超时及重启均
       await manager.startCronTask(current, { name: "radio", cmd: ["node"], cwd: f.contexts.paths(context).work, timeoutMs: 1000 });
     }
     assert.equal(manager.pending(context.id).length, 0);
-    assert.equal(manager.all()[0]!.tasks.length, 3, "任务结果仍持久化供调度器查询");
+    assert.equal(manager.all()[0]!.tasks.length, 0, "终态无需驻留运行态");
     restarted = new RuntimeManager(f.config, f.contexts, f.options);
     const id = `t_${randomUUID()}`; manager.ownCronTask(current, id);
     restarted.close(); restarted = new RuntimeManager(f.config, f.contexts, f.options);
@@ -75,9 +75,9 @@ test("每日 cron 重建容器后巡检历史任务不重播结果，新入口�
     await f.runtimes.stop(context.id, "completed cron", true);
     f.advance(24 * 3600_000);
     const second = await f.runtimes.ensure(context);
-    assert.deepEqual(second.inheritedTaskIds, [yesterday.id]);
+    assert.ok(!("inheritedTaskIds" in second));
     assert.notEqual(second.container, first.container);
-    assert.equal(second.cronTaskIds?.includes(yesterday.id) ?? false, false, "旧入口的运行态归属已随容器回收");
+    assert.ok(!("cronTaskIds" in second));
     const today: TaskRecord = { ...yesterday, id: `t_${randomUUID()}`, startedAt: f.time(), deadlineAt: f.time() + 1000, endedAt: f.time() + 10 };
     f.runtimes.ownCronTask(second, today.id);
     f.advance(10);
@@ -101,9 +101,9 @@ test("容器在任务结束后被当成空闲回收，调度器照样取回退�
     const task: TaskRecord = { id: `t_${randomUUID()}`, name: "GLaDOS 每日签到", command: "bash", status: "completed", exitCode: 0,
       startedAt: f.time(), deadlineAt: f.time() + 900_000, endedAt: f.time() + 240_000 };
     const tasksDir = f.contexts.paths(context).tasks;
-    writeFileSync(join(tasksDir, "tasks.json"), JSON.stringify([task]));
+    writeFileSync(join(tasksDir, `${task.id}.result.json`), JSON.stringify(task));
     writeFileSync(join(tasksDir, `${task.id}.log`), "── account 1 ──\n+2 points\n");
-    writeFileSync(join(f.config.dataDir, "execution/cron-handles.json"), JSON.stringify([{ run: "reclaimed-run", contextId: context.id, taskId: task.id, userKey: "alice" }]));
+    writeFileSync(join(f.config.dataDir, "execution/cron-handles.json"), JSON.stringify([{ run: "reclaimed-run", version: 2, contextId: context.id, taskId: task.id, userKey: "alice" }]));
     const jobs = new CronStore({ dir: join(f.config.dataDir, "cron"), contexts: f.contexts });
     const runner = new ContextScriptRunner(f.contexts, f.runtimes, jobs);
     // 容器已经被空闲回收：调度器去问的时候 runtime 早没了。
@@ -111,12 +111,12 @@ test("容器在任务结束后被当成空闲回收，调度器照样取回退�
     assert.equal(f.runtimes.all("alice").length, 0);
     assert.deepEqual(await runner.poll("reclaimed-run"), { state: "exited", exitCode: 0 }, "跑完了就是跑完了，不能记成现场丢了");
     assert.match(await runner.logs("reclaimed-run"), /\+2 points/, "日志本来就在 context 盘上，与容器无关");
-    // 容器还在时仍以 supervisor 的实时状态为准。
+    // 新容器启动后仍能读取上一代的结果。
     const second = await f.runtimes.ensure(context); f.tasks.push(task);
     assert.deepEqual(await runner.poll("reclaimed-run"), { state: "exited", exitCode: 0 });
     // 还挂着 running 却没有容器：这次是真的丢了现场。
     const running: TaskRecord = { id: task.id, name: task.name, command: task.command, status: "running", startedAt: task.startedAt, deadlineAt: task.deadlineAt };
-    writeFileSync(join(tasksDir, "tasks.json"), JSON.stringify([running]));
+    writeFileSync(join(tasksDir, `${task.id}.result.json`), JSON.stringify(running));
     f.tasks.length = 0;
     await f.runtimes.stop(second.contextId, "容器异常退出", true);
     assert.deepEqual(await runner.poll("reclaimed-run"), { state: "gone" });

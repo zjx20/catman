@@ -190,9 +190,17 @@ export class ContextStore {
     if (!c) throw new Error("未知执行上下文");
     c.sdkSessionId = randomUUID(); c.sdkStarted = false; this.save(); return structuredClone(c);
   }
-  touch(id: string): void {
+  private activityDirty = false;
+  touch(id: string, immediate = true): void {
     const c = this.contexts.find(c => c.id === id);
-    if (c) { c.lastActivityAt = this.now(); this.save(); }
+    if (c) {
+      c.lastActivityAt = this.now();
+      this.activityDirty = true;
+      if (immediate) this.save();
+    }
+  }
+  flushActivity(): void {
+    if (this.activityDirty) this.save();
   }
   remove(id: string): void {
     const i = this.contexts.findIndex(c => c.id === id);
@@ -262,6 +270,7 @@ export class ContextStore {
       ? { ...c, harness: "acp", codexSessionId: c.sdkSessionId }
       : c);
     writeJsonFileAtomic(this.path, { schema: 2, contexts }, 0o600);
+    this.activityDirty = false;
   }
 }
 

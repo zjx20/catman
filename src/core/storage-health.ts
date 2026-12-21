@@ -12,7 +12,7 @@ const check = (path: string) => lstat(path).catch((e: NodeJS.ErrnoException) => 
   if (e.code !== "ENOENT") throw e;
   return undefined;
 });
-const knownExecution = new Set(["contexts.json", "runtimes.json", "events.json", "schema.json",
+const knownExecution = new Set(["contexts.json", "runtimes.json", "events.json", "pending-v2", "receipts-v2", "schema.json",
   "storage-bridge", "storage-health.json", "generated-skills", "ops", "wrappers", "builds", "projections",
   "codex-ca", "harness", "continuations.json", "collaboration", "model-catalog.json", "codex-models.json", "shared-tools.json",
   "cron-handles.json"]);

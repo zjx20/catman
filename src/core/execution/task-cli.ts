@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
-import { taskRequest } from "./task-supervisor.js";
+import { opendir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { once } from "node:events";
+import { taskRequest, type TaskRecord } from "./task-supervisor.js";
 
 async function main(): Promise<void> {
   const [verb, ...args] = process.argv.slice(2);
@@ -22,7 +25,26 @@ async function main(): Promise<void> {
     return;
   }
   if (verb === "rpc") { console.log(JSON.stringify(await taskRequest(args[0]!, args[1] ?? "GET", args[2] ? JSON.parse(args[2]) : undefined))); return; }
-  if (verb === "list") { console.log(JSON.stringify(await taskRequest("/tasks"), null, 2)); return; }
+  if (verb === "list") {
+    // 历史只在用户显式查询时读取，逐条输出，避免超出 RPC 和内存上限。
+    const dir = process.env.CATMAN_TASKS_DIR!;
+    const live: TaskRecord[] = await taskRequest("/tasks");
+    const ids = new Set(live.map(t => t.id));
+    let first = true;
+    const print = async (task: TaskRecord) => {
+      const row = (first ? "" : ",") + "\n" + JSON.stringify(task, null, 2);
+      first = false;
+      if (!process.stdout.write(row)) await once(process.stdout, "drain");
+    };
+    process.stdout.write("[");
+    for (const task of live) await print(task);
+    for await (const entry of await opendir(dir)) {
+      if (!entry.isFile() || !/^t_[a-f0-9-]{36}\.result\.json$/.test(entry.name) || ids.has(entry.name.split(".")[0]!)) continue;
+      await print(JSON.parse(await readFile(join(dir, entry.name), "utf8")));
+    }
+    console.log("\n]");
+    return;
+  }
   if (verb === "stop") { if (!args[0]) throw new Error("需要任务 ID"); console.log(JSON.stringify(await taskRequest(`/tasks/${args[0]}`, "DELETE"))); return; }
   if (verb === "send") {
     let text = args.join(" ");

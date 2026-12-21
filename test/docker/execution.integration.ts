@@ -171,7 +171,7 @@ test("Docker 执行上下文端到端", { timeout: 240_000 }, async t => {
   const fetchIn = async (r: RuntimeRecord, path: string, method = "GET", headers = {}, body?: unknown) => JSON.parse(await exec(r,
     `const response=await fetch(process.env.CATMAN_API_BASE+${JSON.stringify(path)},{method:${JSON.stringify(method)},headers:{'X-Catman-Runtime':process.env.CATMAN_RUNTIME_TOKEN,...${JSON.stringify(headers)}},${body === undefined ? "" : `body:${JSON.stringify(JSON.stringify(body))},`}});console.log(JSON.stringify({status:response.status,text:await response.text()}));`));
   const task = async (r: RuntimeRecord, cmd: string[], timeoutMs = 20_000, cwd?: string, env?: Record<string, string>) => JSON.parse(await runtimes.rpc(r, "/tasks", "POST", { cmd, timeoutMs, cwd: cwd ?? contexts.paths(contexts.get(r.contextId)!).work, env })) as TaskRecord;
-  const finished = (r: RuntimeRecord, id: string) => until(async () => (JSON.parse(await runtimes.rpc(r, "/tasks")) as TaskRecord[]).find(t => t.id === id)!, t => !!t.endedAt, `task ${id}`);
+  const finished = (r: RuntimeRecord, id: string) => until(async () => JSON.parse(await runtimes.rpc(r, `/tasks/${id}`)) as TaskRecord, t => !!t.endedAt, `task ${id}`);
   const alice = contexts.chat("alice"), bob = contexts.chat("bob"), admin = contexts.chat("admin");
   const a = await runtimes.ensure(alice), b = await runtimes.ensure(bob), adm = await runtimes.ensure(admin);
   const aPaths = contexts.paths(alice), bPaths = contexts.paths(bob);
