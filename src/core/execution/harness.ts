@@ -112,6 +112,7 @@ export interface AgentHarness {
     home: string;
     projectionDir: string;
     isAdmin: boolean;
+    chat: boolean;
     disabledSkills?: readonly string[];
   }): void;
 
@@ -354,8 +355,8 @@ export const claudeHarness: AgentHarness = {
     if (!existsSync(binary)) throw new Error("release 缺少执行运行时，请先构建");
   },
 
-  writeProjectionFiles({ config, home, projectionDir, isAdmin }) {
-    projectInstructions(config.dataDir, home, join(projectionDir, "AGENTS.md"), Boolean(config.ops) && isAdmin);
+  writeProjectionFiles({ config, home, projectionDir, chat, isAdmin }) {
+    projectInstructions(config.dataDir, home, join(projectionDir, "AGENTS.md"), Boolean(config.ops) && isAdmin, chat && isAdmin);
   },
 
   containerMounts({ paths, projectionDir, releaseDir }) {
@@ -435,12 +436,13 @@ export function writeAgyProjection(input: {
   home: string;
   projectionDir: string;
   ops: boolean;
+  adminChat?: boolean;
   disabledSkills?: readonly string[];
 }): void {
   // 不可变装配事实（人格身份、内存上限、回复格式、执行纪律）单独放进 ~/.gemini/GEMINI.md；
   // 共享与个人偏好放进 ~/.gemini/AGENTS.md。即使个人文件超长触发单文件 24KB 截断，
   // 也不会把人格身份与执行边界挤掉。
-  const immutable = `${systemInstructionSupplement(input.persona, input.memoryLimit)}\n\n${executionRulesBlock(input.ops)}`;
+  const immutable = `${systemInstructionSupplement(input.persona, input.memoryLimit)}\n\n${executionRulesBlock(input.ops, input.adminChat)}`;
   const { shared, personal } = readUserAndSharedInstructions(input.dataDir, input.home);
   writeFileSync(join(input.projectionDir, "GEMINI.md"), immutable, { mode: 0o600 });
   writeFileSync(join(input.projectionDir, "AGENTS.md"), `${shared}\n\n${personal}\n`, { mode: 0o600 });
@@ -484,7 +486,7 @@ export const agyHarness: AgentHarness = {
     }
   },
 
-  writeProjectionFiles({ config, home, projectionDir, isAdmin, disabledSkills }) {
+  writeProjectionFiles({ config, home, projectionDir, chat, isAdmin, disabledSkills }) {
     writeAgyProjection({
       dataDir: config.dataDir,
       persona: config.persona,
@@ -492,6 +494,7 @@ export const agyHarness: AgentHarness = {
       home,
       projectionDir,
       ops: Boolean(config.ops) && isAdmin,
+      adminChat: chat && isAdmin,
       disabledSkills,
     });
   },
@@ -638,10 +641,10 @@ export const genericAcpHarness: AgentHarness = {
     }
   },
 
-  writeProjectionFiles({ config, home, projectionDir, isAdmin }) {
+  writeProjectionFiles({ config, home, projectionDir, chat, isAdmin }) {
     const supplement = systemInstructionSupplement(config.persona, config.sessionMemoryLimit);
     const { shared, personal } = readUserAndSharedInstructions(config.dataDir, home);
-    const body = `${supplement}\n\n${shared}\n\n${personal}\n\n${executionRulesBlock(Boolean(config.ops) && isAdmin)}`;
+    const body = `${supplement}\n\n${shared}\n\n${personal}\n\n${executionRulesBlock(Boolean(config.ops) && isAdmin, chat && isAdmin)}`;
     writeFileSync(join(projectionDir, "AGENTS.md"), body, { mode: 0o600 });
   },
 
@@ -749,7 +752,7 @@ export const codexHarness: AgentHarness = {
   writeProjectionFiles(input) {
     const { config, projectionDir } = input;
     const { shared, personal } = readUserAndSharedInstructions(config.dataDir, input.home);
-    const rules = executionRulesBlock(Boolean(config.ops) && input.isAdmin);
+    const rules = executionRulesBlock(Boolean(config.ops) && input.isAdmin, input.chat && input.isAdmin);
     writeFileSync(join(projectionDir, "AGENTS.md"), [shared, personal, rules].join("\n\n"), { mode: 0o600 });
     writeFileSync(join(projectionDir, "codex-config.toml"), codexConfig(config.codexAccountApiBase!, config.codexModelApiBase!), { mode: 0o600 });
   },

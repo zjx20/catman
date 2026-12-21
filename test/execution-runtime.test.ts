@@ -9,6 +9,7 @@ import { ContextStore } from "../src/core/execution/contexts.js";
 import { generatedSkillsDir, sharedSkillsDir, writeSkills } from "../src/core/skills.js";
 import { join } from "node:path";
 import { executionFixture } from "./helpers/execution.js";
+import { agyHarness, claudeHarness, codexHarness, genericAcpHarness } from "../src/core/execution/harness.js";
 
 test("worker 只挂当前上下文和 owner home，不给控制面、Docker 或宿主树", async () => {
   const f = executionFixture();
@@ -631,5 +632,26 @@ test("续接暂停提醒送达失败后跨重启优先重试，成功即清理�
     await second.tick(); second.close();
     assert.deepEqual(f.notices, ["续接已暂停", "普通通知"]);
     assert.equal(readdirSync(join(f.config.dataDir, "execution/pending-v2")).length, 1);
+  } finally { f.cleanup(); }
+});
+
+test("各引擎只在管理员聊天中引导用户亲自开启长时间自动运行，不依赖运维功能", () => {
+  const f = executionFixture();
+  try {
+    const home = f.contexts.paths(f.contexts.chat("alice")).home;
+    const config = { ...f.config, ops: undefined, codexAccountApiBase: "https://account.test", codexModelApiBase: "https://model.test" };
+    for (const harness of [claudeHarness, agyHarness, genericAcpHarness, codexHarness]) {
+      for (const [isAdmin, chat] of [[true, true], [false, true], [true, false]] as const) {
+        const projectionDir = mkdtempSync(join(f.root, "projection-"));
+        harness.writeProjectionFiles({ config, home, projectionDir, isAdmin, chat });
+        const prompt = readFileSync(join(projectionDir, harness.id === "agy" ? "GEMINI.md" : "AGENTS.md"), "utf8");
+        assert.equal(prompt.includes("/自动运行 24小时"), isAdmin && chat, harness.id);
+        if (isAdmin && chat) {
+          assert.match(prompt, /时长不明确时先问/);
+          assert.match(prompt, /原会话亲自发送/);
+          assert.match(prompt, /不重复要求开启/);
+        }
+      }
+    }
   } finally { f.cleanup(); }
 });

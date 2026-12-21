@@ -417,6 +417,7 @@ export class RuntimeManager {
       config: { ...this.config, harness: harness.id },
       home: p.home,
       projectionDir: target,
+      chat: context.kind === "chat",
       isAdmin,
       disabledSkills: disabledList,
     });
