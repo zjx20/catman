@@ -83,6 +83,7 @@ export interface Settings {
   sessionTimeoutMs: number;
   modelAllowlist: string[];
   maxConcurrentTurns: number;
+  continuationLimit: number;
   retentionMs: number;
   cleanupIntervalMs: number;
   adminUserKeys: string[];
@@ -346,6 +347,7 @@ export const SETTING_SCHEMA: Schema = {
     (v) => v.length > 0 && v.length <= 64,
     "是非空模型名(别名如 opus / sonnet / haiku / fable,或完整 id)",
   ),
+  continuationLimit: intDef("global", "自动续接次数", "每次用户输入后普通后台续接的启动次数上限。定时自动运行期间除外。", 10, 1, 100),
   maxConcurrentTurns: intDef("global", "并发上限", "同时进行的 agent 回合数(跨用户)。", 2, 1, 16),
   retentionMs: intDef("global", "会话保留期", "超过这个时长的会话记录会被清理。", 30 * DAY, DAY, 365 * DAY, " 毫秒"),
   cleanupIntervalMs: intDef("global", "清理间隔", "多久跑一次过期会话清理。", DAY, HOUR, 30 * DAY, " 毫秒"),
@@ -587,6 +589,7 @@ export class GlobalSettings {
       progressEnabled: pick("progressEnabled"),
       maxReplyChars: pick("maxReplyChars"),
       sessionTimeoutMs: pick("sessionTimeoutMs"),
+      continuationLimit: pick("continuationLimit"),
       maxConcurrentTurns: pick("maxConcurrentTurns"),
       retentionMs: pick("retentionMs"),
       cleanupIntervalMs: pick("cleanupIntervalMs"),

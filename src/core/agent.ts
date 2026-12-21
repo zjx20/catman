@@ -458,7 +458,7 @@ export class Agent {
       onNotice: text => opts.onNotice?.(text),
     });
     e.runtimes.activity(activeContext.id);
-    if (!reply.isError) e.runtimes.acknowledge(pendingEvents.map(event => event.id), activeContext.id);
+    if (!reply.isError && !opts.abortController?.signal.aborted) e.runtimes.acknowledge(pendingEvents.map(event => event.id), activeContext.id);
     return reply;
   }
 

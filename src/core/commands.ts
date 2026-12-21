@@ -41,6 +41,7 @@ export type CommandName =
   | "grantOps"
   | "revokeOps"
   | "opsStatus"
+  | "autoRun"
   | "extendRuntime"
   | "reclaimRuntime"
   | "help"
@@ -125,6 +126,7 @@ export const COMMAND_TABLE: readonly CommandDef[] = [
   { name: "grantOps", canonical: "/授权", aliases: ["/authorize"], desc: "批准指定运维申请，与原会话容器同生共死", immediate: false, adminOnly: true, takesArg: true, argHint: "运维申请ID" },
   { name: "revokeOps", canonical: "/运维回收", aliases: ["/ops-revoke"], desc: "回收指定运维容器并终止其 SSH 连接，保留 workspace", immediate: true, adminOnly: true, takesArg: true, argHint: "运维环境ID" },
   { name: "opsStatus", canonical: "/运维", aliases: ["/ops"], desc: "查看运维申请、授权和挂载清单", immediate: true, adminOnly: true },
+  { name: "autoRun", canonical: "/自动运行", aliases: ["/autorun"], desc: "为当前任务指定自动续接时长，到期暂停，发 /取消 可提前停止", immediate: false, adminOnly: true, takesArg: true, argHint: "24小时 [任务说明]" },
   { name: "extendRuntime", canonical: "/延长", aliases: ["/extend"], desc: "延长指定执行环境的闲置期限，最多 240 分钟", immediate: true, takesArg: true, argHint: "环境ID [分钟]" },
   { name: "reclaimRuntime", canonical: "/回收", aliases: ["/reclaim"], desc: "立即停止指定执行环境，保留文件和聊天记录", immediate: true, takesArg: true, argHint: "环境ID" },
   {
@@ -229,7 +231,7 @@ export const COMMAND_TABLE: readonly CommandDef[] = [
     name: "continue",
     canonical: "/继续",
     aliases: ["/continue", "/繼續"],
-    desc: "续上刚才的对话,之后直接发消息就是接着聊(不花额度)",
+    desc: "续上当前会话，重置自动续接额度，有待处理结果时会恢复推理",
     // 非 immediate,但同样不进 LLM(由网关在分拣节点里直接消化)。
     // 走队列的理由:它改会话时钟,与投递必须保持先后 —— 分拣节点按到达顺序
     // 线性处理一批,「/继续 + 问题」里的问题因此必定落在被它续上的那段会话里。

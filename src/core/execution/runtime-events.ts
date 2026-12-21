@@ -6,7 +6,7 @@ import { writeJsonFileAtomic } from "../file-store.js";
 
 export interface RuntimeEvent {
   id: string; userKey: string; contextId: string; text: string; delivered: boolean;
-  consumed?: boolean; dedupe?: boolean; at: number; wake?: "task" | "prepare";
+  priority?: boolean; consumed?: boolean; dedupe?: boolean; at: number; wake?: "task" | "prepare";
 }
 
 // 每条待处理通知独立写入。已完成的去重凭据只按 ID 查，启动时不枚举。

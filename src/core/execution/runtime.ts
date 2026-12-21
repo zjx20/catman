@@ -623,6 +623,13 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
     const r = this.records.find(r => r.contextId === contextId);
     if (r) this.event(r, text, id);
   }
+  /** 停止/重试通知只给用户看，先落盘，优先于普通通知交给信使，不再触发推理。 */
+  continuationNotice(context: ExecutionContext, text: string): void {
+    if (delegated(context.userKey)) return;
+    this.events.enqueue({ id: randomBytes(16).toString("hex"), userKey: context.userKey, contextId: context.id,
+      text, at: this.now(), priority: true, consumed: true, delivered: false });
+    void this.flushNotifications().catch(error => console.error("[runtime] 续接提醒投递失败", String(error)));
+  }
   notifyUser(userKey: string, contextId: string, text: string, delivered = false, wake?: RuntimeEvent["wake"]): void {
     if (delegated(userKey)) return;
     this.events.enqueue({ id: randomBytes(16).toString("hex"), userKey, contextId, text, delivered, at: this.now(), ...(wake ? { wake } : {}) });
@@ -706,7 +713,8 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
     if (this.notifying || this.closed) return;
     this.notifying = true;
     try {
-      for (const e of this.events.list().filter(e => !e.delivered)) {
+      const pending = this.events.list().filter(e => !e.delivered);
+      for (const e of pending.sort((a, b) => Number(!!b.priority) - Number(!!a.priority))) {
         try {
           await this.opts.notify(e.userKey, e.text);
           if (this.closed) return;

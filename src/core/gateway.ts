@@ -6,7 +6,7 @@ import { VaultError } from "./execution/vault-store.js";
 import type { CollaborationManager } from "./collaboration/manager.js";
 import type { OpsManager } from "./execution/ops.js";
 import type { ModelCatalog } from "./execution/model-catalog.js";
-import { BackgroundContinuations, CONTINUATION_TIMEOUT_MS, CONTINUATION_MAX_TURNS, CONTINUATION_MAX_USD, CHAT_MAX_TURNS } from "./execution/continuations.js";
+import { BackgroundContinuations, parseAutoRun, CONTINUATION_MAX_TURNS, CONTINUATION_MAX_USD, CHAT_MAX_TURNS } from "./execution/continuations.js";
 import type { RuntimeEvent } from "./execution/runtime.js";
 import type { Accepted, Channel, IncomingMessage } from "../channels/types.js";
 import type { Agent, AgentProgressEvent } from "./agent.js";
@@ -787,6 +787,8 @@ export class Gateway {
     this.continuationIntervalMs = opts.continuationIntervalMs ?? 5000;
     if (opts.execution) this.continuations = new BackgroundContinuations(opts.execution.contexts.root, opts.execution.contexts, opts.execution.runtimes, {
       now: this.now,
+      limit: () => this.settings.effective().continuationLimit,
+      canAutoRun: user => this.settings.isAdmin(user),
       ready: (context, starting) => (starting || this.semaphore.available) && this.admission(context.userKey).ok && !this.pending.has(context.userKey) && !this.queues.has(context.userKey)
         && this.turns.allFor(context.userKey).filter(t => t.contextId === context.id).length <= (starting ? 1 : 0)
         && !opts.execution!.runtimes.all(context.userKey).some(r => r.contextId === context.id && r.sdkTasks.length > 0)
@@ -1050,6 +1052,39 @@ export class Gateway {
         if (started) turns.push(started);
         continue;
       }
+      if (seg.cmd.name === "autoRun") {
+        // 与切换会话按同一队列排序。只有用户硬指令可以放开预算，任务输出不参与解析。
+        const spec = parseAutoRun(seg.arg);
+        if (!spec || !this.execution || !this.continuations || !this.settings.isAdmin(userKey)) {
+          await this.trySend(userKey, "请给出正整数时长，可用分钟、小时或天。例如\n\n" + codeBlock("/自动运行 24小时"), "自动运行");
+          return turns;
+        }
+        const id = this.currentContextId(userKey);
+        let context = id ? this.execution.contexts.get(id, userKey) : undefined;
+        if (!context && !spec.prompt) {
+          await this.trySend(userKey, "当前没有任务。请先发任务内容，或在时长后加空格并写上任务说明。", "自动运行");
+          return turns;
+        }
+        if (!context) {
+          // 新对话先创建专属上下文，指令本身不进入模型。
+          context = this.execution.contexts.chat(userKey);
+          this.continuations.autoRun(context, spec.ms);
+          turns.push(this.startTurn(userKey, spec.prompt, [], pre.cwd, context));
+        } else {
+          this.continuations.autoRun(context, spec.ms);
+          this.sessions.touch(userKey);
+          if (spec.prompt) {
+            const started = this.deliverInput(userKey, { kind: "input", text: spec.prompt, attachments: [] }, pre.cwd);
+            if (started) turns.push(started);
+          }
+        }
+        await this.trySend(userKey, [
+          "**定时自动运行已开启**，截止 " + this.deadlineText(this.continuations.until(context.id)!),
+          "仅限当前会话。收到后台结果时自动续接，不限次数、单轮时长、模型轮数及估算费用。到期停止自动续接，独立任务按各自期限运行。",
+          "提前停止请发送", codeBlock(canonicalOf("cancel")),
+        ].join("\n\n"), "自动运行");
+        continue;
+      }
       // 后面还有没有话要说 —— 决定指令要不要单独回执(有的话回执纯属噪音),
       // 也决定指令失败时要不要交代"这些话先不处理"。
       const more = segments
@@ -1078,11 +1113,12 @@ export class Gateway {
     if (!seg.text && !seg.attachments.length) return undefined;
 
     const fg = this.turns.foregroundFor(userKey);
-    const current = this.sessions.currentOf(userKey);
-    const contextId = fg?.contextId ?? (current && this.execution?.contexts.bySession(userKey, current.sessionId)?.id);
-    if (contextId) this.continuations?.reset(contextId);
+    // 另起回合时由 runTurn 重置真正接收输入的上下文，避免误恢复已超时的旧会话。
     if (!fg) return this.startTurn(userKey, seg.text, seg.attachments, cwd);
-    if (fg.feed?.(seg.text, seg.attachments)) return undefined;
+    if (fg.feed?.(seg.text, seg.attachments)) {
+      if (fg.contextId) this.continuations?.reset(fg.contextId);
+      return undefined;
+    }
     // 追不进去(额度用尽、图被挤光、或那一轮正在收摊),但它还占着当前会话 ——
     // **绝不能就地另起一轮**:两个回合 resume 同一个 sessionId 会把上下文撕坏。
     // 等它结束再来一次(那时前台可能已经换人,所以重走一遍判断而不是直接起)。
@@ -1226,7 +1262,7 @@ export class Gateway {
             await this.trySend(userKey, `执行环境 ${id} 已延长至 ${new Date(deadline).toISOString()}，任务各自的执行超时保持不变。`, "延长确认");
           } else {
             if (!this.execution.contexts.get(id, userKey)) throw new Error("没有这个执行环境");
-            this.continuations?.pause(id);
+            this.continuations?.pause(id, "用户回收执行环境");
             this.execution.collab?.pause(id);
             await this.execution.runtimes.reclaim(userKey, id);
             await this.trySend(userKey, `执行环境 ${id} 已回收，工作目录保留。`, "回收确认");
@@ -1265,8 +1301,7 @@ export class Gateway {
       }
 
       case "cancel": {
-        const current = this.sessions.currentOf(userKey);
-        const contextId = this.turns.foregroundFor(userKey)?.contextId ?? (current && this.execution?.contexts.bySession(userKey, current.sessionId)?.id);
+        const contextId = this.currentContextId(userKey);
         if (contextId) this.continuations?.pause(contextId);
         const pausedGroup = contextId && this.execution?.collab?.pause(contextId,true);
         // 还在聚合窗口里的消息也算"正在处理" —— 用户看不见队列,他要取消的是
@@ -1278,7 +1313,7 @@ export class Gateway {
         if (!fg) {
           await this.trySend(
             userKey,
-            pausedGroup ? "已暂停协作并取消未完成的请求。" : dropped ? "好,刚发的还没开始处理,已经丢掉了。" : "现在没有正在跑的任务。",
+            pausedGroup ? "已暂停协作并取消未完成的请求。" : dropped ? "好,刚发的还没开始处理,已经丢掉了。" : contextId && this.continuations ? "已暂停当前会话的自动续接，独立任务仍按各自期限运行。" : "现在没有正在跑的任务。",
             "取消确认",
           );
           return;
@@ -1414,14 +1449,16 @@ export class Gateway {
       }
 
       case "continue": {
-        // 刷新会话时钟就够了:这批后面的话在 decide() 里自然命中「未超时 → resume」。
+        // 先恢复会话和续接额度，不延长已有定时授权。
         // 顺序由分拣节点保证,不需要把"续上"这件事变成一个标记传下去。
         const ok = this.sessions.touch(userKey);
+        const id = this.currentContextId(userKey);
+        if (id) this.continuations?.reset(id);
         // 后面还有话要说时不必回执 —— 它们马上就落进续上的那段会话,回执纯属噪音。
         if (!moreInputAfter) {
           await this.trySend(
             userKey,
-            ok ? "好,接上刚才的对话了,直接发消息继续聊。" : "现在没有可继续的对话,直接发消息就会开新的。",
+            id && this.continuations ? "已恢复自动续接。" + this.continuations.status(id) : ok ? "好,接上刚才的对话了,直接发消息继续聊。" : "现在没有可继续的对话,直接发消息就会开新的。",
             "继续确认",
           );
         }
@@ -1862,8 +1899,20 @@ export class Gateway {
     }
   }
 
-  /** /状态 的正文。纯后台生成,不花订阅额度 —— 配置错乱时唯一可靠的信息源。 */
+  private currentContextId(userKey: string): string | undefined {
+    const current = this.sessions.currentOf(userKey);
+    return this.turns.foregroundFor(userKey)?.contextId ?? (current && this.execution?.contexts.bySession(userKey, current.sessionId)?.id);
+  }
+
+  private deadlineText(until: number): string {
+    const tz = this.cron?.tz ?? this.quota?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return formatAt(until, tz) + "（" + tz + "）";
+  }
+
+  /** /状态 的正文。纯后台生成，不花订阅额度。 */
   private statusText(userKey: string): string {
+    const id = this.currentContextId(userKey);
+    const until = id && this.continuations?.until(id);
     const p = this.prefs.effective(userKey);
     const overrides = this.prefs.get(userKey);
     const current = this.sessions.currentOf(userKey);
@@ -1873,6 +1922,7 @@ export class Gateway {
 
     const lines = [
       "📋 当前状态",
+      ...(id && this.continuations ? [this.continuations.status(id) + (until ? "，截止 " + this.deadlineText(until) : "")] : []),
       this.inFlightText(userKey),
       ...this.backgroundLines(userKey),
       `引擎:${p.harness}${own("harness")}  ` +
@@ -2028,13 +2078,14 @@ export class Gateway {
     text: string,
     attachments: readonly Attachment[],
     cwd: string,
+    fresh?: ExecutionContext,
   ): Promise<void> {
     const prefs = this.prefs.effective(userKey);
-    const decision = this.sessions.decide(userKey);
+    const decision: Decision = fresh ? { isNew: true } : this.sessions.decide(userKey);
     const turn = this.turns.mint(userKey);
     // 回合内部已把异常都收敛成给用户的回复,这里兜的是漏网的抛错 ——
     // 交出去的 promise 绝不能 reject,否则谁也不等它时就是 unhandled rejection。
-    return this.runTurn(userKey, text, attachments, cwd, prefs, decision, turn).then(() => {}).catch((err) => {
+    return this.runTurn(userKey, text, attachments, cwd, prefs, decision, turn, undefined, fresh).then(() => {}).catch((err) => {
       console.error(`[gateway] ${userKey} 的回合意外抛错:`, err);
     });
   }
@@ -2048,11 +2099,12 @@ export class Gateway {
     decision: Decision,
     turn: MintedTurn,
     continuation?: { events: RuntimeEvent[]; begin: () => boolean; collab?: boolean },
+    fresh?: ExecutionContext,
   ): Promise<boolean> {
     // 在首个 await（发回执 / 会话切换说明）前同步绑定 contextId 并重置续接预算：
     // 否则在等待回执发出的窗口内，后台续接定时器看不到这个已签发的前台回合，
     // 会并发拉起同一上下文的续接回合，撞上 maxTurns 差异把对方会话关掉。
-    const context = this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
+    const context = fresh ?? this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
     if (context) turn.ctx.contextId = context.id;
     if (context && !continuation) { this.continuations?.reset(context.id); this.execution?.collab?.userInput(context.id); }
     const pre = { cwd: context ? this.execution!.contexts.paths(context).work : cwd };
@@ -2152,17 +2204,22 @@ export class Gateway {
 
     const release = await this.semaphore.acquire();
     turn.ctx.progress.running = this.now();
-    let automaticTimeout: NodeJS.Timeout | undefined;
-    let automaticTimedOut = false;
+    let stopMonitor: (() => void) | undefined;
+    let autoStop: "timeout" | "expired" | undefined;
     let successful = false;
     try {
       if (continuation) {
         if (turn.ctx.abort.signal.aborted || !continuation.begin()) return false;
         isAdmin = this.settings.isAdmin(userKey);
-        if (!continuation.collab) {
-          automaticTimeout = setTimeout(() => { automaticTimedOut = true; turn.ctx.abort.abort(new Error("后台自动续接超过 5 分钟，已停止")); }, CONTINUATION_TIMEOUT_MS);
-          automaticTimeout.unref();
-        }
+      }
+      // 用户交办的定时任务从第一轮就受截止时间约束，普通用户回合没有单轮定时器。
+      if (!continuation?.collab && context && this.continuations) {
+        stopMonitor = this.continuations.monitor(context.id, !!continuation, expired => {
+          if (turn.ctx.abort.signal.aborted) return;
+          autoStop = expired ? "expired" : "timeout";
+          turn.ctx.abort.abort(new Error(expired ? "定时自动运行结束" : "后台自动续接单轮超时"));
+        });
+        turn.ctx.abort.signal.throwIfAborted();
       }
       if (this.modelCatalog) {
         const readiness = this.modelCatalog.checkAvailability(prefs.harness);
@@ -2191,7 +2248,9 @@ export class Gateway {
       // 它只对紧接着的那一条有意义,留着会在几轮之后冒出来把人搞糊涂。
       const prior = this.lastMemAbort.get(userKey);
       if (prior) this.lastMemAbort.delete(userKey);
-      const ambient = this.releaseNoteFor(userKey, decision.isNew);
+      const until = !continuation?.collab && context ? this.continuations?.until(context.id) : undefined;
+      const ambient = [this.releaseNoteFor(userKey, decision.isNew), until ?
+        "本会话定时自动运行至 " + new Date(until).toISOString() + "。期间不限制自动续接次数、单轮时长、轮数和估算费用。仅推进已授权的原任务，按剩余时间安排后台任务。完成或需要用户决定时停止，不要空转。" : ""].filter(Boolean).join("\n\n");
       // 续接该给多少回合：用户那一份额度还没用完的部分可以接着用，但至少给
       // CONTINUATION_MAX_TURNS —— 一次续接不该比固定额度还窄，否则用户交代的事
       // 会因为"是后台叫醒的"而被腰斩（2026-11-20 就撞过：一句用户消息之后的续接
@@ -2207,7 +2266,7 @@ export class Gateway {
         resumeSessionId: decision.isNew ? undefined : decision.resumeSessionId,
         ...(continuation?.collab ? { strictResume: true, backgroundEventIds: [] } : {}),
         ...(continuation && !continuation.collab ? {
-          maxTurns: continuationTurns, maxBudgetUsd: CONTINUATION_MAX_USD,
+          ...(until ? {} : { maxTurns: continuationTurns, maxBudgetUsd: CONTINUATION_MAX_USD }),
           backgroundEventIds: continuation.events.map(e => e.id),
         } : {}),
         ...(prefs.model ? { model: prefs.model } : {}),
@@ -2274,6 +2333,8 @@ export class Gateway {
           };
         },
       });
+      stopMonitor?.();
+      if (autoStop) turn.ctx.abort.signal.throwIfAborted();
       // 记这一回合用掉了多少步：下一次续接据此算"用户那份额度还剩多少"。
       // 用户回合和续接都要记，只记续接的话剩额度永远是满的。
       if (!continuation?.collab && context && typeof reply.turns === "number") this.continuations?.addTurns(context.id, reply.turns);
@@ -2326,6 +2387,11 @@ export class Gateway {
       }
       console.error(`[gateway] 处理 ${userKey} 消息失败:`, err);
       await progress;
+      // 到期提醒由调度器发送。普通超时走持久化通知，避免伪装成用户取消。
+      if (autoStop) {
+        if (autoStop === "timeout" && context) this.continuations?.timeout(context);
+        return false;
+      }
       // 错误说明与正文同样要标出处 —— 后台回合报错时用户多半正在跟另一段对话
       // 说话,一句没头没尾的「处理出错了」会被当成当前对话的答复(这正是
       // labelIfDetached 存在的理由)。回合是抛错告终的,没有 reply 可问 sessionId:
@@ -2346,7 +2412,7 @@ export class Gateway {
             // 而那才是真的把上下文丢了。
             // 连续中止到达阈值就换一套话:单次那条说"换个问法再来",而这时候
             // 已经证明换问法没用,问题在任务本身。
-            ? (automaticTimedOut ? "后台自动续接超过 5 分钟，已停止。任务结果和会话记录保留，请发消息继续。" : memAbort && circuitTripped(this.memAbortStreak.get(userKey) ?? 0)
+            ? (memAbort && circuitTripped(this.memAbortStreak.get(userKey) ?? 0)
                 ? circuitTripText(this.memAbortStreak.get(userKey) ?? 0, memAbort.limit)
                 : abortNoticeText(memAbort))
             : (() => {
@@ -2366,8 +2432,10 @@ export class Gateway {
         "错误说明",
       );
     } finally {
-      if (automaticTimeout) clearTimeout(automaticTimeout);
-      if (continuation && !continuation.collab && turn.ctx.abort.signal.aborted && context) this.continuations?.pause(context.id);
+      stopMonitor?.();
+      if (!autoStop && continuation && !continuation.collab && turn.ctx.abort.signal.aborted && context && readMemAbort(turn.ctx.abort.signal.reason)) {
+        this.continuations?.pause(context.id, "内存保护中止");
+      }
       // 先摘掉 feed 再 revoke:此后到达的消息一律另起一轮。
       turn.ctx.feed = undefined;
       turn.revoke();

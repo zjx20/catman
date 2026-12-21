@@ -615,3 +615,21 @@ test("补报落盘后才确认，确认连接中断后重试不重复通知，�
     assert.equal(f.notices.length, 1);
   } finally { manager.close(); f.cleanup(); }
 });
+
+test("续接暂停提醒送达失败后跨重启优先重试，成功即清理且不进入模型输入", async () => {
+  const f = executionFixture();
+  try {
+    const c = f.contexts.chat("alice");
+    const first = new RuntimeManager(f.config, f.contexts, { ...f.options, notify: async () => { throw Error("渠道离线"); } });
+    first.notifyUser(c.userKey, c.id, "普通通知");
+    first.continuationNotice(c, "续接已暂停");
+    await new Promise(resolve => setImmediate(resolve));
+    first.close();
+    const second = new RuntimeManager(f.config, f.contexts, f.options);
+    assert.deepEqual(second.pending(c.id).map(e => e.text), ["普通通知"]);
+    await second.tick(); await new Promise(resolve => setImmediate(resolve));
+    await second.tick(); second.close();
+    assert.deepEqual(f.notices, ["续接已暂停", "普通通知"]);
+    assert.equal(readdirSync(join(f.config.dataDir, "execution/pending-v2")).length, 1);
+  } finally { f.cleanup(); }
+});

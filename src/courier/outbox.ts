@@ -1,3 +1,4 @@
+import { codeBlock } from "../core/markdown.js";
 import { readJsonFile, writeJsonFileAtomic } from "../core/file-store.js";
 import { canonicalOf } from "../core/commands.js";
 import { parseSendKind, type SendKind } from "../ipc/protocol.js";
@@ -402,12 +403,12 @@ export class Outbox {
  * 还有东西没发、怎么续。
  */
 export function exhaustedText(): string {
-  return `回信额度已用完,还有更多消息待发送。发一句 ${canonicalOf("nop")} 补充额度,我接着发。`;
+  return `回信额度已用完,还有更多消息待发送。任务可能已暂停，后续状态通知也会延迟。补充回信额度请发送：\n\n` + codeBlock(canonicalOf("nop"));
 }
 
 /** 排空停下时说的那句话,与上面同一口径,只是报得出条数。 */
 export function backlogText(pending: number): string {
-  return `回信额度已用完,还有 ${pending} 条消息待发送。发一句 ${canonicalOf("nop")} 补充额度,我接着发。`;
+  return `回信额度已用完,还有 ${pending} 条消息待发送。任务可能已暂停，后续状态通知也会延迟。补充回信额度请发送：\n\n` + codeBlock(canonicalOf("nop"));
 }
 
 function parseItems(v: unknown): OutboxItem[] {

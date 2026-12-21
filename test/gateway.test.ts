@@ -557,7 +557,7 @@ test("取消会持久化暂停自动续接，新用户输入才重新开放；�
   } finally { await h.gw.stop(); f.cleanup(); }
 });
 
-test("自动续接到达五分钟硬期限会退出并暂停，不用新事件再次拉起", async t => {
+test("普通续接超时发持久化提醒，冷却后继续，不等用户开口", async t => {
   const { f, h } = continuationGateway();
   try {
     await h.channel.receive(U1, "原任务"); const context = f.contexts.all(U1)[0]!;
@@ -566,10 +566,117 @@ test("自动续接到达五分钟硬期限会退出并暂停，不用新事件�
     f.runtimes.notifyUser(U1, context.id, "done", false, "task");
     const automatic = h.gw.flushContinuations();
     await waitUntil(() => h.agent.calls.length === 2, "自动回合启动");
-    t.mock.timers.tick(5 * 60_000); await automatic;
-    assert.ok(h.channel.sent.some(m => m.text.includes("后台自动续接超过 5 分钟")));
+    t.mock.timers.tick(5 * 60_000);
+    assert.equal(h.agent.inFlight, 1);
+    t.mock.timers.tick(15 * 60_000); await automatic;
+    assert.ok(f.notices.some(m => m.includes("自动续接超过 20 分钟") && m.includes("60 秒")));
+    h.agent.gate = undefined;
+    f.advance(59_999);
     await h.gw.flushContinuations(); assert.equal(h.agent.calls.length, 2);
     assert.equal(h.turns.allFor(U1).length, 0);
+    f.advance(1); await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 3);
+    assert.equal(f.runtimes.continuations().length, 0);
+  } finally { await h.gw.stop(); f.cleanup(); }
+});
+
+test("设置普通次数上限，达到上限给出原因，/nop 不恢复而 /继续 恢复", async () => {
+  const { f, h } = continuationGateway();
+  try {
+    h.settings.set({ continuationLimit: 1 });
+    await h.channel.receive(U1, "原任务");
+    const id = f.contexts.all(U1)[0]!.id;
+    for (let i = 0; i < 2; ++i) {
+      f.runtimes.notifyUser(U1, id, "task", false, "task");
+      await h.gw.flushContinuations();
+    }
+    assert.equal(h.agent.calls.length, 2);
+    assert.equal(f.notices.filter(n => n.includes("已达到 1 次上限") && n.includes("/继续")).length, 1);
+    await h.channel.receive(U1, "/状态");
+    assert.match(h.channel.sent.at(-1)!.text, /已达次数上限.*待处理 1 条.*剩余 0\/1/);
+    await h.channel.receive(U1, "/nop"); await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 2);
+    await h.channel.receive(U1, "/继续"); await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 3);
+  } finally { await h.gw.stop(); f.cleanup(); }
+});
+
+test("指定 24 小时只影响原会话，超过十次且不传轮次和费用限制，追加消息不会延期", async () => {
+  const { f, h } = continuationGateway();
+  try {
+    await h.channel.receive(U1, "/自动运行 24小时 跑实验");
+    const c = f.contexts.all(U1)[0]!;
+    assert.equal(h.agent.calls[0]!.prompt, "跑实验");
+    await h.channel.receive(U1, "/状态");
+    assert.match(h.channel.sent.at(-1)!.text, /定时运行中.*截止/);
+    f.advance(30_000);
+    await h.channel.receive(U1, "追加要求");
+    await h.channel.receive(U1, "/新会话");
+    await h.channel.receive(U1, "其他任务");
+    const next = f.contexts.all(U1)[1]!;
+    f.runtimes.notifyUser(U1, next.id, "result", false, "task");
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.at(-1)!.maxBudgetUsd, 2);
+    for (let i = 0; i < 12; ++i) {
+      const before = h.agent.calls.length;
+      f.runtimes.notifyUser(U1, c.id, "result", false, "task");
+      await h.gw.flushContinuations();
+      assert.equal(h.agent.calls.length, before + 1);
+      const call = h.agent.calls.at(-1)!;
+      assert.equal(call.resume, c.sdkSessionId);
+      assert.equal(call.maxTurns, undefined);
+      assert.equal(call.maxBudgetUsd, undefined);
+    }
+    f.advance(86_400_000 - 30_000);
+    await h.gw.flushContinuations();
+    assert.equal(f.notices.filter(n => n.includes("指定的自动运行时间已到")).length, 1);
+    assert.equal(h.sessions.currentOf(U1)!.sessionId, next.sdkSessionId);
+    f.runtimes.notifyUser(U1, c.id, "late", false, "task");
+    await h.gw.flushContinuations();
+    assert.equal(f.runtimes.continuations().length, 1);
+  } finally { await h.gw.stop(); f.cleanup(); }
+});
+
+test("定时自动续接跨过普通单轮时限，在指定截止时刻中断且不会自动重开", async t => {
+  const { f, h } = continuationGateway();
+  try {
+    await h.channel.receive(U1, "原任务");
+    await h.channel.receive(U1, "/自动运行 1h");
+    const id = f.contexts.all(U1)[0]!.id;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    h.agent.gate = new Promise<void>(() => {});
+    f.runtimes.notifyUser(U1, id, "result", false, "task");
+    const run = h.gw.flushContinuations();
+    await waitUntil(() => h.agent.inFlight === 1, "自动回合启动");
+    f.advance(3_599_999); t.mock.timers.tick(3_599_999);
+    assert.equal(h.agent.inFlight, 1);
+    f.advance(1); t.mock.timers.tick(1); await run;
+    h.agent.gate = undefined;
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 2);
+    assert.equal(f.notices.filter(n => n.includes("已暂停")).length, 1);
+    await h.channel.receive(U1, "/状态");
+    assert.match(h.channel.sent.at(-1)!.text, /已暂停.*时间已到/);
+    await h.channel.receive(U1, "/继续"); await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.at(-1)!.maxBudgetUsd, 2);
+  } finally { await h.gw.stop(); f.cleanup(); }
+});
+
+test("无效时长不启动，取消清除定时授权，普通输入不会恢复豁免", async () => {
+  const { f, h } = continuationGateway();
+  try {
+    await h.channel.receive(U1, "/自动运行 0小时 错误");
+    assert.equal(h.agent.calls.length, 0);
+    await h.channel.receive(U1, "/自动运行 2小时 任务");
+    await h.channel.receive(U1, "/取消");
+    const c = f.contexts.all(U1)[0]!;
+    f.runtimes.notifyUser(U1, c.id, "result", false, "task");
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 1);
+    await h.channel.receive(U1, "恢复");
+    f.runtimes.notifyUser(U1, c.id, "result", false, "task");
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.at(-1)!.maxBudgetUsd, 2);
   } finally { await h.gw.stop(); f.cleanup(); }
 });
 
@@ -3130,7 +3237,7 @@ test("回合被中止:被切走的回合写 history,不能顶掉用户刚切过�
   assert.notEqual(last?.resume, "sess-后台", "后台那段不该顶掉当前会话");
 });
 
-test("协作续接独立于后台 3 次额度，互斥且不会抢回已切走的会话", async () => {
+test("协作续接独立于后台续接额度，互斥且不会抢回已切走的会话", async () => {
   const {f,h}=continuationGateway();
   try {
     await h.channel.receive(U1,"原问题");
@@ -3150,6 +3257,7 @@ test("协作续接独立于后台 3 次额度，互斥且不会抢回已切走�
       assert.equal(h.agent.calls.at(-1)?.maxBudgetUsd,undefined);
       assert.equal(h.sessions.currentOf(U1)?.sessionId,id);
     }
+    h.settings.set({ continuationLimit: 3 });
     for(let i=0;i<4;i++){
       f.runtimes.notifyUser(U1,ctx.id,"后台结果",false,"task");
       await h.gw.flushContinuations();

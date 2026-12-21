@@ -459,6 +459,7 @@ test("两句提示同一口径:说额度没了、还有东西没发、怎么续;
   for (const t of [backlogText(7), exhaustedText()]) {
     assert.ok(t.startsWith("回信额度已用完"), t);
     assert.ok(t.includes("待发送"), t);
+    assert.ok(t.includes("任务可能已暂停"), t);
     assert.ok(t.includes("/nop"), t);
     assert.ok(!t.includes("来信") && !t.includes("一半"), t);
   }

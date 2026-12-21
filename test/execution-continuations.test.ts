@@ -51,7 +51,7 @@ test("有界重试和预算跨重启保留；到限只通知一次，用户新�
     }
     await q.tick(); await q.tick(); q.close(); q = scheduler(f, run); await q.tick();
     assert.equal(n, CONTINUATION_LIMIT);
-    assert.equal(f.runtimes.pending(c.id).filter(e => e.text.includes("达到")).length, 1);
+    assert.equal(f.notices.filter(text => text.includes("达到")).length, 1);
     assert.equal(q.retains(c.id), false);
     q.reset(c.id); await q.tick(); assert.equal(n, CONTINUATION_LIMIT + 1);
     q.pause(c.id); f.advance(60_000); await q.tick(); assert.equal(n, CONTINUATION_LIMIT + 1);
@@ -102,5 +102,57 @@ test("显式回收和手动停止任务不重新唤醒，历史事件缺少标�
     event(f, c); assert.equal(f.runtimes.continuations().length, 1);
     await f.runtimes.reclaim(c.userKey, c.id);
     assert.equal(f.runtimes.continuations().length, 0); assert.ok(f.runtimes.pending(c.id).length > 0);
+  } finally { f.cleanup(); }
+});
+
+test("自动运行跨重启按原截止时间执行，无事件不空转，到期仅通知一次", async () => {
+  const f = executionFixture();
+  try {
+    const c = started(f);
+    let calls = 0;
+    const create = () => new BackgroundContinuations(f.config.dataDir, f.contexts, f.runtimes, {
+      now: f.time, limit: () => 1, canAutoRun: () => true, ready: () => true,
+      run: async (_, events, begin) => {
+        assert.ok(begin());
+        calls++;
+        f.runtimes.acknowledge(events.map(e => e.id), c.id);
+        return true;
+      },
+    });
+    let q = create();
+    const until = q.autoRun(c, 86_400_000);
+    event(f, c); await q.tick(); q.close();
+    f.advance(86_399_999);
+    q = create(); assert.equal(q.until(c.id), until);
+    event(f, c); await q.tick(); await q.tick();
+    assert.equal(calls, 2);
+    f.advance(1); await q.tick(); q.close();
+    q = create(); event(f, c); await q.tick();
+    assert.equal(q.until(c.id), undefined);
+    assert.equal(calls, 2);
+    assert.equal(f.notices.filter(text => text.includes("时间已到")).length, 1);
+    q.reset(c.id); await q.tick();
+    assert.equal(calls, 3);
+  } finally { f.cleanup(); }
+});
+
+test("定时自动运行仅允许原会话管理员，权限撤回时中断，不给 cron 放宽", async () => {
+  const f = executionFixture();
+  try {
+    const c = started(f);
+    let admin = false;
+    const q = new BackgroundContinuations(f.config.dataDir, f.contexts, f.runtimes, {
+      now: f.time, canAutoRun: () => admin, ready: () => true, run: async () => assert.fail(),
+    });
+    assert.throws(() => q.autoRun(c, 60_000));
+    admin = true;
+    assert.throws(() => q.autoRun(f.contexts.cron("alice", "job"), 60_000));
+    q.autoRun(c, 60_000);
+    let expired = false;
+    const release = q.monitor(c.id, true, flag => { expired = flag; });
+    admin = false; event(f, c); await q.tick(); release();
+    assert.ok(expired);
+    assert.match(q.status(c.id), /已暂停.*权限/);
+    assert.equal(f.notices.filter(t => t.includes("权限已变更")).length, 1);
   } finally { f.cleanup(); }
 });
