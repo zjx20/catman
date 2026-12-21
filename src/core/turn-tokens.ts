@@ -70,6 +70,8 @@ export interface TurnContext {
    * 产出记进 history 而不是 current(无脑写 current 会把用户刚切过去的会话顶掉)。
    */
   detached: boolean;
+  /** /取消 同时撤销在本回合后排队的输入。和超时、中止等其他原因区分。 */
+  cancelled?: boolean;
   /** /取消 用它中断本回合。 */
   readonly abort: AbortController;
   /** 本回合的实时进度,供 /状态 回答"现在在干什么"。 */

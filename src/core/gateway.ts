@@ -1107,23 +1107,37 @@ export class Gateway {
     userKey: string,
     seg: Segment & { kind: "input" },
     cwd: string,
+    waitingFor?: TurnContext,
   ): Promise<void> | undefined {
     // 既没文字也没图片:起回合等于给模型递一条空 content(它会直接拒收),额度还照花。
     // 渠道通常已经挡了空消息,这里防的是"图在渠道那边解码失败被跳过"剩下的空壳。
     if (!seg.text && !seg.attachments.length) return undefined;
 
-    const fg = this.turns.foregroundFor(userKey);
+    // 消息在原回合后等待时用户可能再次切走。仍在原上下文串行处理，不能转给新前台。
+    const backgroundId = waitingFor?.detached ? waitingFor.contextId : undefined;
+    const fg = backgroundId
+      ? this.turns.allFor(userKey).find(t => t.contextId === backgroundId)
+      : this.turns.foregroundFor(userKey);
+    if (backgroundId && !fg) {
+      const original = this.execution?.contexts.get(backgroundId, userKey);
+      if (!original?.sdkStarted || original.kind !== "chat") {
+        return this.trySend(userKey, "原会话已不可用，未转发排队中的消息。", "追加输入").then(() => {});
+      }
+      return this.startTurn(userKey, seg.text, seg.attachments, cwd, original);
+    }
     // 另起回合时由 runTurn 重置真正接收输入的上下文，避免误恢复已超时的旧会话。
     if (!fg) return this.startTurn(userKey, seg.text, seg.attachments, cwd);
-    if (fg.feed?.(seg.text, seg.attachments)) {
+    if (!fg.cancelled && fg.feed?.(seg.text, seg.attachments)) {
       if (fg.contextId) this.continuations?.reset(fg.contextId);
       return undefined;
     }
     // 追不进去(额度用尽、图被挤光、或那一轮正在收摊),但它还占着当前会话 ——
     // **绝不能就地另起一轮**:两个回合 resume 同一个 sessionId 会把上下文撕坏。
-    // 等它结束再来一次(那时前台可能已经换人,所以重走一遍判断而不是直接起)。
-    return fg.done.then(async () => {
-      await this.deliverInput(userKey, seg, cwd);
+    // 取消前已排队的消息不能把刚暂停的续接重新打开。取消后新发的消息照常处理。
+    const afterCancel = fg.cancelled;
+    return fg.done.then(() => {
+      if (fg.cancelled && !afterCancel) return;
+      return this.deliverInput(userKey, seg, cwd, fg);
     });
   }
 
@@ -1318,6 +1332,7 @@ export class Gateway {
           );
           return;
         }
+        fg.cancelled = true;
         fg.abort.abort();
         // 不在这里回话:被中断的回合自己会走错误分支给用户一个交代。
         return;
@@ -1705,6 +1720,15 @@ export class Gateway {
     return true;
   }
 
+  /** 路由切回时同步恢复该用户、该上下文的在飞回合，让取消和追加输入共用同一个前台。 */
+  private restoreForeground(userKey: string, sessionId: string): void {
+    if (this.turns.foregroundFor(userKey)) return;
+    const context = this.execution?.contexts.bySession(userKey, sessionId);
+    if (context?.kind !== "chat") return;
+    const active = this.turns.allFor(userKey).find(t => t.contextId === context.id);
+    if (active) active.detached = false;
+  }
+
   /**
    * 外部(信使的 `detach` 控制帧)要求把这个用户的在飞回合转后台。
    *
@@ -1984,6 +2008,7 @@ export class Gateway {
         // 切走的那一轮**不停**:转后台跑完再把结果送来。detach 必须在 switchTo()
         // 成功之后 —— 切换失败时会话没变,那一轮仍然是前台的。
         const detached = this.detachForeground(userKey);
+        this.restoreForeground(userKey, res.to.sessionId);
         const topic = res.to.hint ? `(${res.to.hint})` : "";
         const lines = [`好,切到对话 ${shortSessionId(res.to.sessionId)}${topic},直接发消息就是接着它聊。`];
         if (detached) lines.push("刚才那一轮我在后台接着跑,跑完把结果发你。");
@@ -1994,6 +2019,7 @@ export class Gateway {
         return true;
       }
       case "already-current":
+        this.restoreForeground(userKey, res.current.sessionId);
         await this.trySend(
           userKey,
           res.revived
@@ -2078,14 +2104,17 @@ export class Gateway {
     text: string,
     attachments: readonly Attachment[],
     cwd: string,
-    fresh?: ExecutionContext,
+    target?: ExecutionContext,
   ): Promise<void> {
     const prefs = this.prefs.effective(userKey);
-    const decision: Decision = fresh ? { isNew: true } : this.sessions.decide(userKey);
+    // 显式目标只有两种：新建的定时会话，或用户切走前已经交给原会话的输入。
+    const decision: Decision = !target ? this.sessions.decide(userKey)
+      : target.sdkStarted ? { isNew: false, resumeSessionId: target.sdkSessionId } : { isNew: true };
     const turn = this.turns.mint(userKey);
+    if (target?.sdkStarted) turn.ctx.detached = true;
     // 回合内部已把异常都收敛成给用户的回复,这里兜的是漏网的抛错 ——
     // 交出去的 promise 绝不能 reject,否则谁也不等它时就是 unhandled rejection。
-    return this.runTurn(userKey, text, attachments, cwd, prefs, decision, turn, undefined, fresh).then(() => {}).catch((err) => {
+    return this.runTurn(userKey, text, attachments, cwd, prefs, decision, turn, undefined, target).then(() => {}).catch((err) => {
       console.error(`[gateway] ${userKey} 的回合意外抛错:`, err);
     });
   }
@@ -2099,12 +2128,12 @@ export class Gateway {
     decision: Decision,
     turn: MintedTurn,
     continuation?: { events: RuntimeEvent[]; begin: () => boolean; collab?: boolean },
-    fresh?: ExecutionContext,
+    target?: ExecutionContext,
   ): Promise<boolean> {
     // 在首个 await（发回执 / 会话切换说明）前同步绑定 contextId 并重置续接预算：
     // 否则在等待回执发出的窗口内，后台续接定时器看不到这个已签发的前台回合，
     // 会并发拉起同一上下文的续接回合，撞上 maxTurns 差异把对方会话关掉。
-    const context = fresh ?? this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
+    const context = target ?? this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
     if (context) turn.ctx.contextId = context.id;
     if (context && !continuation) { this.continuations?.reset(context.id); this.execution?.collab?.userInput(context.id); }
     const pre = { cwd: context ? this.execution!.contexts.paths(context).work : cwd };

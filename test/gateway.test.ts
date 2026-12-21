@@ -3265,3 +3265,92 @@ test("协作续接独立于后台续接额度，互斥且不会抢回已切走�
     assert.equal(h.agent.calls.length,10);
   } finally { await h.gw.stop(); f.cleanup(); }
 });
+
+for (const action of ["取消", "追问", "追问再切走", "追问后取消"] as const) {
+  test("切回正在自动续接的会话：" + action, async () => {
+    const { f, h } = continuationGateway();
+    const running: Promise<unknown>[] = [];
+    let release = () => {};
+    try {
+      await h.channel.receive(U1, "/自动运行 24小时 做实验");
+      const original = f.contexts.all(U1)[0]!;
+      await h.channel.receive(U1, "/新会话");
+      await h.channel.receive(U1, "另一个话题");
+      const other = h.sessions.currentOf(U1)!.sessionId;
+      release = stuckTurn(h.agent);
+      f.runtimes.notifyUser(U1, original.id, "实验完成", false, "task");
+      running.push(h.gw.flushContinuations());
+      await waitUntil(() => h.agent.inFlight === 1, "后台续接启动");
+      const active = h.turns.allFor(U1)[0]!;
+      assert.equal(active.detached, true);
+      await h.channel.receive(U1, "/切换会话 " + original.sdkSessionId);
+      assert.equal(h.sessions.currentOf(U1)?.sessionId, original.sdkSessionId);
+      if (action !== "取消") {
+        running.push(h.channel.receive(U1, "实验进展如何"));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(h.agent.calls.length, 3, "原续接结束前不能并发推理");
+        assert.equal(h.turns.foregroundFor(U1), active);
+      }
+      if (action.endsWith("取消")) {
+        await h.channel.receive(U1, "/取消");
+        assert.ok(active.abort.signal.aborted, "取消应中止当前推理");
+      } else if (action === "追问再切走") {
+        await h.channel.receive(U1, "/切换会话 " + other);
+      }
+      release();
+      await Promise.all(running);
+      await h.gw.flushContinuations();
+      assert.equal(h.agent.peakInFlight, 1);
+      if (action.endsWith("取消")) {
+        assert.equal(h.agent.calls.length, 3, "取消后不能被先前排队的输入重新唤醒");
+        assert.equal(f.runtimes.continuations().length, 1);
+      } else {
+        assert.equal(h.agent.calls.length, 4);
+        assert.equal(h.agent.calls.at(-1)?.prompt, "实验进展如何");
+        assert.equal(h.agent.calls.at(-1)?.resume, original.sdkSessionId);
+      }
+      assert.equal(h.sessions.currentOf(U1)?.sessionId, action === "追问再切走" ? other : original.sdkSessionId);
+    } finally {
+      release();
+      await Promise.allSettled(running);
+      await h.gw.stop();
+      f.cleanup();
+    }
+  });
+}
+
+test("两个会话均在运行时，切换失败不改变前台，切回后只取消选中会话", async () => {
+  const { f, h } = continuationGateway();
+  const running: Promise<unknown>[] = [];
+  let release = () => {};
+  try {
+    await h.channel.receive(U1, "旧任务");
+    const original = f.contexts.all(U1)[0]!;
+    await h.channel.receive(U1, "/新会话");
+    await h.channel.receive(U1, "新任务");
+    release = stuckTurn(h.agent);
+    f.runtimes.notifyUser(U1, original.id, "完成", false, "task");
+    running.push(h.gw.flushContinuations());
+    await waitUntil(() => h.agent.inFlight === 1, "旧会话续接启动");
+    const old = h.turns.allFor(U1)[0]!;
+    running.push(h.channel.receive(U1, "跟进新任务"));
+    await waitUntil(() => h.agent.inFlight === 2, "新会话启动");
+    const other = h.turns.foregroundFor(U1)!;
+    await h.channel.receive(U1, "/切换会话 missing");
+    assert.equal(h.turns.foregroundFor(U1), other);
+    await h.channel.receive(U1, "/切换会话 " + original.sdkSessionId);
+    assert.equal(h.turns.foregroundFor(U1), old);
+    assert.deepEqual(h.turns.counts(), { foreground: 1, background: 1 });
+    await h.channel.receive(U1, "/取消");
+    assert.ok(old.abort.signal.aborted);
+    assert.equal(other.abort.signal.aborted, false);
+    release();
+    await Promise.all(running);
+    assert.equal(h.sessions.currentOf(U1)?.sessionId, original.sdkSessionId);
+  } finally {
+    release();
+    await Promise.allSettled(running);
+    await h.gw.stop();
+    f.cleanup();
+  }
+});
