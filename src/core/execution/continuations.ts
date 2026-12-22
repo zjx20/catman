@@ -61,11 +61,17 @@ export class BackgroundContinuations {
   private save(): void { writeJsonFileAtomic(this.path, this.budgets, 0o600); }
   private limit(): number { return this.opts.limit?.() ?? CONTINUATION_LIMIT; }
   until(id: string): number | undefined { return this.budgets[id]?.until; }
-  reset(id: string): void {
+  reset(id: string, source: "turn" | "feed" = "turn"): void {
     this.checkWindow(id);
-    const until = this.until(id);
-    this.budgets[id] = { attempts: 0, notBefore: 0, turns: 0 };
-    if (until) this.budgets[id]!.until = until;
+    const current = this.budgets[id];
+    if (source === "feed" && this.active.has(id) && current && !current.paused) {
+      // 追问仍由本次续接处理。保留原对象和重试时间，tick 收尾时靠对象身份更新冷却。
+      current.attempts = 0;
+      current.turns = 0;
+    } else {
+      this.budgets[id] = { attempts: 0, notBefore: 0, turns: 0 };
+      if (current?.until) this.budgets[id]!.until = current.until;
+    }
     this.save();
   }
   autoRun(context: ExecutionContext, ms: number): number {

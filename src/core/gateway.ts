@@ -1128,7 +1128,7 @@ export class Gateway {
     // 另起回合时由 runTurn 重置真正接收输入的上下文，避免误恢复已超时的旧会话。
     if (!fg) return this.startTurn(userKey, seg.text, seg.attachments, cwd);
     if (!fg.cancelled && fg.feed?.(seg.text, seg.attachments)) {
-      if (fg.contextId) this.continuations?.reset(fg.contextId);
+      if (fg.contextId) this.continuations?.reset(fg.contextId, "feed");
       return undefined;
     }
     // 追不进去(额度用尽、图被挤光、或那一轮正在收摊),但它还占着当前会话 ——
@@ -2321,10 +2321,12 @@ export class Gateway {
         // 消息该照常排队。挂上之后 flush() 就会优先走追加而不是入队。
         onFeedReady: (feed) => {
           turn.ctx.feed = (feedText, feedAttachments) => {
-            if (continuation) return false;
+            // Codex 的 clock.sleep 只能被发到当前回合的输入提前唤醒。
+            // 协作唤醒和其他引擎的续接仍按原顺序等当前回合结束。
+            if (continuation && (continuation.collab || prefs.harness !== "codex")) return false;
             // 已经不是前台了就不再接追加:用户此刻的话是说给新会话听的。
             // foregroundFor() 本就过滤掉了 detached,这里是第二道防线。
-            if (turn.ctx.detached) return false;
+            if (turn.ctx.detached || turn.ctx.abort.signal.aborted) return false;
             if (feeds >= MAX_FEEDS_PER_TURN) {
               // 记一行:此后用户的消息重新变成"要等这一轮跑完",而他那边
               // 看到的又是熟悉的没反应 —— 不打日志的话这个转折点无迹可寻。

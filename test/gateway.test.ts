@@ -3266,6 +3266,79 @@ test("协作续接独立于后台续接额度，互斥且不会抢回已切走�
   } finally { await h.gw.stop(); f.cleanup(); }
 });
 
+test("切回 Codex 定时续接后追问直接送入休眠中的回合，切走后不重放", async () => {
+  const { f, h } = continuationGateway();
+  const running: Promise<unknown>[] = [];
+  let release = () => {};
+  try {
+    h.prefs.set(U1, { harness: "codex", ackEnabled: true });
+    await h.channel.receive(U1, "/自动运行 6小时 做实验");
+    const original = f.contexts.all(U1)[0]!;
+    await h.channel.receive(U1, "/新会话");
+    await h.channel.receive(U1, "其他话题");
+    const other = h.sessions.currentOf(U1)!.sessionId;
+    release = stuckTurn(h.agent);
+    f.runtimes.notifyUser(U1, original.id, "实验完成", false, "task");
+    running.push(h.gw.flushContinuations());
+    await waitUntil(() => h.agent.inFlight === 1, "Codex 续接启动");
+    await h.channel.receive(U1, "/切换会话 " + original.sdkSessionId);
+    await h.channel.receive(U1, "/状态");
+    assert.equal(h.agent.fed.length, 0, "查询状态不应打断休眠");
+    running.push(h.channel.receive(U1, "实验进展如何"));
+    await waitUntil(() => h.agent.fed.length === 1, "收到追问后立即唤醒");
+    assert.equal(h.agent.fed[0]!.prompt, "实验进展如何");
+    assert.equal(h.channel.sent.at(-1)?.text, FEED_ACK_TEXT);
+    assert.equal(h.turns.foregroundFor(U1)?.progress.fed, 1);
+    assert.equal(h.agent.calls.length, 3);
+    await h.channel.receive(U1, "/切换会话 " + other);
+    release();
+    await Promise.all(running);
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 3, "同一条追问不能再次启动回合");
+    assert.equal(f.runtimes.continuations().length, 0);
+    assert.equal(h.sessions.currentOf(U1)?.sessionId, other);
+  } finally {
+    release();
+    await Promise.allSettled(running);
+    await h.gw.stop();
+    f.cleanup();
+  }
+});
+
+test("Codex 普通续接收到追问后失败仍冷却，用户输入重置后续次数", async () => {
+  const { f, h } = continuationGateway();
+  const running: Promise<unknown>[] = [];
+  let release = () => {};
+  try {
+    h.prefs.set(U1, { harness: "codex" });
+    h.settings.set({ continuationLimit: 1 });
+    await h.channel.receive(U1, "原任务");
+    const context = f.contexts.all(U1)[0]!;
+    release = stuckTurn(h.agent);
+    h.agent.replyIsError = true;
+    f.runtimes.notifyUser(U1, context.id, "任务完成", false, "task");
+    running.push(h.gw.flushContinuations());
+    await waitUntil(() => h.agent.inFlight === 1, "普通续接启动");
+    running.push(h.channel.receive(U1, "有结果吗"));
+    await waitUntil(() => h.agent.fed.length === 1, "追问追加到普通续接");
+    release();
+    await Promise.all(running);
+    h.agent.replyIsError = false;
+    f.advance(59_999);
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 2);
+    f.advance(1);
+    await h.gw.flushContinuations();
+    assert.equal(h.agent.calls.length, 3);
+    assert.equal(f.runtimes.continuations().length, 0);
+  } finally {
+    release();
+    await Promise.allSettled(running);
+    await h.gw.stop();
+    f.cleanup();
+  }
+});
+
 for (const action of ["取消", "追问", "追问再切走", "追问后取消"] as const) {
   test("切回正在自动续接的会话：" + action, async () => {
     const { f, h } = continuationGateway();
