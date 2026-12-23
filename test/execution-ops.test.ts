@@ -11,7 +11,7 @@ import { CODEX_PROBE_PAT } from "../src/core/execution/codex-probe.js";
 import { loadConfig } from "../src/config.js";
 import { ContextStore } from "../src/core/execution/contexts.js";
 import { ExecutionArtifacts } from "../src/core/execution/artifacts.js";
-import { RuntimeManager } from "../src/core/execution/runtime.js";
+import { RuntimeManager, DockerFailure } from "../src/core/execution/runtime.js";
 
 function fixture() {
   const f = executionFixture(true);
@@ -303,4 +303,80 @@ test("部署配置收紧后不再发凭证，巡检回收旧授权且保留主�
     await assert.rejects(f.ops.grant("admin", request.id), /配置已经变化/);
     await f.ops.tick(); assert.equal(f.ops.list("admin").length, 0); assert.equal(f.runtimes.all().length, 1);
   } finally { f.cleanup(); }
+});
+
+test("重启后父子均消失，断开 endpoint 缺失仍删除网络，释放唯一名额；真实错误保留材料", async t => {
+  const f = fixture();
+  t.after(f.cleanup);
+  const parent = await f.runtimes.ensure(f.contexts.chat("admin"));
+  const r = await f.ops.request(parent, "回收");
+  await f.ops.grant("admin", r.id);
+  f.ops.close();
+  f.runtimes.close();
+  f.containers.clear();
+  const key = join(f.config.dataDir, "execution", "ops", r.id, "client_key");
+  let failure = "daemon unavailable", removals = 0;
+  const docker = async (args: string[]) => {
+    if ((args.includes(parent.container) || args.includes(r.container)) && ["exec", "inspect", "rm"].includes(args[0]!)) {
+      throw new DockerFailure("No such container", true);
+    }
+    if (args[0] === "network" && args[1] === "disconnect") {
+      if (failure && failure !== "active endpoints") throw new DockerFailure(failure);
+      throw new DockerFailure(`Docker 操作失败：Error response from daemon: endpoint ${parent.container} not found\n`);
+    }
+    if (args[0] === "network" && args[1] === "rm") {
+      assert.equal(args[2], r.network);
+      if (failure) throw new DockerFailure(failure);
+      removals++;
+    }
+    return f.options.docker(args);
+  };
+  const config = { ...f.config, maxActiveRuntimes: 1 };
+  const restart = () => {
+    const manager = new RuntimeManager(config, f.contexts, { ...f.options, docker });
+    const ops = new OpsManager(config, f.contexts, manager, f.opsOptions);
+    t.after(() => { ops.close(); manager.close(); });
+    return { manager, ops };
+  };
+  const first = restart();
+  for (failure of ["daemon unavailable", "permission denied", "endpoint other not found", "active endpoints"]) {
+    await first.manager.tick();
+    await first.ops.tick();
+    assert.equal(first.manager.all().length, 1);
+    assert.equal(first.ops.list("admin")[0]?.state, "revoking");
+    assert.ok(existsSync(key));
+    assert.equal(removals, 0);
+  }
+  first.ops.close();
+  first.manager.close();
+  failure = "";
+  const { manager, ops } = restart();
+  await manager.tick();
+  await ops.tick();
+  await manager.tick();
+  await ops.reclaimParent(parent);
+  assert.equal(removals, 1);
+  assert.equal(manager.all().length, 0);
+  assert.equal(ops.list("admin").length, 0);
+  assert.ok(!existsSync(key));
+  await manager.ensure(f.contexts.chat("admin"));
+});
+
+test("相同巡检故障限频但不停止重试，变化的错误立即报告", async t => {
+  const f = fixture();
+  t.after(f.cleanup);
+  const warn = t.mock.method(console, "warn", () => {});
+  const parent = await f.runtimes.ensure(f.contexts.chat("admin"));
+  await f.ops.request(parent, "检查");
+  f.failInspect(new DockerFailure("daemon unavailable"));
+  const start = f.calls.length;
+  for (let i = 0; i < 4; i++) await f.ops.tick();
+  assert.equal(f.calls.length - start, 4);
+  assert.equal(warn.mock.callCount(), 1);
+  f.advance(300_000);
+  await f.ops.tick();
+  f.failInspect(new DockerFailure("permission denied"));
+  await f.ops.tick();
+  assert.equal(warn.mock.callCount(), 3);
+  assert.equal(f.ops.list("admin").length, 1);
 });

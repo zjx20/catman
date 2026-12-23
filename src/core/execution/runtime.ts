@@ -1,3 +1,4 @@
+import { SweepLog } from "./sweep-log.js";
 import { delegated, networkGrants, projectParent, parentCli, type Delegation } from "../mcp/delegation.js";
 import { proxyOrigin } from "./worker-network.js";
 import { openNetwork, networkPeers } from "../mcp/network.js";
@@ -655,11 +656,13 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
     this.networkClosers.get(r.container)?.();
     this.networkClosers.delete(r.container);
   }
+  private readonly sweepLog = new SweepLog();
   private async forget(r: RuntimeRecord, reason: string, silent = false): Promise<void> {
     this.closeNetwork(r);
     // 缺失容器、异常退出、启动失败同样不能留下依附它的已授权环境。
     for (const hook of this.removalHooks) await hook(r);
     this.records = this.records.filter(item => item.container !== r.container);
+    this.sweepLog.clear(r.container);
     this.owned.delete(r.container);
     this.listeners.get(r.contextId)?.(); this.listeners.delete(r.contextId);
     this.saveRecords();
@@ -810,7 +813,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
             "不操作将按时回收，工作目录保留。",
           ].join("\n\n"));
         }
-        } catch (error) { console.warn(`[runtime] ${r.contextId} 检查失败，将重试：${String(error)}`); }
+        } catch (error) { this.sweepLog.report(r.container, `[runtime] ${r.contextId} 检查失败，将重试：${String(error)}`, this.now()); }
       }
       try { await this.collectArtifacts(); }
       catch (error) { console.warn(`[runtime] 临时文件对账待重试：${String(error)}`); }

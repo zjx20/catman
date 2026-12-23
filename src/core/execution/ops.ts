@@ -1,3 +1,4 @@
+import { SweepLog } from "./sweep-log.js";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -19,8 +20,16 @@ export interface OpsRecord {
 }
 export interface OpsConnection { id: string; host: string; port: number; user: string; privateKey: string; hostKey: string; description: string }
 
-function missing(error: unknown): boolean {
-  return error instanceof DockerFailure && (error.missing || /network .*not found|is not connected|not connected to|No such network/i.test(error.message));
+function missing(error: unknown, operation: "container" | "disconnect" | "network" = "container", parent?: string): boolean {
+  if (!(error instanceof DockerFailure)) return false;
+  if (operation !== "network" && error.missing) return true;
+  if (operation === "container") return false;
+  const message = error.message.trim().replace(/^Docker 操作失败：/, "").replace(/^Error response from daemon:\s*/i, "");
+  if (/^(?:network \S+ not found|No such network: \S+)$/i.test(message)) return true;
+  if (operation !== "disconnect") return false;
+  // A missing endpoint is success only for disconnecting this exact parent.
+  return message === `endpoint ${parent} not found` ||
+    /^(?:container )?\S+ (?:is )?not connected to (?:the )?network \S+$/i.test(message);
 }
 export async function createOpsKeys(dir: string): Promise<void> {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -34,6 +43,7 @@ export class OpsManager {
   private records: OpsRecord[];
   private queue: Promise<unknown> = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
+  private readonly sweepLog = new SweepLog();
   private checking = false;
   private readonly root: string;
   private readonly file: string;
@@ -190,14 +200,20 @@ export class OpsManager {
   private async destroy(r: OpsRecord, reason: string, notify = true): Promise<void> {
     const pending = r.state === "pending";
     if (!pending) {
-      r.state = "revoking"; this.save();
+      if (r.state !== "revoking") { r.state = "revoking"; this.save(); }
       // 所有清理都幂等；Docker 不可用时保留身份和材料，供巡检继续回收。
       for (const args of [["rm", "-f", r.container], ["network", "disconnect", "-f", r.network, r.parent], ["network", "rm", r.network]]) {
-        try { await this.runtimes.docker(args); } catch (error) { if (!missing(error)) throw error; }
+        try { await this.runtimes.docker(args); } catch (error) {
+          const op = args[0] === "rm" ? "container" : args[1] === "disconnect" ? "disconnect" : "network";
+          if (!missing(error, op, r.parent)) throw error;
+        }
       }
     }
-    this.records = this.records.filter(v => v.id !== r.id); this.save();
     rmSync(join(this.root, r.id), { recursive: true, force: true });
+    const previous = this.records;
+    this.records = previous.filter(v => v.id !== r.id);
+    try { this.save(); } catch (error) { this.records = previous; throw error; }
+    this.sweepLog.clear(r.id);
     if (notify) this.opts.notify(r.userKey, r.contextId, `运维环境 ${r.id} 已回收：${reason}。SSH 连接和容器内进程已终止，workspace 保留；宿主修改不自动撤销。`);
   }
   async tick(): Promise<void> {
@@ -220,7 +236,8 @@ export class OpsManager {
             }
           }
           if (reason) await this.destroy(r, reason);
-        } catch (error) { console.error(`[ops] ${r.id} 巡检失败：${String(error)}`); }
+          this.sweepLog.clear(r.id);
+        } catch (error) { this.sweepLog.report(r.id, `[ops] ${r.id} 巡检失败：${String(error)}`, this.now()); }
       }
     }); } finally { this.checking = false; }
   }
