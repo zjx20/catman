@@ -1,3 +1,4 @@
+import { liveTurns } from "../core/execution/turn-diagnostics.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { mkdirSync, openSync, closeSync, copyFileSync, constants } from "node:fs";
@@ -269,6 +270,13 @@ export class ExecutionApi {
       }
       if (path === "/api/execution/diagnostics" && req.method === "GET") {
         if (!this.opts.isAdmin(principal)) { json(res, 403, { error: "需要管理员权限" }); return true; }
+        const contextId = url.searchParams.get("contextId");
+        if (contextId !== null) {
+          res.setHeader("cache-control", "no-store");
+          const active = liveTurns.get(contextId);
+          json(res, active ? 200 : 404, active?.snapshot() ?? { error: "当前人格没有该 ACP 回合" });
+          return true;
+        }
         const names = [process.env.CATMAN_CONTAINER || "catman", process.env.CATMAN_COURIER_CONTAINER || "catman-courier"];
         const result = [];
         for (const name of names) {

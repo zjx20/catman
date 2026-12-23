@@ -1,3 +1,4 @@
+import { traceId, traceEvent } from "./execution/turn-diagnostics.js";
 import type { ContextStore, ExecutionContext } from "./execution/contexts.js";
 import type { RuntimeManager } from "./execution/runtime.js";
 import type { VaultReleasePush } from "./execution/vault-release-push.js";
@@ -98,7 +99,7 @@ export const ACK_TEXT = "收到,正在处理中…";
  * 用户此刻看到的是一轮还没结束,他需要知道的是"这句补充赶上了没",
  * 而不是"收到了"。
  */
-export const FEED_ACK_TEXT = "收到,一并交给正在处理的这一轮了。";
+export const FEED_ACK_TEXT = "已收到追加消息，正在等待本轮处理。";
 
 /**
  * SDK 以错误结束一个回合时,正文前面加的那句话。
@@ -1108,6 +1109,7 @@ export class Gateway {
     seg: Segment & { kind: "input" },
     cwd: string,
     waitingFor?: TurnContext,
+    groupTrace?: string,
   ): Promise<void> | undefined {
     // 既没文字也没图片:起回合等于给模型递一条空 content(它会直接拒收),额度还照花。
     // 渠道通常已经挡了空消息,这里防的是"图在渠道那边解码失败被跳过"剩下的空壳。
@@ -1123,21 +1125,28 @@ export class Gateway {
       if (!original?.sdkStarted || original.kind !== "chat") {
         return this.trySend(userKey, "原会话已不可用，未转发排队中的消息。", "追加输入").then(() => {});
       }
-      return this.startTurn(userKey, seg.text, seg.attachments, cwd, original);
+      return this.startTurn(userKey, seg.text, seg.attachments, cwd, original, groupTrace);
     }
     // 另起回合时由 runTurn 重置真正接收输入的上下文，避免误恢复已超时的旧会话。
-    if (!fg) return this.startTurn(userKey, seg.text, seg.attachments, cwd);
+    if (!fg) return this.startTurn(userKey, seg.text, seg.attachments, cwd, undefined, groupTrace);
     if (!fg.cancelled && fg.feed?.(seg.text, seg.attachments)) {
+      if (groupTrace) traceEvent(fg.contextId, traceId(fg.abort.signal), "vault.dispatched", {
+        groupTrace, feedId: fg.progress.fed, route: "feed",
+      });
       if (fg.contextId) this.continuations?.reset(fg.contextId, "feed");
       return undefined;
     }
     // 追不进去(额度用尽、图被挤光、或那一轮正在收摊),但它还占着当前会话 ——
     // **绝不能就地另起一轮**:两个回合 resume 同一个 sessionId 会把上下文撕坏。
     // 取消前已排队的消息不能把刚暂停的续接重新打开。取消后新发的消息照常处理。
+    traceEvent(fg.contextId, traceId(fg.abort.signal), "gateway.wait");
     const afterCancel = fg.cancelled;
     return fg.done.then(() => {
-      if (fg.cancelled && !afterCancel) return;
-      return this.deliverInput(userKey, seg, cwd, fg);
+      if (fg.cancelled && !afterCancel) {
+        if (groupTrace) traceEvent(fg.contextId, traceId(fg.abort.signal), "vault.resume.skipped", { groupTrace, reason: "cancelled" });
+        return;
+      }
+      return this.deliverInput(userKey, seg, cwd, fg, groupTrace);
     });
   }
 
@@ -1402,21 +1411,38 @@ export class Gateway {
             return true;
           }
           const decision = vault.decide(userKey, arg.trim(), cmd.name === "approveVault");
+          const original = this.turns.allFor(userKey).find(t => t.contextId === decision.contextId);
+          const originalId = original && traceId(original.abort.signal);
+          traceEvent(decision.contextId, originalId, "vault.decision", {
+            groupTrace: decision.groupTrace, state: decision.state, changed: decision.changed, ready: decision.ready, found: !!original,
+          });
           const text = `保险箱申请组 ${inlineCode(decision.authId)} 的凭据 ${inlineCode(decision.name)} 已${decision.state === "approved" ? "批准" : "拒绝"}。`;
           await this.trySend(userKey, text, "保险箱审批");
-          if (!decision.changed || !decision.ready) return true;
+          if (!decision.changed || !decision.ready) {
+            traceEvent(decision.contextId, originalId, "vault.resume.skipped", {
+              groupTrace: decision.groupTrace, reason: decision.changed ? "pending" : "unchanged",
+            });
+            return true;
+          }
           const fg = this.turns.foregroundFor(userKey);
           const current = this.sessions.currentOf(userKey);
           const currentContext = current && execution.contexts.bySession(userKey, current.sessionId);
           if (fg?.contextId === decision.contextId || (!fg && currentContext?.id === decision.contextId)) {
             this.sessions.touch(userKey);
-            void this.deliverInput(userKey, {
+            const resume = this.deliverInput(userKey, {
               kind: "input", text: `系统保险箱审批已处理：${text} 请先查询该申请组状态，再按原任务继续。`, attachments: [],
-            }, this.users.ensureWorkspace(userKey))?.catch(() => console.error("[vault] 审批后续接失败"));
+            }, this.users.ensureWorkspace(userKey), undefined, decision.groupTrace);
+            const target = this.turns.foregroundFor(userKey);
+            traceEvent(decision.contextId, target && traceId(target.abort.signal), "vault.resume", {
+              groupTrace: decision.groupTrace, originalId, route: !resume ? "feed" : fg ? "queued" : "new",
+            });
+            void resume?.catch(() => traceEvent(decision.contextId, originalId, "vault.resume.failed", { reason: "dispatch" }));
           } else {
+            traceEvent(decision.contextId, originalId, "vault.resume.skipped", { reason: "not_foreground" });
             await this.trySend(userKey, "请回到原会话继续。定时任务可在原任务仍运行时领取已批准的凭据。", "保险箱审批");
           }
         } catch (error) {
+          traceEvent(undefined, undefined, "vault.failed", { reason: error instanceof VaultError ? "invalid_request" : "internal" });
           await this.trySend(userKey, error instanceof VaultError ? error.message : "保险箱操作失败，请联系部署管理员。", "保险箱");
         }
         return true;
@@ -2105,12 +2131,14 @@ export class Gateway {
     attachments: readonly Attachment[],
     cwd: string,
     target?: ExecutionContext,
+    groupTrace?: string,
   ): Promise<void> {
     const prefs = this.prefs.effective(userKey);
     // 显式目标只有两种：新建的定时会话，或用户切走前已经交给原会话的输入。
     const decision: Decision = !target ? this.sessions.decide(userKey)
       : target.sdkStarted ? { isNew: false, resumeSessionId: target.sdkSessionId } : { isNew: true };
     const turn = this.turns.mint(userKey);
+    if (groupTrace) traceEvent(target?.id, traceId(turn.ctx.abort.signal), "vault.dispatched", { groupTrace, route: "new" });
     if (target?.sdkStarted) turn.ctx.detached = true;
     // 回合内部已把异常都收敛成给用户的回复,这里兜的是漏网的抛错 ——
     // 交出去的 promise 绝不能 reject,否则谁也不等它时就是 unhandled rejection。
@@ -2135,6 +2163,8 @@ export class Gateway {
     // 会并发拉起同一上下文的续接回合，撞上 maxTurns 差异把对方会话关掉。
     const context = target ?? this.execution?.contexts.chat(userKey, decision.isNew ? undefined : decision.resumeSessionId);
     if (context) turn.ctx.contextId = context.id;
+    const turnId = traceId(turn.ctx.abort.signal);
+    traceEvent(context?.id, turnId, "gateway.start", { continuation: !!continuation });
     if (context && !continuation) { this.continuations?.reset(context.id); this.execution?.collab?.userInput(context.id); }
     const pre = { cwd: context ? this.execution!.contexts.paths(context).work : cwd };
 
@@ -2343,6 +2373,7 @@ export class Gateway {
             // agent 侧已收摊(回合结束/出错)则原样退回,由调用方起新回合。
             if (!feed(feedText, kept)) return false;
             feeds += 1;
+            traceEvent(context?.id, turnId, "gateway.feed.accepted", { feedId: feeds });
             imagesUsed += kept.length;
             turn.ctx.progress.fed = feeds;
             if (kept.length < feedAttachments.length) {
@@ -2365,6 +2396,7 @@ export class Gateway {
         },
       });
       stopMonitor?.();
+      traceEvent(context?.id, turnId, "gateway.result", { isError: reply.isError });
       if (autoStop) turn.ctx.abort.signal.throwIfAborted();
       // 记这一回合用掉了多少步：下一次续接据此算"用户那份额度还剩多少"。
       // 用户回合和续接都要记，只记续接的话剩额度永远是满的。
@@ -2397,6 +2429,7 @@ export class Gateway {
         prefs.maxReplyChars,
       );
     } catch (err) {
+      traceEvent(context?.id, turnId, "gateway.failed", { aborted: turn.ctx.abort.signal.aborted });
       // 用户主动中断不算"回合出错":把 /取消 记成失败会让观测数据长期偏红。
       if (!turn.ctx.abort.signal.aborted) this.lastTurn = { at: this.now(), isError: true };
       const memAbort = readMemAbort(turn.ctx.abort.signal.reason);

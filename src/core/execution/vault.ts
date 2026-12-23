@@ -1,3 +1,4 @@
+import { liveTurns, traceEvent } from "./turn-diagnostics.js";
 import type { SshTarget } from "./vault-delivery.js";
 import { OAuthVault } from "./vault-oauth.js";
 import { randomBytes } from "node:crypto";
@@ -18,7 +19,7 @@ interface Grant extends VaultMetadata {
   requestId: string;
   state: Decision;
 }
-interface Group extends VaultScope { authId: string; touchedAt: number; grants: Map<string, Grant> }
+interface Group extends VaultScope { groupTrace: string; authId: string; touchedAt: number; grants: Map<string, Grant> }
 const ENROLL_FIELDS = ["name", "kind", "envName", "scope", "upstream", "inject", "field", "fields"] as const;
 type Preset = { name: string; scope?: "me" | "shared" } & VaultDelivery;
 interface Entry { userKey: string; expiresAt: number; saving: boolean; releaseName?: string; preset?: Preset }
@@ -215,7 +216,7 @@ export class VaultService {
       if ([...this.groups.values()].filter(item => item.userKey === scope.userKey).length >= MAX_GROUPS) {
         throw new VaultError("待用的保险箱申请组过多，请等待已有申请过期", 429);
       }
-      group = { ...scope, authId: id, touchedAt: this.now(), grants: new Map() };
+      group = { ...scope, groupTrace: randomBytes(8).toString("hex"), authId: id, touchedAt: this.now(), grants: new Map() };
     }
     if (!previous && group.grants.size >= MAX_CREDENTIALS) throw new VaultError("同一 auth-id 最多申请 16 项凭据");
     const grant: Grant = { ...metadata, delivery, requestId: `v_${randomBytes(12).toString("hex")}`, state: "pending" };
@@ -235,6 +236,13 @@ export class VaultService {
     group.touchedAt = this.now();
     group.grants.set(name, grant);
     this.groups.set(key, group);
+    const turn = liveTurns.get(scope.contextId);
+    if (turn) {
+      turn.waitingForApproval = () => [...this.groups.values()].some(g =>
+        g.contextId === scope.contextId && g.userKey === scope.userKey && this.now() - g.touchedAt < IDLE_MS &&
+        [...g.grants.values()].some(item => item.state === "pending"));
+      traceEvent(scope.contextId, turn.turnId, "vault.pending", { groupTrace: group.groupTrace });
+    }
     return this.view(grant);
   }
 
@@ -253,7 +261,7 @@ export class VaultService {
     return { authId: id, expiresAt: group.touchedAt + IDLE_MS, grants: [...group.grants.values()].map(grant => this.view(grant)) };
   }
 
-  decide(userKey: string, requestId: string, approve: boolean): { authId: string; contextId: string; name: string; state: Decision; changed: boolean; ready: boolean } {
+  decide(userKey: string, requestId: string, approve: boolean): { groupTrace: string; authId: string; contextId: string; name: string; state: Decision; changed: boolean; ready: boolean } {
     this.prune();
     for (const group of this.groups.values()) {
       if (group.userKey !== userKey) continue;
@@ -265,12 +273,14 @@ export class VaultService {
         const changed = grant.state === "pending";
         if (changed) {
           grant.state = approve ? "approved" : "denied";
+          // A real decision gives the resumed turn a fresh progress window.
+          liveTurns.get(group.contextId)?.activity("vault.decision");
           group.touchedAt = this.now();
         } else if (!(approve ? grant.state === "approved" : grant.state === "denied")) {
           throw new VaultError("该项申请已处理，请重新申请", 409);
         }
         return {
-          authId: group.authId, contextId: group.contextId, name: grant.name, state: grant.state, changed,
+          groupTrace: group.groupTrace, authId: group.authId, contextId: group.contextId, name: grant.name, state: grant.state, changed,
           ready: [...group.grants.values()].every(item => item.state !== "pending"),
         };
       }

@@ -1,3 +1,4 @@
+import { traceId, traceEvent } from "./execution/turn-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import type { SDKUserMessage, McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Config } from "../config.js";
@@ -439,11 +440,13 @@ export class Agent {
       pendingEvents.push(event); events += (events ? "\n\n" : "") + text;
     }
     const ambient = [harnessSwitchNote, opts.ambient, events ? `后台任务记录：\n${events}` : ""].filter(Boolean).join("\n\n");
+    const signal = opts.abortController?.signal ?? new AbortController().signal;
+    traceEvent(activeContext.id, traceId(signal), "agent.run", { harness: harness.id });
     const reply = await entry.session.run({
       prompt,
       attachments: opts.attachments ?? [],
       ...(ambient ? { ambient } : {}),
-      signal: opts.abortController?.signal,
+      signal,
       onSessionId: id => {
         if (opts.strictResume && activeContext.sdkStarted && id !== activeContext.sdkSessionId) throw Error("CONTEXT_LOST");
         e.contexts.started(activeContext.id, id, harness.id);

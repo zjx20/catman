@@ -1,3 +1,4 @@
+import { liveTurns, traceId, traceEvent } from "./turn-diagnostics.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -163,12 +164,22 @@ interface ChildSubagentState {
 
 interface PendingTurnState {
   turn: AcpTurnInput;
+  turnId: string;
+  started: number;
+  lastAt: number;
+  lastKind: string;
+  lastSnapshot: number;
+  firstResponse: boolean;
+  output: boolean;
+  feedCount: number;
+  toolCount: number;
+  tools: Map<string, { index: number; since: number }>;
   fan: ProgressFan;
   thoughtBuf: string;
   textBuf: string;
   currentMessageId?: string;
   replies: string[];
-  followUps: Array<{ prompt: string; attachments: readonly Attachment[] }>;
+  followUps: Array<{ feedId: number; prompt: string; attachments: readonly Attachment[] }>;
   promptActive: boolean;
   inFlightSteers: Set<Promise<void>>;
   toolNames: Map<string, string>;
@@ -243,7 +254,7 @@ function extractTextFromToolContent(content: unknown, rawOutput: unknown): strin
 
 export class AcpSession {
   private readonly proc: AcpDuplexStreams;
-  private readonly rpcPending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  private readonly rpcPending = new Map<number, { method: string; sentAt: number; feedId?: number; resolve: (v: any) => void; reject: (e: Error) => void }>();
   private nextId = 1;
   private closed = false;
   private initPromise?: Promise<void>;
@@ -281,6 +292,73 @@ export class AcpSession {
     return false;
   }
 
+  private exited = false;
+
+  private event(event: string, fields: object = {}): void {
+    traceEvent(this.opts.logLabel, this.current?.turnId, event, { sessionId: this.sessionId || undefined, ...fields });
+  }
+
+  private activity(state: PendingTurnState, kind: string): void {
+    if (this.current !== state) return;
+    state.lastAt = Date.now();
+    state.lastKind = kind;
+    if (state.promptActive && !state.firstResponse && kind !== "prompt" && kind !== "vault.decision") {
+      state.firstResponse = true;
+      this.event("acp.first", { kind });
+    }
+  }
+
+  private snapshot(state: PendingTurnState) {
+    const now = Date.now();
+    const contextId = this.opts.logLabel;
+    const live = contextId ? liveTurns.get(contextId) : undefined;
+    const stream = (pipe?: NodeJS.ReadableStream | NodeJS.WritableStream) => {
+      if (!pipe) return "absent";
+      const p = pipe as { destroyed?: boolean; closed?: boolean; errored?: unknown; readableEnded?: boolean; writableEnded?: boolean };
+      return p.errored ? "error" : p.closed || p.destroyed || p.readableEnded || p.writableEnded ? "closed" : "open";
+    };
+    const waitingForApproval = live?.waitingForApproval?.() ?? false;
+    return {
+      contextId, turnId: state.turnId, sessionId: this.sessionId, elapsedMs: now - state.started,
+      lastAt: state.lastAt, lastKind: state.lastKind, idleMs: now - state.lastAt,
+      phase: state.cancelling ? "cancel" : waitingForApproval ? "approval" : state.tools.size ? "tool" :
+        state.promptActive ? "prompt" : state.inFlightSteers.size ? "steers" : "setup",
+      waitingForApproval, promptActive: state.promptActive, rpcPending: this.rpcPending.size,
+      requests: [...this.rpcPending].map(([id, r]) => ({ id, method: r.method, feedId: r.feedId, waitMs: now - r.sentAt })),
+      inFlightSteers: state.inFlightSteers.size, followUps: state.followUps.length,
+      toolCount: state.tools.size, tools: [...state.tools.values()].slice(0, 32),
+      processAlive: !this.exited && !this.closed, stdin: stream(this.proc.stdin),
+      stdout: stream(this.proc.stdout), stderr: stream(this.proc.stderr),
+      upstreamPending: live?.upstream.size ?? 0,
+      upstream: [...(live?.upstream ?? [])].slice(0, 16).map(([requestId, at]) => ({ requestId, waitMs: now - at })),
+    };
+  }
+
+  private checkProgress(state: PendingTurnState): void {
+    if (this.current !== state || this.closed) return;
+    const now = Date.now();
+    const idle = now - state.lastAt;
+    const setupExpired = [...this.rpcPending.values()].some(r =>
+      r.method !== "session/prompt" && r.method !== "_session/steering" && now - r.sentAt >= 90_000);
+    const warn = 90_000;
+    if (!setupExpired && idle < warn) return;
+    const snapshot = this.snapshot(state);
+    // Pending tools and approvals get bounded grace, stale entries cannot disable the watchdog.
+    const limit = state.cancelling ? 90_000 : snapshot.waitingForApproval ? 12 * 60_000 :
+      state.tools.size || this.hasBackgroundTasks ? 30 * 60_000 : 300_000;
+    const expired = setupExpired || idle >= limit;
+    if (expired || (idle >= warn && now - state.lastSnapshot >= warn)) {
+      state.lastSnapshot = now;
+      this.event("acp.stall", { ...snapshot, limitMs: setupExpired ? 90_000 : limit, expired });
+    }
+    if (expired) {
+      this.event("acp.cancel", { reason: "stall" });
+      state.cancelling = true;
+      if (this.sessionId) this.notify("session/cancel", { sessionId: this.sessionId });
+      this.close(new Error("ACP 长时间无进展，已中止本轮。操作结果可能未确认，未自动重发。请先核对执行结果。"));
+    }
+  }
+
   private wireStreams(): void {
     const outDecoder = new StringDecoder("utf8");
     let outBuf = "";
@@ -316,10 +394,19 @@ export class AcpSession {
       });
     }
 
+    for (const [name, pipe] of Object.entries({ stdin: this.proc.stdin, stdout: this.proc.stdout, stderr: this.proc.stderr })) {
+      pipe?.on("error", () => {
+        if (this.closed) return;
+        this.event("acp.pipe.error", { pipe: name });
+        if (name !== "stderr") this.close(new Error("ACP 通信管道异常"));
+      });
+    }
     this.proc.onError((err) => {
       this.close(err);
     });
     this.proc.onExit((code, signal) => {
+      this.exited = true;
+      if (!this.closed) this.event("acp.exit", { code, signal });
       const detail = signal ? `信号 ${signal}` : `退出码 ${code ?? 0}`;
       this.close(new Error(`ACP 进程已退出(${detail})`));
     });
@@ -330,14 +417,27 @@ export class AcpSession {
     this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  private rpc<T = any>(method: string, params?: Record<string, unknown>): Promise<T> {
+  private rpc<T = any>(method: string, params?: Record<string, unknown>, feedId?: number): Promise<T> {
     if (this.closed) return Promise.reject(new Error("ACP 会话已关闭"));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      this.rpcPending.set(id, { resolve, reject });
+      const sentAt = Date.now();
+      const fields = { id, method, sentAt, feedId };
+      this.event("rpc.send", fields);
+      const finish = (ok: boolean, result?: { stopReason?: unknown }, error?: Error) => {
+        const reason = result?.stopReason;
+        const stopReason = typeof reason === "string" && /^(end_turn|max_tokens|max_turn_requests|refusal|cancelled)$/.test(reason) ? reason : undefined;
+        this.event("rpc.end", { ...fields, ok, elapsedMs: Date.now() - sentAt, stopReason,
+          code: error instanceof AcpRpcError ? error.code : undefined });
+      };
+      this.rpcPending.set(id, { method, sentAt, feedId,
+        resolve: value => { finish(true, value); resolve(value); },
+        reject: error => { finish(false, undefined, error); reject(error); },
+      });
       try {
         this.sendJson({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) });
       } catch (err) {
+        finish(false);
         this.rpcPending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -710,6 +810,7 @@ export class AcpSession {
       this.subagents.set(childId, existing);
       this.syncBackgroundTasks();
 
+      if (state && prevState !== existing.state) this.activity(state, "subagent");
       if (state && prevState !== "running" && existing.state === "running") {
         for (const ev of state.fan.take([{ type: "tool_use", name: `subagent:${existing.title}`, input: u["description"] ?? {} }])) {
           state.turn.onProgress?.(ev);
@@ -755,7 +856,7 @@ export class AcpSession {
       const desc = typeof u["description"] === "string" ? u["description"].trim() : "";
       const text = [title, desc].filter(Boolean).join("：");
       if (text) {
-        this.logAlways(`notice(${String(u["severity"] ?? "info")}): ${text}`);
+        this.event("acp.notice");
         state?.turn.onNotice?.(text);
       }
       return;
@@ -763,7 +864,7 @@ export class AcpSession {
 
     if (kind === "compaction_update") {
       const status = typeof u["status"] === "string" ? u["status"] : "unknown";
-      this.logAlways(`上下文压缩 status=${status}`);
+      this.event("acp.compaction", { completed: status === "completed" });
       return;
     }
 
@@ -772,6 +873,7 @@ export class AcpSession {
     if (kind === "agent_thought_chunk") {
       const c = u["content"] && typeof u["content"] === "object" ? (u["content"] as Record<string, unknown>) : undefined;
       if (c?.["type"] === "text" && typeof c["text"] === "string") {
+        if (c["text"]) this.activity(state, "thought");
         state.thoughtBuf += c["text"];
         state.hadActivitySinceStep = true;
       }
@@ -793,6 +895,10 @@ export class AcpSession {
       if (msgId) state.currentMessageId = msgId;
       const c = u["content"] && typeof u["content"] === "object" ? (u["content"] as Record<string, unknown>) : undefined;
       if (c?.["type"] === "text" && typeof c["text"] === "string") {
+        if (c["text"]) {
+          this.activity(state, "output");
+          if (!state.output) { state.output = true; this.event("acp.output"); }
+        }
         state.textBuf += c["text"];
         state.hadActivitySinceStep = true;
       }
@@ -808,6 +914,13 @@ export class AcpSession {
           : "tool";
       const input = u["rawInput"] ?? (typeof u["title"] === "string" ? { description: u["title"] } : {});
       state.toolNames.set(toolCallId, rawName);
+      if (!state.tools.has(toolCallId)) {
+        this.activity(state, "tool.start");
+        const index = ++state.toolCount;
+        this.event("tool.start", { index });
+        if (u["status"] === "completed" || u["status"] === "failed") this.event("tool.end", { index, status: u["status"] });
+        else state.tools.set(toolCallId, { index, since: Date.now() });
+      }
 
       // 从模型推理进入工具执行计为完成 1 次模型往返。
       if (state.hadActivitySinceStep || state.modelSteps === 0) {
@@ -833,7 +946,7 @@ export class AcpSession {
         this.opts.transcript?.recordAssistant(this.sessionId, assistantBlocks);
         state.recordedTools.add(toolCallId);
       }
-      this.logTrace(`tool_call ${rawName}`);
+
       return;
     }
 
@@ -843,7 +956,16 @@ export class AcpSession {
         state.toolNames.set(toolCallId, u["name"].trim());
       }
       const status = typeof u["status"] === "string" ? u["status"] : "";
+      if (status === "in_progress" && state.tools.has(toolCallId) && Array.isArray(u["content"]) && u["content"].length) {
+        this.activity(state, "tool.progress");
+      }
       if ((status === "completed" || status === "failed") && toolCallId && this.sessionId) {
+        const tool = state.tools.get(toolCallId);
+        if (tool) {
+          this.activity(state, "tool.end");
+          state.tools.delete(toolCallId);
+          this.event("tool.end", { index: tool.index, status, elapsedMs: Date.now() - tool.since });
+        }
         if (!state.recordedTools.has(toolCallId)) {
           const name = state.toolNames.get(toolCallId) ?? "tool";
           this.opts.transcript?.recordAssistant(this.sessionId, [
@@ -853,7 +975,6 @@ export class AcpSession {
         }
         const outputText = extractTextFromToolContent(u["content"], u["rawOutput"]);
         this.opts.transcript?.recordToolResult(this.sessionId, toolCallId, outputText, status === "failed");
-        this.logTrace(`tool_result status=${status} len=${outputText.length}`);
       }
     }
   }
@@ -874,7 +995,9 @@ export class AcpSession {
     if (this.sessionId) this.opts.transcript?.recordUser(this.sessionId, prompt, attachments);
 
     // 先按到达顺序占位，确认已送达再移除。收轮时即使回执乱序也只补送一次。
-    const followUp = { prompt, attachments };
+    const feedId = ++state.feedCount;
+    const followUp = { prompt, attachments, feedId };
+    this.event("feed.receive", { feedId });
     const method = this.steeringMethod;
     if (state.promptActive && method) {
       const blocks = this.buildPromptBlocks(prompt, attachments);
@@ -882,16 +1005,31 @@ export class AcpSession {
         sessionId: this.sessionId,
         prompt: blocks,
         ...(method === "_session/steering" ? { _meta: { steering: { idleBehavior: "promptRequired" } } } : {}),
-      }).then(result => {
+      }, feedId).then(result => {
         if (method === "session/prompt" || result?.outcome === "injected" || result?.outcome === "startedNewTurn") {
           state.followUps = state.followUps.filter(input => input !== followUp);
+          this.event("feed.confirmed", { feedId, method });
+        } else if (result?.outcome === "promptRequired") {
+          this.event("feed.rejected", { feedId });
+        } else {
+          this.event("feed.unknown", { feedId });
+          this.close(new Error("追加消息交付状态不明，未自动重发。"));
         }
-      }).catch(() => {
-        // 旧桥接器或拒收的输入继续走顺序跟进。
+      }).catch(error => {
+        if (this.closed) return;
+        // Only replay an explicitly unsupported method or a definite busy rejection.
+        if (error instanceof AcpRpcError && (error.code === -32601 ||
+            (error.code === -32000 && /busy|concurrent prompt unsupported/i.test(error.message)))) {
+          this.event("feed.rejected", { feedId, code: error.code });
+        } else {
+          this.event("feed.unknown", { feedId });
+          this.close(new Error("追加消息交付状态不明，已停止本轮，未自动重发。"));
+        }
       }).finally(() => { state.inFlightSteers.delete(steer); });
       state.inFlightSteers.add(steer);
     }
     state.followUps.push(followUp);
+    this.event("feed.queued", { feedId, method: (state.promptActive && method) || "sequential" });
     return true;
   }
 
@@ -902,7 +1040,8 @@ export class AcpSession {
     if (this.idleTimer) clearTimeout(this.idleTimer);
 
     const state: PendingTurnState = {
-      turn,
+      turn, turnId: traceId(turn.signal), started: Date.now(), lastAt: Date.now(), lastKind: "init",
+      lastSnapshot: 0, firstResponse: false, output: false, feedCount: 0, toolCount: 0, tools: new Map(),
       fan: new ProgressFan(),
       thoughtBuf: "",
       textBuf: "",
@@ -919,7 +1058,7 @@ export class AcpSession {
       abortHandler: () => {
         state.cancelling = true;
         if (this.sessionId) this.notify("session/cancel", { sessionId: this.sessionId });
-        void this.opts.stopAgent().catch(() => {});
+        this.event("acp.cancel");
         const reason = turn.signal?.reason instanceof Error
           ? turn.signal.reason
           : new Error(String(turn.signal?.reason ?? "回合已取消"));
@@ -927,6 +1066,12 @@ export class AcpSession {
       },
     };
     this.current = state;
+    this.event("acp.init");
+    const context = this.opts.logLabel;
+    if (context) liveTurns.set(context, { turnId: state.turnId, snapshot: () => this.snapshot(state),
+      upstream: new Map(), activity: kind => this.activity(state, kind) });
+    const watchdog = setInterval(() => this.checkProgress(state), 10_000);
+    watchdog.unref?.();
     turn.signal?.addEventListener("abort", state.abortHandler, { once: true });
 
     try {
@@ -939,7 +1084,7 @@ export class AcpSession {
             if (typeof chosen?.currentValue === "string") turn.onModel?.(chosen.currentValue);
             this.opts.transcript?.recordUser(this.sessionId, turn.prompt, turn.attachments);
 
-            let nextPrompt: { prompt: string; attachments: readonly Attachment[]; ambient?: string } | undefined = {
+            let nextPrompt: { feedId?: number; prompt: string; attachments: readonly Attachment[]; ambient?: string } | undefined = {
               prompt: turn.prompt,
               attachments: turn.attachments,
               ambient: turn.ambient,
@@ -952,14 +1097,22 @@ export class AcpSession {
               state.hadActivitySinceStep = false;
               let stopReason = "end_turn";
               state.promptActive = true;
+              this.activity(state, "prompt");
+              if (nextPrompt.feedId) this.event("feed.dequeue", { feedId: nextPrompt.feedId });
               try {
                 const res = await this.rpc<{ stopReason?: string }>("session/prompt", {
                   sessionId: this.sessionId,
                   prompt: blocks,
-                });
+                }, nextPrompt.feedId);
+                this.activity(state, "prompt.end");
+                if (nextPrompt.feedId) this.event("feed.confirmed", { feedId: nextPrompt.feedId, method: "sequential" });
                 stopReason = typeof res?.stopReason === "string" ? res.stopReason : "end_turn";
               } catch (err) {
-                if (turn.signal?.aborted) throw err;
+                if (turn.signal?.aborted || this.closed) throw err;
+                if (state.inFlightSteers.size) {
+                  this.close(new Error("主请求失败，追加消息状态不明，未自动重发。"));
+                  return;
+                }
                 isError = true;
                 const detail = err instanceof Error ? err.message : String(err);
                 state.replies.push(detail);
@@ -969,7 +1122,9 @@ export class AcpSession {
               }
 
               if (state.inFlightSteers.size) {
+                this.event("acp.wait.steers");
                 await Promise.allSettled([...state.inFlightSteers]);
+                if (this.closed) return;
               }
 
               const finalBlocks: RecordedAssistantBlock[] = [];
@@ -1009,11 +1164,20 @@ export class AcpSession {
                 break;
               }
 
+              if (stopReason === "cancelled") {
+                isError = true;
+                state.replies.push("ACP 服务端已取消请求，未重发剩余消息。");
+                break;
+              }
               nextPrompt = state.followUps.shift();
             }
 
             const text = joinReplyTexts(state.replies, isError);
             this.opts.transcript?.recordResult(this.sessionId, text, isError);
+            if (state.followUps.length) {
+              this.event("feed.unresolved", { feedIds: state.followUps.map(f => f.feedId) });
+            }
+            this.event("acp.result", { isError, partial });
             resolve({
               text,
               sessionId: this.sessionId,
@@ -1022,11 +1186,16 @@ export class AcpSession {
               turns: Math.max(1, state.modelSteps),
             });
           } catch (err) {
+            if (this.current === state) this.event("acp.failed", { rpc: err instanceof AcpRpcError ? err.code : undefined });
             reject(err instanceof Error ? err : new Error(String(err)));
           }
         })();
       });
     } finally {
+      clearInterval(watchdog);
+      if (context && liveTurns.get(context)?.turnId === state.turnId) liveTurns.delete(context);
+      traceEvent(context, state.turnId, "acp.end", { sessionId: this.sessionId, closed: this.closed,
+        lastAt: state.lastAt, lastKind: state.lastKind, unresolved: state.followUps.length });
       turn.signal?.removeEventListener("abort", state.abortHandler);
       if (this.current === state) this.current = undefined;
       this.rejectRun = undefined;
@@ -1069,7 +1238,7 @@ export class AcpSession {
     this.current = undefined;
     rejectActive?.(error);
 
-    void this.opts.stopAgent().catch(() => {});
+    void this.opts.stopAgent().catch(() => traceEvent(this.opts.logLabel, undefined, "acp.stop.failed"));
     this.opts.onClose();
   }
 

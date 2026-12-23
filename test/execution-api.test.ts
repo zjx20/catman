@@ -1,3 +1,4 @@
+import { liveTurns } from "../src/core/execution/turn-diagnostics.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -37,6 +38,16 @@ test("公共能力持有服务端密钥，按运行身份代理；普通用户�
     assert.equal(response.status, 200); assert.equal((await response.json() as { result: string }).result, "public-data");
     assert.equal(seen[0]?.["x-provider-token"], "server-secret"); assert.equal(seen[0]?.authorization, undefined); assert.equal(seen[0]?.cookie, undefined);
     assert.equal((await fetch(`${url}/api/execution/shared`, { headers })).status, 403);
+    const diagnostics = `${url}/api/execution/diagnostics?contextId=${alice.id}`;
+    const adminHeaders = { "X-Catman-Runtime": admin.token };
+    liveTurns.set(alice.id, { turnId: "test", upstream: new Map(), activity() {}, snapshot: () => ({ phase: "steers" }) });
+    try {
+      assert.equal((await fetch(diagnostics, { headers })).status, 403);
+      const active = await fetch(diagnostics, { headers: adminHeaders });
+      assert.equal(active.status, 200);
+      assert.deepEqual(await active.json(), { phase: "steers" });
+    } finally { liveTurns.delete(alice.id); }
+    assert.equal((await fetch(diagnostics, { headers: adminHeaders })).status, 404);
     const denied = await fetch(`${url}/api/runtime/services/admin_service`, { headers }); assert.notEqual(denied.status, 200); await denied.text();
     const other = await fetch(`${url}/api/execution/${alice.id}/reclaim`, { method: "POST", headers: { ...headers, "X-Catman-Runtime": b.token }, body: "{}" });
     assert.notEqual(other.status, 200); await other.text(); assert.equal(f.runtimes.all().length, 3);

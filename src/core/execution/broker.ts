@@ -1,3 +1,4 @@
+import { modelRequest } from "./turn-diagnostics.js";
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Agent, EnvHttpProxyAgent, ProxyAgent, request, type Dispatcher } from "undici";
@@ -263,7 +264,7 @@ export class CapabilityBroker {
         if (!binding || !current?.grants.includes(binding)) throw Error("委派已失效");
         const version = this.delegatedVersion(current.parent,binding);
         if (!version || current.bindings?.[binding] !== version) throw Error("委派目标已变化");
-      }, signal: d.signal } : undefined);
+      }, signal: d.signal } : undefined, modelProvider ? { contextId: r.contextId, provider: modelProvider } : undefined);
   }
 
   async vaultProxy(req: IncomingMessage, res: ServerResponse, url: URL, suffix: string, credential: VaultSecret, trustedNetwork: boolean, validate: () => void, personalTicket?: string, signal?: AbortSignal): Promise<void> {
@@ -334,7 +335,8 @@ export class CapabilityBroker {
   }
 
   private async forward(req: IncomingMessage, res: ServerResponse, target: URL, headers: Record<string, string | string[]>,
-    dispatcher: Dispatcher, sessionKey?: string, vault?: VaultForward): Promise<void> {
+    dispatcher: Dispatcher, sessionKey?: string, vault?: VaultForward,
+    model?: { contextId: string; provider: string }): Promise<void> {
     const jsonSecret = vault?.jsonSecret;
     let clientDisconnected = false;
     const abort = new AbortController();
@@ -357,6 +359,7 @@ export class CapabilityBroker {
       if (jsonSecret) requestBody = injectJson(requestBody, jsonSecret);
     }
     vault?.validate();
+    const trace = model && modelRequest(model.contextId, model.provider);
     let response: Awaited<ReturnType<typeof request>>;
     try {
       response = await request(target, {
@@ -369,35 +372,49 @@ export class CapabilityBroker {
         bodyTimeout: vault?.timeoutMs ?? this.bodyTimeoutMs,
       });
     } catch (error) {
+      const failure = classifyUpstreamError(error);
+      trace?.end(clientDisconnected ? "disconnect" : failure.status === 504 ? "timeout" : "request_error");
       if (clientDisconnected) return;
-      throw classifyUpstreamError(error);
+      throw failure;
     }
-    if (sessionKey && response.statusCode === 404) this.sessions.delete(sessionKey);
-    if (sessionKey && typeof response.headers["mcp-session-id"] === "string") this.sessions.set(sessionKey, response.headers["mcp-session-id"]);
-    const responseHeaders = Object.fromEntries(Object.entries(response.headers).filter(([k]) => !["set-cookie", "connection", "transfer-encoding", "mcp-session-id"].includes(k)));
-    if (vault) {
-      if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {
-        response.body.on("error", () => {}).destroy();
-        throw new VaultError("上游返回重定向，已停止转发", 502);
-      }
-      // Serve application data without giving upstream content the dashboard origin's privileges.
-      for (const key of Object.keys(responseHeaders)) {
-        if (!VAULT_RESPONSE_HEADERS.has(key)) delete responseHeaders[key];
-      }
-      if (vault.mcp) {
-        try {
-          vault.validate();
-          const handle = vault.mcp(response.statusCode, response.headers["mcp-session-id"]);
-          if (handle) responseHeaders["mcp-session-id"] = handle;
-        } catch (error) {
+    trace?.headers(response.statusCode);
+    try {
+      if (sessionKey && response.statusCode === 404) this.sessions.delete(sessionKey);
+      if (sessionKey && typeof response.headers["mcp-session-id"] === "string") this.sessions.set(sessionKey, response.headers["mcp-session-id"]);
+      const responseHeaders = Object.fromEntries(Object.entries(response.headers).filter(([k]) => !["set-cookie", "connection", "transfer-encoding", "mcp-session-id"].includes(k)));
+      if (vault) {
+        if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {
           response.body.on("error", () => {}).destroy();
-          throw error;
+          throw new VaultError("上游返回重定向，已停止转发", 502);
         }
+        // Serve application data without giving upstream content the dashboard origin's privileges.
+        for (const key of Object.keys(responseHeaders)) {
+          if (!VAULT_RESPONSE_HEADERS.has(key)) delete responseHeaders[key];
+        }
+        if (vault.mcp) {
+          try {
+            vault.validate();
+            const handle = vault.mcp(response.statusCode, response.headers["mcp-session-id"]);
+            if (handle) responseHeaders["mcp-session-id"] = handle;
+          } catch (error) {
+            response.body.on("error", () => {}).destroy();
+            throw error;
+          }
+        }
+        Object.assign(responseHeaders, { "cache-control": "no-store", "referrer-policy": "no-referrer",
+          "content-security-policy": "sandbox; default-src 'none'", "x-content-type-options": "nosniff" });
       }
-      Object.assign(responseHeaders, { "cache-control": "no-store", "referrer-policy": "no-referrer",
-        "content-security-policy": "sandbox; default-src 'none'", "x-content-type-options": "nosniff" });
+      res.writeHead(response.statusCode, responseHeaders);
+      await new Promise<void>((resolve, reject) => {
+        response.body.once("error", reject);
+        response.body.once("end", resolve);
+        if (trace) response.body.on("data", trace.chunk);
+        response.body.pipe(res);
+      });
+      trace?.end(clientDisconnected ? "disconnect" : "complete");
+    } catch (error) {
+      trace?.end(clientDisconnected ? "disconnect" : classifyUpstreamError(error).status === 504 ? "timeout" : "stream_error");
+      throw error;
     }
-    res.writeHead(response.statusCode, responseHeaders);
-    await new Promise<void>((resolve, reject) => { response.body.once("error", reject); response.body.once("end", resolve); response.body.pipe(res); });
   }
 }
