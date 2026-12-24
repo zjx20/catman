@@ -48,6 +48,7 @@ export interface BindMountSpec {
 }
 
 export interface HarnessTurnInput {
+  historyFor?: (id:string)=>string|undefined;
   onModel?: (id: string) => void;
   prompt: string;
   attachments: readonly Attachment[];
@@ -77,6 +78,7 @@ export interface HarnessSession {
 }
 
 export interface OpenHarnessSessionInput {
+  history?:import("./history.js").ChatHistory;
   strictResume?: boolean;
   config: Config;
   context: ExecutionContext;
@@ -253,18 +255,24 @@ class ClaudeSessionAdapter implements HarnessSession {
   private readonly inner: SdkSession;
   private readonly contextId: string;
 
-  constructor(input: OpenHarnessSessionInput) {
+  constructor(private readonly input: OpenHarnessSessionInput) {
     const { config, context, paths, wrapperPath, env, model, effort, maxTurns, maxBudgetUsd, skills, mcpServers } = input;
     this.contextId = context.id;
     this.inner = new SdkSession(
       (stream) => {
+        const instructions = instructionOptions(config.persona,config.sessionMemoryLimit);
+        if (input.history) instructions.hooks = {...instructions.hooks,PostCompact:[{hooks:[async hook=>{
+          if (hook.hook_event_name==="PostCompact" && hook.session_id===input.context.sdkSessionId)
+            input.history!.claudeSummary(hook.compact_summary);
+          return {};
+        }]}]};
         const q = query({
           prompt: stream,
           options: {
             pathToClaudeCodeExecutable: wrapperPath,
             cwd: paths.work,
             env,
-            ...instructionOptions(config.persona, config.sessionMemoryLimit),
+            ...instructions,
             ...(context.sdkStarted ? { resume: context.sdkSessionId } : { sessionId: context.sdkSessionId }),
             ...(model ?? config.model ? { model: model ?? config.model } : {}),
             ...(effort ? { effort: effort as any } : {}),
@@ -314,19 +322,25 @@ class ClaudeSessionAdapter implements HarnessSession {
   get hasBackgroundTasks(): boolean { return this.inner.hasBackgroundTasks; }
 
   feed(prompt: string, attachments: readonly Attachment[]): boolean {
-    return this.inner.feed(buildUserMessage(prompt, attachments));
+    const message=buildUserMessage(prompt, attachments);
+    if (!this.inner.feed(message)) return false;
+    this.input.history?.user(prompt,attachments.length,message.uuid);
+    return true;
   }
 
   async run(turn: HarnessTurnInput): Promise<HarnessTurnResult> {
     const fan = new ProgressFan();
     const message = buildUserMessage(turn.prompt, turn.attachments, turn.ambient);
-    return this.inner.run({
+    const history=turn.historyFor?.(this.input.context.sdkSessionId);
+    if (history && Array.isArray(message.message.content)) message.message.content.unshift({type:"text",text:history});
+    const result=this.inner.run({
       message,
       signal: turn.signal,
       onMessage: (sdkMsg) => {
         if ("session_id" in sdkMsg && sdkMsg.session_id) {
           turn.onSessionId?.(sdkMsg.session_id);
         }
+        this.input.history?.message(sdkMsg);
         if (sdkMsg.type === "system" && sdkMsg.subtype === "init") turn.onModel?.(sdkMsg.model);
         const trace = describeSdkMessage(sdkMsg);
         if (trace && (trace.level === "always" || AGENT_TRACE)) {
@@ -338,6 +352,8 @@ class ClaudeSessionAdapter implements HarnessSession {
         }
       },
     });
+    this.input.history?.user(turn.prompt,turn.attachments.length,message.uuid);
+    return result;
   }
 
   close(error?: Error): void {
@@ -561,7 +577,8 @@ export const agyHarness: AgentHarness = {
         additionalDirectories: extraDirs,
         mcpServers: toAcpMcpServers(mcpServers),
         steeringMethod: "session/prompt",
-        transcript: new TranscriptRecorder(paths.transcripts),
+        history: input.history,
+        transcript: new TranscriptRecorder(paths.transcripts,input.history),
         logLabel: context.id,
         onStderr: input.onStderr,
         onModelsDiscovered: input.onModelsDiscovered,
@@ -691,7 +708,8 @@ export const genericAcpHarness: AgentHarness = {
         systemPromptAppend: systemInstructionSupplement(config.persona, config.sessionMemoryLimit),
         mcpServers: toAcpMcpServers(mcpServers),
         steeringMethod: this.id === "codex" ? "_session/steering" : undefined,
-        transcript: new TranscriptRecorder(paths.transcripts),
+        history: input.history,
+        transcript: new TranscriptRecorder(paths.transcripts,input.history),
         logLabel: context.id,
         onStderr: input.onStderr,
         onModelsDiscovered: input.onModelsDiscovered,

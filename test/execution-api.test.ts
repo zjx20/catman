@@ -34,6 +34,14 @@ test("公共能力持有服务端密钥，按运行身份代理；普通用户�
     const b = await f.runtimes.ensure(f.contexts.chat("bob"));
     const admin = await f.runtimes.ensure(f.contexts.chat("admin"));
     const headers = { "X-Catman-Runtime": a.token, "content-type": "application/json" };
+    const {ChatHistory}=await import("../src/core/execution/history.js");
+    new ChatHistory(f.contexts.paths(alice),alice,"claude").user("alice-only",0);
+    const history=(token:string)=>fetch(url+"/api/runtime/history",{method:"POST",headers:{"X-Catman-Runtime":token},
+      body:JSON.stringify({args:["search","-a","alice-only"],user:"alice",current:alice.id})});
+    const mine=await history(a.token);
+    assert.equal(mine.status,200);
+    assert.match(await mine.text(),/alice-only/);
+    assert.doesNotMatch(await (await history(b.token)).text(),/alice-only/);
     const response = await fetch(`${url}/api/runtime/services/public_search`, { method: "POST", headers: { ...headers, authorization: "Bearer attacker-value", cookie: "private-cookie=never" }, body: '{"q":"hello"}' });
     assert.equal(response.status, 200); assert.equal((await response.json() as { result: string }).result, "public-data");
     assert.equal(seen[0]?.["x-provider-token"], "server-secret"); assert.equal(seen[0]?.authorization, undefined); assert.equal(seen[0]?.cookie, undefined);

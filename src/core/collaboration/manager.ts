@@ -18,7 +18,7 @@ interface Options {
   slot(): Promise<() => void> | undefined;
   wake(context: ExecutionContext, text: string, begin: () => boolean, abort: AbortSignal): Promise<boolean> | undefined;
   reminderEvery?: number;
-  currentHarness?(user:string): Member["harness"];
+  currentHarness?(user:string, id:string): Member["harness"];
 }
 type Caller = Pick<RuntimeRecord,"userKey"|"contextId"|"harness">;
 const open = (g:Group) => ["pending","active","paused"].includes(g.state);
@@ -275,7 +275,7 @@ export class CollaborationManager {
       g.muted=true; this.store.put(g); this.notice(g,this.badge(g) + "\n\n" + g.warning);
       return;
     }
-    if (this.opts.currentHarness && this.opts.currentHarness(g.owner)!==g.engine) {
+    if (this.opts.currentHarness && this.opts.currentHarness(g.owner,g.main)!==g.engine) {
       g.muted=true;
       g.warning="当前引擎已改变，已保留结果。请切回 "+inlineCode(g.engine)+" 并恢复原会话。";
       this.store.put(g); this.notice(g,this.badge(g)+"\n\n"+g.warning);

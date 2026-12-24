@@ -96,6 +96,9 @@ function describeMe(userKey: string, deps: SelfApiDeps): unknown {
   const idleMs = deps.sessions.idleMsOf(userKey);
   const state = deps.sessions.snapshot()[userKey];
   const rec = deps.users.get(userKey);
+  const context=state?.current && deps.contexts?.bySession(userKey,state.current.sessionId);
+  const choice=context?.choice ?? deps.sessions.draftFor(userKey);
+  const selected=deps.prefs.effective(userKey,choice);
 
   return {
     identity: {
@@ -108,6 +111,8 @@ function describeMe(userKey: string, deps: SelfApiDeps): unknown {
     },
     session: {
       sessionId: state?.current?.sessionId,
+      ...(choice ? {harness:selected.harness,model:selected.model,choice} : {}),
+      ...(context?.pendingChoice ? {pending:context.pendingChoice.command} : {}),
       idleMs,
       // 空闲未超时就会接着聊;超时了要 /继续 才续,否则下一条开新对话。
       willResume: idleMs !== undefined && idleMs < effective.sessionTimeoutMs,

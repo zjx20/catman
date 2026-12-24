@@ -23,7 +23,13 @@ export type ContextKind = "chat" | "cron";
 export type HarnessKind = HarnessId;
 export const HARNESS_KINDS = HARNESS_IDS;
 
+export type EngineChoice = { harness?: HarnessKind; model?: string };
+export type PendingChoice = { choice: EngineChoice; defaults?: EngineChoice; command: string };
 export interface ExecutionContext {
+  logicalId?: string;
+  choice?: EngineChoice;
+  pendingChoice?: PendingChoice;
+  slots?: Partial<Record<HarnessKind,{id:string; cursor:number}>>;
   id: string;
   userKey: string;
   kind: ContextKind;
@@ -104,7 +110,7 @@ export class ContextStore {
     const c = this.contexts.find(
       item =>
         item.userKey === userKey &&
-        (item.sdkSessionId === sessionId || item.previousSessionIds?.includes(sessionId)),
+        (item.logicalId === sessionId || item.sdkSessionId === sessionId || item.previousSessionIds?.includes(sessionId)),
     );
     return c && structuredClone(c);
   }
@@ -158,6 +164,30 @@ export class ContextStore {
     }
     return p;
   }
+  pendingChoices() {
+    return this.contexts.filter(c=>c.pendingChoice).map(c=>structuredClone(c));
+  }
+  select(id: string, choice?: EngineChoice, pending?: PendingChoice) {
+    const c = this.contexts.find(x=>x.id===id && x.kind==="chat");
+    if (!c) throw Error("会话不存在");
+    c.choice = choice && structuredClone(choice);
+    c.pendingChoice = pending && structuredClone(pending);
+    this.save();
+  }
+
+  // 在拿到新引擎确认之前不覆盖已登记的原生会话。初始化失败仍可切回。
+  target(c: ExecutionContext, harness: HarnessKind): ExecutionContext {
+    const slot = c.slots?.[harness];
+    return {...c,harness,sdkStarted: !!slot,sdkSessionId:slot?.id ?? randomUUID()};
+  }
+
+  synced(id: string, harness: HarnessKind, nativeId: string, cursor: number) {
+    const c = this.contexts.find(x=>x.id===id);
+    if (!c || c.sdkSessionId !== nativeId || (c.harness??"claude") !== harness) return;
+    (c.slots ??= {})[harness] = {id:nativeId,cursor};
+    this.save();
+  }
+
   started(id: string, sessionId: string, harness?: HarnessKind): void {
     assertSafeSessionId(sessionId);
     const c = this.contexts.find(c => c.id === id);
@@ -165,6 +195,14 @@ export class ContextStore {
     if (c.sdkStarted && c.sdkSessionId && c.sdkSessionId !== sessionId) {
       const prev = c.previousSessionIds ?? [];
       if (!prev.includes(c.sdkSessionId)) c.previousSessionIds = [...prev, c.sdkSessionId].slice(-20);
+    }
+    if (c.kind === "chat") {
+      c.logicalId ??= c.sdkStarted ? c.sdkSessionId : sessionId;
+      if (harness) {
+        const slots = c.slots ??= {};
+        if (c.sdkStarted) slots[c.harness ?? "claude"] ??= {id:c.sdkSessionId,cursor:0};
+        if (slots[harness]?.id !== sessionId) slots[harness] = {id:sessionId,cursor:0};
+      }
     }
     c.sdkSessionId = sessionId;
     c.sdkStarted = true;
@@ -215,6 +253,7 @@ export class ContextStore {
     if (!c) return false;
     const p = this.paths(c);
     return (
+      (sessionId === c.logicalId && existsSync(join(p.root,"history.jsonl"))) ||
       flatSessionFileExists(p.transcripts, sessionId) ||
       sessionFileExists(p.sdk, encodeProjectDir(p.work), sessionId)
     );

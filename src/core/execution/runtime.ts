@@ -95,7 +95,7 @@ export class RuntimeManager {
     delegation?: (key: string, id: string) => Delegation | undefined;
     media?: (r: RuntimeRecord, req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, path: string) => Promise<void>;
     collaborationBusy?: (contextId: string) => boolean;
-    harnessFor?: (userKey: string) => Config["harness"];
+    harnessFor?: (userKey: string, contextId:string) => Config["harness"];
     disabledSkills?: () => readonly string[];
     docker?: DockerCommand; now?: () => number;
   }) {
@@ -204,14 +204,18 @@ export class RuntimeManager {
       const network = await this.docker(["network", "inspect", "-f", "{{.Internal}}", "catman-delegates"]);
       if (network !== "true") throw new Error("缺少委派专用内部网络");
     }
-    const targetHarnessId = harnessOverride ?? this.opts.harnessFor?.(context.userKey) ?? this.config.harness;
+    const targetHarnessId = harnessOverride ?? this.opts.harnessFor?.(context.userKey,context.id) ?? this.config.harness;
     const harness = resolveHarness({ ...this.config, harness: targetHarnessId });
     let old = this.records.find(r => r.contextId === context.id);
     if (scope && old && !this.owned.has(old.container)) {
       await this.remove(context.id, "不复用上次委派的网络权限", true); old = undefined;
     }
     if (old && old.admin !== this.opts.isAdmin(context.userKey)) { await this.remove(context.id, "用户权限已改变"); old = undefined; }
-    if (old && (old.harness ?? "claude") !== harness.id) { await this.remove(context.id, "执行引擎已切换"); old = undefined; }
+    if (old && (old.harness ?? "claude") !== harness.id) {
+      if (old.tasks.some(t=>t.endedAt===undefined) || old.sdkTasks.length)
+        throw Error("当前会话仍有后台任务，已保留旧环境。请等待任务结束或使用强制切换。");
+      await this.remove(context.id, "执行引擎已切换", true); old = undefined;
+    }
     const codex = harness.id === "codex" ? this.config : undefined;
     if (old && codex && old.codexAccountApiBase !== codex.codexAccountApiBase) {
       if (old.tasks.some(task => task.endedAt === undefined) || old.sdkTasks.length) throw new Error("请等待后台任务结束后升级 Codex 账号连接");
@@ -430,6 +434,8 @@ esac
 `, { mode: 0o644 });
     const launcher = '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/task-cli.js "$@"\n';
     for (const name of ["catman-task", "catman-notify"]) writeFileSync(join(target, name), launcher, { mode: 0o755 });
+    if (!scope && context.kind==="chat")
+      writeFileSync(join(target,"catman-history"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/history-cli.js "$@"\n', {mode:0o755});
     if (!scope && context.kind==="chat" && this.config.persona==="primary")
       writeFileSync(join(target,"catman-collab"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/collaboration/cli.js "$@"\n', {mode:0o755});
     writeFileSync(join(target, "catman-ops"), '#!/bin/sh\nexec node /runtime/release/dist/src/core/execution/ops-cli.js "$@"\n', { mode: 0o755 });
@@ -744,7 +750,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
         }
         if (r.admin !== this.opts.isAdmin(r.userKey)) { await this.stop(r.contextId, "用户权限已改变"); continue; }
         if (!this.releasePresent(r.releaseDir)) { await this.stop(r.contextId, "原版本运行目录已被清理，已回收损坏的执行环境"); continue; }
-        const expectedHarness = this.opts.harnessFor?.(r.userKey) ?? this.config.harness;
+        const expectedHarness = this.opts.harnessFor?.(r.userKey,r.contextId) ?? this.config.harness;
         let snapshot: { tasks: TaskRecord[]; moreTasks?: boolean; processes: string[]; agents?: string[]; unmanaged?: string[] };
         try {
           await this.adopt(r);
@@ -788,7 +794,7 @@ exec docker ${before.map(quote).join(" ")} $_e ${after.map(quote).join(" ")} "$@
         const registeredUntil = Math.max(0, ...r.tasks.filter(t => t.status === "running").map(t => t.deadlineAt));
         if (this.opts.collaborationBusy?.(r.contextId)) continue;
         const noActiveWork = !pendingResults && snapshot.agents?.length === 0 && snapshot.unmanaged?.length === 0 && !r.tasks.some(t => t.endedAt === undefined) && ![...this.retainers].some(retain => retain(r));
-        if (noActiveWork && (r.harness ?? "claude") !== expectedHarness) {
+        if (noActiveWork && !r.sdkTasks.length && (r.harness ?? "claude") !== expectedHarness) {
           await this.stop(r.contextId, "执行引擎已切换", true); continue;
         }
         const expectedRelease = this.tryResolveReleaseDir();

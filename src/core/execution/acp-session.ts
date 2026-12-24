@@ -110,6 +110,7 @@ interface AcpConfigOption {
 
 export interface AcpTurnInput {
   onModel?: (id: string) => void;
+  historyFor?: (id:string)=>string|undefined;
   prompt: string;
   attachments: readonly Attachment[];
   ambient?: string;
@@ -143,6 +144,7 @@ export interface AcpSessionOptions {
   mcpServers?: Readonly<Record<string, AcpMcpServerSpec>>;
   /** agy 支持并发 prompt，Codex 则需在握手时确认桥接器的专用扩展。 */
   steeringMethod?: "session/prompt" | "_session/steering";
+  history?: import("./history.js").ChatHistory;
   transcript?: TranscriptRecorder;
   logLabel?: string;
   idleMs?: number;
@@ -607,25 +609,33 @@ export class AcpSession {
         const targetResume = this.opts.resumeSessionId;
         if (targetResume) {
           assertSafeSessionId(targetResume);
-          if (this.caps.sessionCapabilities?.resume) {
-            setupRes = await this.rpc("session/resume", { sessionId: targetResume, ...commonParams });
-            if (this.opts.strictResume && setupRes?.sessionId && setupRes.sessionId !== targetResume)
-              throw Error("CONTEXT_LOST: 恢复会话 ID 不匹配");
-            this.sessionId = targetResume;
-          } else if (this.caps.loadSession) {
-            this.replaying = true;
-            try {
-              setupRes = await this.rpc("session/load", { sessionId: targetResume, ...commonParams });
-            } finally {
-              this.replaying = false;
+          try {
+            if (this.caps.sessionCapabilities?.resume) {
+              setupRes = await this.rpc("session/resume", { sessionId: targetResume, ...commonParams });
+              if ((this.opts.history || this.opts.strictResume) && setupRes?.sessionId && setupRes.sessionId !== targetResume)
+                throw Error("CONTEXT_LOST: 恢复会话 ID 不匹配");
+              this.sessionId = targetResume;
+            } else if (this.caps.loadSession) {
+              this.replaying = true;
+              try {
+                setupRes = await this.rpc("session/load", { sessionId: targetResume, ...commonParams });
+              } finally {
+                this.replaying = false;
+              }
+              if ((this.opts.history || this.opts.strictResume) && setupRes?.sessionId && setupRes.sessionId !== targetResume)
+                throw Error("CONTEXT_LOST: 恢复会话 ID 不匹配");
+              this.sessionId = targetResume;
+            } else {
+              if (this.opts.strictResume) throw Error("CONTEXT_LOST: 引擎不支持恢复原会话");
+              setupRes = await this.rpc("session/new", commonParams);
+              this.sessionId = assertSafeSessionId(String(setupRes?.sessionId ?? ""));
             }
-            if (this.opts.strictResume && setupRes?.sessionId && setupRes.sessionId !== targetResume)
-              throw Error("CONTEXT_LOST: 恢复会话 ID 不匹配");
-            this.sessionId = targetResume;
-          } else {
-            if (this.opts.strictResume) throw Error("CONTEXT_LOST: 引擎不支持恢复原会话");
-            setupRes = await this.rpc("session/new", commonParams);
-            this.sessionId = assertSafeSessionId(String(setupRes?.sessionId ?? ""));
+          } catch (err) {
+            // 仅在明确会话丢失且尚未提交 prompt 时恢复，不能重试含糊的在途请求。
+            if (!this.opts.history || this.opts.strictResume || !(err instanceof Error) ||
+                !/CONTEXT_LOST|(?:session|thread|conversation|rollout).{0,80}(?:not found|unknown|missing|does not exist)|(?:unknown|no saved|no rollout found for).{0,30}(?:session|thread)/i.test(err.message)) throw err;
+            setupRes=await this.rpc("session/new",commonParams);
+            this.sessionId=assertSafeSessionId(String(setupRes?.sessionId ?? ""));
           }
         } else {
           setupRes = await this.rpc("session/new", commonParams);
@@ -775,13 +785,22 @@ export class AcpSession {
   }
 
   private handleSessionUpdate(params: unknown): void {
-    if (this.replaying || !params || typeof params !== "object") return;
+    if (!params || typeof params !== "object") return;
     const p = params as { sessionId?: string; update?: Record<string, unknown> };
     const targetSession = typeof p.sessionId === "string" ? p.sessionId : "";
     const u = p.update;
     if (!u || typeof u !== "object") return;
     const kind = typeof u["sessionUpdate"] === "string" ? u["sessionUpdate"] : "";
 
+    if (kind==="compaction_update" || kind==="compaction_summary_chunk") {
+      const session=this.sessionId || this.opts.resumeSessionId;
+      if (session && (!targetSession || targetSession===session)) {
+        this.opts.history?.compact(session,u,this.replaying);
+        this.event("acp.compaction",{completed:u.status==="completed"});
+      }
+      return;
+    }
+    if (this.replaying) return;
     const state = this.current;
     state?.turn.onAlive?.();
 
@@ -859,12 +878,6 @@ export class AcpSession {
         this.event("acp.notice");
         state?.turn.onNotice?.(text);
       }
-      return;
-    }
-
-    if (kind === "compaction_update") {
-      const status = typeof u["status"] === "string" ? u["status"] : "unknown";
-      this.event("acp.compaction", { completed: status === "completed" });
       return;
     }
 
@@ -993,6 +1006,7 @@ export class AcpSession {
     const state = this.current;
     if (!state || this.closed || state.cancelling) return false;
     if (this.sessionId) this.opts.transcript?.recordUser(this.sessionId, prompt, attachments);
+    this.opts.history?.user(prompt,attachments.length);
 
     // 先按到达顺序占位，确认已送达再移除。收轮时即使回执乱序也只补送一次。
     const feedId = ++state.feedCount;
@@ -1082,6 +1096,8 @@ export class AcpSession {
             await this.ensureInitialized(turn.onSessionId);
             const chosen = this.configOptions.find(o => o.category === "model" || o.id === "model");
             if (typeof chosen?.currentValue === "string") turn.onModel?.(chosen.currentValue);
+            const history=turn.historyFor?.(this.sessionId);
+            this.opts.history?.user(turn.prompt,turn.attachments.length);
             this.opts.transcript?.recordUser(this.sessionId, turn.prompt, turn.attachments);
 
             let nextPrompt: { feedId?: number; prompt: string; attachments: readonly Attachment[]; ambient?: string } | undefined = {
@@ -1094,6 +1110,7 @@ export class AcpSession {
 
             while (nextPrompt && !state.cancelling && !this.closed) {
               const blocks = this.buildPromptBlocks(nextPrompt.prompt, nextPrompt.attachments, nextPrompt.ambient);
+              if (!nextPrompt.feedId && history) blocks.unshift({type:"text",text:history});
               state.hadActivitySinceStep = false;
               let stopReason = "end_turn";
               state.promptActive = true;

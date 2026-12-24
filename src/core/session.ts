@@ -31,7 +31,9 @@ export interface SessionRef {
   hint?: string;
 }
 
+type Choice = import("./execution/contexts.js").EngineChoice;
 export interface UserState {
+  draft?: Choice;
   /** 当前会话;/新会话 之后为空,直到下一个回合 record()。 */
   current?: SessionRef;
   /** 当前空闲周期内是否已推送过超时提醒。 */
@@ -239,6 +241,37 @@ export class SessionManager {
     return this.states.get(userKey)?.seenReleaseSha === sha;
   }
 
+  // 新会话首轮还没有原生 ID，先在用户路由状态里保存这一次选择。
+  draftFor(key:string) { return this.states.get(key)?.draft; }
+  setDraft(key:string, choice?:Choice) {
+    const state:UserState = this.states.get(key) ?? {reminded:false,history:[]};
+    state.draft = choice;
+    this.states.set(key,state);
+    this.persist();
+  }
+
+  /** 旧版曾将同一聊天的不同引擎列成多段对话。保留前台及最近一条历史引用。 */
+  coalesce(resolve:(key:string,id:string)=>string):void {
+    let changed=false;
+    for (const [key,state] of this.states) {
+      const seen = new Set<string>();
+      const canonical = (ref:SessionRef)=>{
+        const id=resolve(key,ref.sessionId);
+        if (id!==ref.sessionId) {
+          if (state.reminderDelivery?.sessionId===ref.sessionId) state.reminderDelivery.sessionId=id;
+          ref.sessionId=id;
+          changed=true;
+        }
+        if (seen.has(id)) { changed=true; return false; }
+        seen.add(id);
+        return true;
+      };
+      if (state.current) canonical(state.current);
+      state.history=state.history.filter(canonical);
+    }
+    if (changed) this.persist();
+  }
+
   /**
    * 记下"已告知过这个版本",返回**上一次**告知的是哪个(没有则 undefined)。
    *
@@ -312,6 +345,7 @@ export class SessionManager {
    */
   archiveCurrent(userKey: string): SessionRef | undefined {
     const st = this.states.get(userKey);
+    if (st?.draft) this.setDraft(userKey);
     if (!st?.current) return undefined;
     const ref = st.current;
     this.pushHistory(st, ref);

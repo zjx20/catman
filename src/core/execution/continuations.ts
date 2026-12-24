@@ -109,7 +109,7 @@ export class BackgroundContinuations {
     const b = this.budgets[c.id]!;
     if (b.warned) return;
     this.runtimes.continuationNotice(c, [
-      "**自动续接已暂停** · 会话 " + inlineCode(c.sdkSessionId.slice(0, 8)),
+      "**自动续接已暂停** · 会话 " + inlineCode((c.logicalId ?? c.sdkSessionId).slice(0, 8)),
       reason + "。已启动 " + b.attempts + " 次，待处理 " + this.pending(c.id) + " 条。",
       "助手不会自动继续。独立后台任务仍按各自期限运行，结果会保留。回到原会话后发送",
       codeBlock(canonicalOf("continue")),
@@ -156,7 +156,7 @@ export class BackgroundContinuations {
       this.stoppedNotice(c, "单轮超时，已达到 " + this.limit() + " 次上限");
       return;
     }
-    this.runtimes.continuationNotice(c, "会话 " + inlineCode(c.sdkSessionId.slice(0, 8)) +
+    this.runtimes.continuationNotice(c, "会话 " + inlineCode((c.logicalId ?? c.sdkSessionId).slice(0, 8)) +
       " 的自动续接超过 " + CONTINUATION_TIMEOUT_MS / 60_000 + " 分钟，本轮已停止。结果保留，60 秒后可自动重试，剩余 " +
       (this.limit() - b.attempts) + " 次。");
   }

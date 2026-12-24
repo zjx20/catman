@@ -12,7 +12,7 @@ export const smartReviewRules = [
 ].join("\n");
 
 // 只作额外拦截，正则不能识别语义上的隐私。检测对象是最终文本，不把命中片段写入日志。
-const credential = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:authorization|cookie|set-cookie)\s*:|\bbearer\s+\S+|\bsk-[a-z0-9_-]{16,}|\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+|\/c\/[a-f0-9]{48}\/mcp|(?:token|password|passwd|api[_-]?key|secret|密码|密钥)["']?\s*[:=：]\s*\S/i;
+export const credential = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:authorization|cookie|set-cookie)\s*:|\bbearer\s+\S+|\bsk-[a-z0-9_-]{16,}|\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+|\/c\/[a-f0-9]{48}\/mcp|(?:token|password|passwd|api[_-]?key|secret|密码|密钥)["']?\s*[:=：]\s*\S/i;
 
 export function reviewResult(raw: string, started: DeliveryMode, current: DeliveryMode): { text: string; reason?: HoldReason } {
   const marker = started === "smart" ? /^(CATMAN_SAFE|CATMAN_REVIEW)\r?\n/.exec(raw) : null;

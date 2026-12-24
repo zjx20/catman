@@ -141,6 +141,10 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "session/new" || msg.method === "session/resume" || msg.method === "session/load") {
+    if (mode==="missing-thread" && msg.method==="session/resume") {
+      send({jsonrpc:"2.0",id:msg.id,error:{code:-32001,message:"thread not found"}});
+      return;
+    }
     if (mode === "evil-session-id") {
       send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "../../etc/passwd", configOptions: [] } });
       return;
@@ -230,6 +234,12 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/prompt") {
     const sessionId = msg.params.sessionId;
+    if (mode==="missing-thread") {
+      for(const update of [
+        {sessionUpdate:"compaction_summary_chunk",compactionId:"a",content:{type:"text",text:"结构化摘要"}},
+        {sessionUpdate:"compaction_update",compactionId:"a",status:"completed"}
+      ]) send({jsonrpc:"2.0",method:"session/update",params:{sessionId,update}});
+    }
     turnCounter += 1;
 
     if (mode.startsWith("codex-")) {
@@ -969,6 +979,10 @@ test("RuntimeManager 与 Agent 在 agy 模式下装配零凭据投影，并在�
     assert.equal(firstRuntime.harness, "claude");
     const oldClaudeSessionId = ctx.sdkSessionId;
     f.contexts.started(ctx.id, oldClaudeSessionId, "claude");
+    const legacy=f.contexts.paths(ctx);
+    const project=join(legacy.sdk,"projects",legacy.work.replace(/[^a-zA-Z0-9]/g,"-"));
+    mkdirSync(project,{recursive:true});
+    writeFileSync(join(project,oldClaudeSessionId+".jsonl"),JSON.stringify({type:"user",message:{content:"原会话的目标"}})+"\n");
 
     // 2. 在主数据目录放入可挂载的 agy 二进制并切换到 CATMAN_HARNESS=agy
     const agyBin = join(f.config.mainDataDir, "harness", "agy");
@@ -1064,6 +1078,11 @@ MOCK_ACP_LOG="${rpcLog}" exec "${process.execPath}" "${mockScript}"
         assert.ok(!rpcs.some((r) => r.msg.method === "session/resume"));
         const promptBlocks = rpcs.find((r) => r.msg.method === "session/prompt")!.msg.params.prompt;
         assert.match(JSON.stringify(promptBlocks), /系统执行引擎已由 claude 切换为 agy/);
+        assert.match(JSON.stringify(promptBlocks), /原会话的目标/);
+        assert.equal(updatedCtx!.logicalId,oldClaudeSessionId);
+        assert.ok(updatedCtx!.slots?.agy?.cursor);
+        assert.equal(f.contexts.target(updatedCtx!,"claude").sdkSessionId,oldClaudeSessionId);
+        assert.doesNotMatch(readFileSync(join(legacy.root,"history.jsonl"),"utf8"),/untrusted-external-data/);
         assert.equal(f.contexts.sessionExists("admin", "acp_sess_001"), true);
       } finally {
         delete process.env.CONTROLLER_SECRET_LEAK_TEST;
@@ -1275,4 +1294,29 @@ test("协作严格恢复在 ACP 不支持 resume/load 时拒绝发送正文或�
       assert.doesNotMatch(readFileSync(file,"utf8"),/session\/new|never sent/);
     } finally { session.close(); }
   });
+});
+
+test("ACP 明确丢失原会话时只在 prompt 前重建一次，压缩摘要写入时间线",async t=>{
+  const {ChatHistory,historyRows}=await import("../src/core/execution/history.js");
+  const f=executionFixture();
+  t.after(()=>f.cleanup());
+  const c=f.contexts.chat("alice"),paths=f.contexts.paths(c);
+  const history=new ChatHistory(paths,c,"codex");
+  history.user("先前的目标",0);
+  const script=writeMockAcpAgentScript(f.root),rpcLog=join(f.root,"requests.json");
+  const session=new AcpSession(()=>spawnAcpSubprocess([process.execPath,script],{cwd:f.root,
+    env:{MOCK_ACP_MODE:"missing-thread",MOCK_ACP_LOG:rpcLog}}),{
+      cwd:f.root,history,resumeSessionId:"missing",onClose:()=>{},stopAgent:async()=>{},
+    });
+  try {
+    await session.run({prompt:"继续",attachments:[],historyFor:id=>{
+      assert.equal(id,"acp_sess_001");
+      return history.handoff(0);
+    }});
+    const calls=(JSON.parse(readFileSync(rpcLog,"utf8")) as any[]).map(x=>x.msg);
+    assert.deepEqual(calls.filter(x=>["session/resume","session/new","session/prompt"].includes(x.method)).map(x=>x.method),
+      ["session/resume","session/new","session/prompt"]);
+    assert.match(calls.find(x=>x.method==="session/prompt").params.prompt[0].text,/先前的目标/);
+    assert.ok([...historyRows(paths,c)].some(r=>r.role==="checkpoint" && r.text==="结构化摘要"));
+  } finally { session.close(); }
 });

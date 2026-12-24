@@ -399,3 +399,15 @@ test("加载时丢弃非 userKey 或旧格式的状态(不认识历史格式,也
   assert.equal(sm.decide("o9cq80yCc7@im.wechat").isNew, true);
   assert.equal(sm.decide("stdin:local:old").isNew, true);
 });
+
+test("旧版切引擎产生的多个历史引用按逻辑会话去重，保留前台和其他话题",()=>{
+  const store=new InMemoryStore(),key="stdin:local:alice";
+  const sm=new SessionManager({store,timeoutMs:TIMEOUT});
+  sm.record(key,"prev");
+  sm.record(key,"separate");
+  sm.record(key,"active");
+  sm.coalesce((_user,id)=>id==="separate"?id:"stable");
+  const fresh=new SessionManager({store,timeoutMs:TIMEOUT});
+  assert.equal(fresh.currentOf(key)?.sessionId,"stable");
+  assert.deepEqual(fresh.historyOf(key).map(x=>x.sessionId),["separate"]);
+});

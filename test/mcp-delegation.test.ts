@@ -405,7 +405,7 @@ test("委派控制面拦截管理操作，只按名称代理授权服务与登�
       {method:"POST",headers:{"X-Catman-Runtime":r.token},body:JSON.stringify(data)});
     await response.text(); return response.status;
   };
-  for (const path of ["execution/prepare","runtime/ops/request","runtime/vault/ask","runtime/notify","runtime/vault/enroll"])
+  for (const path of ["runtime/history","execution/prepare","runtime/ops/request","runtime/vault/ask","runtime/notify","runtime/vault/enroll"])
     assert.equal(await call(path),403,path);
   assert.equal(await call("runtime/vault/proxy",{scope:"shared",name:"foo"}),403);
   assert.equal(await call("runtime/vault/proxy",{scope:"me",name:"bar"}),403);

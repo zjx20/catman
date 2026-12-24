@@ -37,10 +37,11 @@ export type RecordedAssistantBlock =
  *   全文检索、`/切换会话` 存活探测与过期清理无视底层 Harness 差异统一工作。
  */
 export class TranscriptRecorder {
-  constructor(private readonly dir: string) {}
+  constructor(private readonly dir: string, private readonly history?: import("./history.js").ChatHistory) {}
 
   private append(sessionId: string, record: Record<string, unknown>): void {
     assertSafeSessionId(sessionId);
+    this.history?.message(record);
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const file = join(this.dir, `${sessionId}.jsonl`);
     const flags =

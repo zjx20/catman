@@ -2,7 +2,7 @@ import { constants, openSync, closeSync, fstatSync, realpathSync, readSync, type
 import { isAbsolute, relative } from "node:path";
 
 /** Validate the opened descriptor, not a path checked before open (tenant symlinks can race). */
-function withScopedFile<T>(root: string, path: string, use: (fd: number, stat: Stats) => T): T {
+export function openScopedFile(root: string, path: string) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const actual = realpathSync(`/proc/self/fd/${fd}`);
@@ -10,8 +10,12 @@ function withScopedFile<T>(root: string, path: string, use: (fd: number, stat: S
     if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) throw new Error("文件软链越出授权目录");
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("只允许读取普通文件");
-    return use(fd, stat);
-  } finally { closeSync(fd); }
+    return {fd,stat};
+  } catch (err) { closeSync(fd); throw err; }
+}
+function withScopedFile<T>(root: string, path: string, use: (fd: number, stat: Stats) => T): T {
+  const {fd,stat} = openScopedFile(root,path);
+  try { return use(fd,stat); } finally { closeSync(fd); }
 }
 export function scopedFileStat(root: string, path: string): Stats { return withScopedFile(root, path, (_fd, stat) => stat); }
 export function readScopedFile(root: string, path: string, maxBytes = 1024 * 1024): string {

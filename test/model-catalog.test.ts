@@ -595,3 +595,64 @@ rl.on("line", (line) => {
     }
   });
 });
+
+test("会话选择与用户默认分离，空闲应用、取消和强制只影响当前会话",async t=>{
+  const {executionFixture}=await import("./helpers/execution.js");
+  const f=executionFixture();
+  t.after(()=>f.cleanup());
+  const dir=f.config.dataDir,user="stdin:local:engine";
+  const cfg={...baseConfig(dir),messageAggregationMs:0};
+  const catalog=new ModelCatalog({config:cfg,checkAvailability:()=>({available:true}),
+    discover:async h=>h==="claude"?[{id:"opus"}]:h==="agy"?[{id:"gemini-4-carbon-high"}]:[]});
+  await catalog.refresh();
+  const settings=new GlobalSettings({path:join(dir,"global.json"),env:cfg,dynamicModels:()=>catalog.dynamicAllowlist()});
+  const prefs=new PrefsStore({path:join(dir,"prefs.json"),defaults:()=>settings.effective(),compatibleModel:(h,m)=>catalog.compatibleModelFor(h,m)});
+  const users=new UserRegistry({path:join(dir,"users.json"),workspaceRoot:join(dir,"tenants")});
+  const sessions=new SessionManager({store:new InMemoryStore(),timeoutMs:3600000});
+  const channel=new FakeChannel(),agent=new FakeGatewayAgent(),turns=new TurnTokens();
+  const gateway=new Gateway({modelCatalog:catalog,channel,agent:agent as unknown as Agent,sessions,users,prefs,
+    settings,turns,apiBase:cfg.apiBase,reminderIntervalMs:60000,execution:{contexts:f.contexts,runtimes:f.runtimes}});
+  await gateway.start();
+  try {
+    const send=(s:string)=>channel.receive(user,s);
+    const c=f.contexts.chat(user);
+    f.contexts.started(c.id,c.sdkSessionId,"claude");
+    sessions.record(user,c.sdkSessionId);
+    const runtime=await f.runtimes.ensure(c);
+    const busy=()=>f.runtimes.sdkTasks(c.id,[{task_id:"a",description:"test"}]);
+    const get=()=>f.contexts.get(c.id)!;
+    busy();
+    await send("/引擎 agy");
+    assert.equal(get().pendingChoice?.choice.harness,"agy");
+    assert.equal(get().choice,undefined);
+    await send("/引擎 取消");
+    assert.equal(get().pendingChoice,undefined);
+    await send("/模型 gemini-4-carbon-high");
+    assert.equal(get().pendingChoice?.choice.model,"gemini-4-carbon-high");
+    f.runtimes.sdkTasks(c.id,[]);
+    await gateway.flushContinuations();
+    assert.equal(get().choice?.harness,"agy");
+    assert.equal(prefs.effective(user).harness,"claude");
+    await send("继续");
+    assert.equal(agent.calls.at(-1)!.opts.harness,"agy");
+    await send("/新会话");
+    await send("新话题");
+    assert.equal(agent.calls.at(-1)!.opts.harness,"claude");
+    await send("/切换会话 "+c.sdkSessionId.slice(0,8));
+    await send("/状态");
+    assert.match(channel.sent.at(-1)!.text,/agy.*会话指定/);
+    busy();
+    await send("/引擎 claude 强制");
+    assert.equal(get().choice?.harness,"claude");
+    assert.equal(f.runtimes.resolve(runtime.token),undefined);
+    await send("/引擎 agy 默认");
+    assert.equal(prefs.effective(user).harness,"agy");
+    await send("/引擎 默认");
+    assert.equal(get().choice?.harness,undefined);
+    await Promise.all([send("/新会话"),send("/引擎 claude")]);
+    assert.equal(get().choice?.harness,undefined);
+    await send("只给新话题指定引擎");
+    assert.equal(agent.calls.at(-1)!.opts.harness,"claude");
+    assert.equal(prefs.effective(user).harness,"agy");
+  } finally {await gateway.stop();}
+});

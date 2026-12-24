@@ -65,12 +65,12 @@ export class PrefsStore {
   }
 
   /** 该用户当前生效的配置:用户覆盖 → 全局默认。**永不抛错。** */
-  effective(userKey: string): EffectiveUserPrefs {
+  effective(userKey: string, choice?: Pick<UserPrefs,"harness"|"model">): EffectiveUserPrefs {
     const globals = this.defaults();
     const ctx: SettingContext = { modelAllowlist: globals.modelAllowlist };
     const raw = this.prefs[userKey] ?? {};
     const pick = <K extends UserSettingKey>(key: K): Settings[K] =>
-      resolveSetting(key, ctx, userKey, [raw[key], globals[key]]);
+      resolveSetting(key, ctx, userKey, [(choice as UserPrefs | undefined)?.[key],raw[key], globals[key]]);
 
     const harness = pick("harness");
     const pickedModel = pick("model");

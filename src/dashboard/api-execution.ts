@@ -1,3 +1,4 @@
+import { lookup } from "../core/execution/history-service.js";
 import { liveTurns } from "../core/execution/turn-diagnostics.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
@@ -120,6 +121,19 @@ export class ExecutionApi {
       }
       if (path.startsWith("/api/runtime/")) {
         if (!runtime) { json(res, 401, { error: "需要有效的运行环境身份" }); return true; }
+        if (path==="/api/runtime/history" && req.method==="POST") {
+          res.setHeader("cache-control","no-store");
+          const active=()=>runtimes.resolve(runtime.token)?.container===runtime.container &&
+            contexts.get(runtime.contextId,principal)?.kind==="chat";
+          const input=await body(req);
+          if (!active()) { json(res,403,{error:"仅普通聊天可检索"});return true; }
+          try {
+            const text=await lookup(contexts,principal,runtime.contextId,input?.args);
+            if (active()) json(res,200,{text});
+            else json(res,403,{error:"会话已结束"});
+          } catch (err) { json(res,400,{error:err instanceof Error ? err.message:"历史检索失败"}); }
+          return true;
+        }
         const prefix = "/api/runtime/collab/";
         if (path.startsWith(prefix)) {
           const manager = this.opts.collab;

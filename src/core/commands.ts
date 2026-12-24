@@ -181,7 +181,7 @@ export const COMMAND_TABLE: readonly CommandDef[] = [
     name: "harness",
     canonical: "/引擎",
     aliases: ["/harness", "/大脑"],
-    desc: "看或切底层引擎(claude / agy / codex / acp):不带参数查看各引擎就绪状态与模型目录,带上引擎名就切换(下一轮生效),「默认」清掉你的设置",
+    desc: "看或切底层引擎(claude / agy / codex / acp):不带参数查看各引擎就绪状态与模型目录,带名称切本会话，加 默认 同时改用户默认，加 强制 中断任务；默认 恢复跟随，取消 撤销等待",
     immediate: true,
     takesArg: true,
     argHint: "引擎名",
@@ -190,10 +190,8 @@ export const COMMAND_TABLE: readonly CommandDef[] = [
     name: "model",
     canonical: "/模型",
     aliases: ["/model"],
-    desc: "看或切模型:不带参数按引擎列出可用模型,带上模型名自动切换(支持 引擎:模型、「刷新」与「默认」,下一轮生效)",
-    // immediate:只改自己的偏好、幂等,而且**正是"当前这个模型不行了"的时候最该使得上
-    // 的东西** —— 走队列就会被卡死的回合堵住,那这条指令的意义就没了。它不碰会话状态、
-    // 不与消息投递抢先后,所以不违背 immediate 的约束(见文件头)。
+    desc: "看或切模型:不带参数按引擎列出可用模型,带模型名切本会话，加 默认 同时改用户默认，加 强制 中断任务(支持 引擎:模型、「刷新」与「默认」,下一轮生效)",
+    // 查询立即返回。修改当前会话时网关先提交前面的会话命令，不等在飞回合。
     immediate: true,
     takesArg: true,
     argHint: "模型名",

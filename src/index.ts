@@ -138,7 +138,7 @@ async function main(): Promise<void> {
     media: (r, req, res, path) => broker.proxy(req,res,r,path),
     isAdmin: userKey => settings.isAdmin(userKey),
     collaborationBusy: id => !!collab?.executing(id),
-    harnessFor: userKey => collab?.harness(userKey) ?? prefs.effective(userKey).harness,
+    harnessFor: (userKey,id) => collab?.harness(userKey) ?? prefs.effective(userKey,contexts.get(id,userKey)?.choice).harness,
     disabledSkills: () => settings.effective().disabledSkills,
     notify: async (userKey, text) => {
       if (!gatewayRef) throw new Error("渠道尚未启动");
@@ -185,6 +185,10 @@ async function main(): Promise<void> {
     store: new FileStore(config.statePath),
     timeoutMs: config.sessionTimeoutMs,
     timeoutMsFor: (userKey) => prefs.effective(userKey).sessionTimeoutMs,
+  });
+  sessions.coalesce((key,id)=>{
+    const c=contexts.bySession(key,id);
+    return c?.kind==="chat" && c.sdkStarted ? c.logicalId ?? c.sdkSessionId : id;
   });
   const users = new UserRegistry({
     path: config.usersPath,
@@ -309,7 +313,7 @@ async function main(): Promise<void> {
   );
   if (config.persona==="primary") collab = new CollaborationManager({
     contexts, runtimes, agent, catalog: modelCatalog, reminderEvery: config.collabReminderEvery,
-    currentHarness: user => prefs.effective(user).harness,
+    currentHarness: (user,id) => prefs.effective(user,contexts.get(id,user)?.choice).harness,
     admitted:user => admission(user).ok,
     allowlist:()=>settings.hasExplicitModelAllowlist() ? settings.effective().modelAllowlist : undefined,
     slot:()=>gatewayRef?.delegateSlot(),
@@ -350,10 +354,11 @@ async function main(): Promise<void> {
       windowsFor(userKey, sessionId, signal) {
         let harness: Config["harness"];
         if (sessionId === undefined) {
-          harness = prefs.effective(userKey).harness;
+          const current = sessions.currentOf(userKey);
+          harness = prefs.effective(userKey,current ? contexts.bySession(userKey,current.sessionId)?.choice : sessions.draftFor(userKey)).harness;
         } else {
           const context = contexts.bySession(userKey, sessionId);
-          if (!context?.harness || context.sdkSessionId !== sessionId) return undefined;
+          if (!context?.harness || (context.logicalId ?? context.sdkSessionId) !== sessionId) return undefined;
           harness = context.harness;
         }
         return resolveHarness({ harness, acpUpstream: config.acpUpstream }).getQuotaWindows?.({ broker }, signal);
@@ -443,7 +448,7 @@ async function main(): Promise<void> {
     for (const context of contexts.all()) {
       if (collabKey(context.userKey) || keep?.has(context.id)) continue;
       if (context.kind === "chat" && !active.has(context.id) && Date.now() - context.lastActivityAt > settings.effective().retentionMs) {
-        deletedSessionIds.push(context.sdkSessionId, ...(context.previousSessionIds ?? []));
+        deletedSessionIds.push(context.logicalId ?? context.sdkSessionId,context.sdkSessionId, ...(context.previousSessionIds ?? []));
         contexts.remove(context.id);
         cleanedContexts += 1;
       }

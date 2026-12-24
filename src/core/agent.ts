@@ -1,3 +1,5 @@
+import { ChatHistory,historyHelp } from "./execution/history.js";
+import { encodeProjectDir,sessionFileExists } from "./transcript.js";
 import { traceId, traceEvent } from "./execution/turn-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import type { SDKUserMessage, McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
@@ -306,6 +308,7 @@ function isBenignStderr(line: string): boolean {
 }
 
 interface LiveSessionSlot {
+  history?:ChatHistory;
   session: HarnessSession;
   options: AgentRunOptions;
   harnessId: Config["harness"];
@@ -344,12 +347,16 @@ export class Agent {
     let entry = this.live.get(activeContext.id);
     if (entry && !entry.session.alive) { this.live.delete(activeContext.id); entry = undefined; }
     let harnessSwitchNote = "";
+    const ordinary=activeContext.kind==="chat" && !delegated(context.userKey) && !opts.strictResume;
+    const original=activeContext;
+    const changing=original.sdkStarted && (original.harness ?? "claude")!==harness.id;
     if (activeContext.sdkStarted && (activeContext.harness ?? "claude") !== harness.id) {
       const previousHarness = activeContext.harness ?? "claude";
       if (entry) { entry.session.close(); this.live.delete(activeContext.id); entry = undefined; }
-      activeContext = e.contexts.rebindHarness(activeContext.id, harness.id);
+      activeContext = ordinary ? e.contexts.target(activeContext,harness.id) :
+        e.contexts.rebindHarness(activeContext.id, harness.id);
       if (activeContext.kind === "chat") {
-        harnessSwitchNote = `系统执行引擎已由 ${previousHarness} 切换为 ${harness.id}；旧引擎的对话连接已归档，当前继续沿用同一工作目录（${paths.work}）与个人目录（/user）。`;
+        harnessSwitchNote = `系统执行引擎已由 ${previousHarness} 切换为 ${harness.id}；旧引擎的对话已保留，当前继续沿用同一工作目录（${paths.work}）与个人目录（/user）。`;
       }
     }
     // A different session (fresh cron) cannot attach to the previous CLI.
@@ -370,6 +377,11 @@ export class Agent {
       entry.session.close(); this.live.delete(activeContext.id); entry = undefined;
     }
     if (!entry) {
+      if (ordinary && harness.id==="claude" && activeContext.sdkStarted &&
+          !sessionFileExists(paths.sdk,encodeProjectDir(paths.work),activeContext.sdkSessionId)) {
+        activeContext={...activeContext,sdkStarted:false,sdkSessionId:randomUUID()};
+        opts.onNotice?.("原 Claude 会话记录不可用，将从聊天历史恢复。");
+      }
       const agentId = randomUUID();
       const codex = harness.id === "codex" ? this.config : undefined;
       const configuredModel = harness.id === this.config.harness ? this.config.model : undefined;
@@ -396,10 +408,16 @@ export class Agent {
         ...Object.fromEntries(Object.entries(e.broker.mcpServers(runtime, this.config.apiBase)).map(([name, config]) => [`public_${name}`, config])),
       };
       const allSkills = [...new Set([...(opts.skills ?? []), ...(delegated(context.userKey) ? [] : skillsOnDisk(paths.home).filter(name => !(BUILTIN_SKILLS as readonly string[]).includes(name)))])];
+      const history=ordinary ? new ChatHistory(paths,original,harness.id) : undefined;
+      if (changing && history && !original.slots?.[original.harness??"claude"])
+        e.contexts.synced(original.id,original.harness??"claude",original.sdkSessionId,history.cursor);
+      if (changing) history?.add({role:"event",text:"切换引擎 "+(original.harness??"claude")+" → "+harness.id});
       const slot: LiveSessionSlot = {
+        history,
         session: undefined!, options: opts, harnessId: harness.id, model: opts.model, effort: opts.effort, maxTurns: opts.maxTurns, maxBudgetUsd: opts.maxBudgetUsd,
       };
       const session = harness.openSession({
+        history,
         config: codex ? { ...effectiveConfig, model: startupModel } : effectiveConfig,
         context: activeContext,
         strictResume: opts.strictResume,
@@ -439,10 +457,20 @@ export class Agent {
       if (pendingEvents.length && events.length + text.length + 2 > 12000) break;
       pendingEvents.push(event); events += (events ? "\n\n" : "") + text;
     }
-    const ambient = [harnessSwitchNote, opts.ambient, events ? `后台任务记录：\n${events}` : ""].filter(Boolean).join("\n\n");
+    const ambient = [harnessSwitchNote, ordinary ? historyHelp : "", opts.ambient, events ? `后台任务记录：\n${events}` : ""].filter(Boolean).join("\n\n");
     const signal = opts.abortController?.signal ?? new AbortController().signal;
     traceEvent(activeContext.id, traceId(signal), "agent.run", { harness: harness.id });
+    const log=entry.history;
+    const native=original.slots?.[harness.id];
     const reply = await entry.session.run({
+      historyFor: id=>{
+        if (!log) return;
+        const lost=activeContext.sdkStarted && id!==activeContext.sdkSessionId;
+        if (lost) opts.onNotice?.("引擎未能恢复原连接，将从聊天历史恢复。");
+        const after=!lost && activeContext.sdkStarted && native?.id===id ? native.cursor : 0;
+        if (changing || lost || (original.sdkStarted && !activeContext.sdkStarted) ||
+            (native && after<log.cursor)) return log.handoff(after);
+      },
       prompt,
       attachments: opts.attachments ?? [],
       ...(ambient ? { ambient } : {}),
@@ -461,7 +489,10 @@ export class Agent {
       onNotice: text => opts.onNotice?.(text),
     });
     e.runtimes.activity(activeContext.id);
-    if (!reply.isError && !opts.abortController?.signal.aborted) e.runtimes.acknowledge(pendingEvents.map(event => event.id), activeContext.id);
+    if (!reply.isError && !opts.abortController?.signal.aborted) {
+      if (log && !reply.partial) e.contexts.synced(activeContext.id,harness.id,reply.sessionId,log.cursor);
+      e.runtimes.acknowledge(pendingEvents.map(event => event.id), activeContext.id);
+    }
     return reply;
   }
 
