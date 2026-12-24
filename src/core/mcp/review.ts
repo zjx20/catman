@@ -50,6 +50,18 @@ export function completionNotice(t: Task, text: string) {
   return taskPages(t, undefined, text, "")[0]!;
 }
 
+export function acceptedNotice(t: Task, input: string, extra?: string[]) {
+  const clip = (s: string, n: number) => s.length <= n ? s : s.slice(0,n).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  const sensitive = credential.test(t.title) || credential.test(input);
+  return [
+    (extra ? "**执行中自动补权**" : "**收到新任务**") + (sensitive ? "" : " · " + inlineCode(t.title)),
+    sensitive ? "疑似含凭据，已隐藏请求。" : extra ? "" : "外部请求\n\n" + codeBlock(clip(input,280)),
+    (extra ? "新增权限 " : "实际权限 ") + inlineCode(clip((extra ?? t.grants).join(" ") || "无", 420)),
+    "已免审批入队，无需回复。取消不能撤回已执行的操作。",
+    viewCommand(t.id), codeBlock("/委派 取消 " + t.id),
+  ].filter(Boolean).join("\n\n");
+}
+
 function actions(t: Task) {
   const cmd = (verb: string) => codeBlock("/委派 " + verb + " " + t.id);
   if (!t.waiting) return "";

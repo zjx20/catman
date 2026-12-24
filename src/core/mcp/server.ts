@@ -4,7 +4,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest, isJSONRPCRequest,
   PingRequestSchema, SUPPORTED_PROTOCOL_VERSIONS, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { Delegates, Denied, InvalidSubmission, submissionKey, submissionKeyHelp, type Identity } from "./tasks.js";
+import { Delegates, Denied, InvalidSubmission, submissionKey, submissionKeyHelp, type Identity, type DelegationTool } from "./tasks.js";
 
 export interface AccessConfig { origin: string; issuer: string; audience: string; port: number }
 export function accessConfig(env: NodeJS.ProcessEnv): AccessConfig | undefined {
@@ -31,7 +31,7 @@ export function verifier(cfg: AccessConfig, getKey: JWTVerifyGetKey =
 }
 
 interface Entry {
-  tool: Tool;
+  tool: Tool & {name: DelegationTool};
   call: (cid: string, args: Record<string, unknown>) => object;
 }
 function registry(store: Delegates): Entry[] {
